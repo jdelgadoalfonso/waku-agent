@@ -50,6 +50,7 @@ import ./dashboard
 import ./observability
 import ./db
 import ./delegate
+import ./delegation
 import ./discord
 import ./experimental
 import ./gather
@@ -58,6 +59,8 @@ import ./github
 import ./graph/hostfns
 import ./graph/inventory
 import ./graph/plugins
+import ./graph/skillgen
+import ./graph/skillgraph
 import ./http
 import ./integrations
 import ./key_locations
@@ -78,6 +81,7 @@ import ./whatsapp
 import ./wire
 import ./worker_brief
 import ./worker_gather
+import ./worker_graph_builder
 import ./workers
 
 proc declaredVersion(manifest: string): string {.noSideEffect.} =
@@ -724,6 +728,67 @@ proc readTaskLine(): string =
   except EOFError, IOError:
     result = ""
 
+proc graphBuilderPrompt(task: JsonNode): string =
+  ## The one drafting prompt: the fixed skill-graph schema plus the
+  ## parcel the parent curated. The child never searches: goal,
+  ## targets and context are the whole brief.
+  result = skillGraphDraftPrompt
+  result.add("\n\nParent-curated parcel (use only this; do not search):\n")
+  result.add("goal:\n" & pretty(taskGoal(task)) & "\n")
+  result.add("targets:\n" & pretty(taskTargets(task)) & "\n")
+  let curated = taskGraphBuilderContextCurated(task)
+  let memText = curated.jget("mem_text").getStr()
+  if memText.strip().len > 0:
+    result.add("memory:\n" & memText & "\n")
+  let skillMd = curated.jget("skill_md").getStr()
+  if skillMd.strip().len > 0:
+    result.add("reference skill:\n" & skillMd & "\n")
+  let cards = curated.jget("cards")
+  if cards.kind == JArray and cards.len > 0:
+    result.add("cards:\n" & pretty(cards) & "\n")
+
+proc graphBuilderGenerate(w: Waku, task: JsonNode, model: string): JsonNode =
+  ## One read-only graph draft: the model authors the manifest and the
+  ## response usage rides back so the worker can report the spend.
+  ## Nothing here validates, writes or compiles; the validator closure
+  ## is the only reader of the draft. An answer that is not JSON still
+  ## travels back as `{}` and a non-empty reply, so the validator's
+  ## report carries the failure instead of a silent no-op.
+  let resp = w.client.create(%*{"model": model,
+    "max_tokens": w.settings.maxTokens,
+    "messages": @[%*{"role": "user",
+      "content": graphBuilderPrompt(task)}]})
+  let text = textOf(resp.jget("content")).strip()
+  let usage = resp.jget("usage")
+  result = %*{"reply": "", "graph_json": %*{},
+    "usage": {"kind": "skill_graph", "model": model,
+              "in": usageNum(usage, "in"),
+              "out": usageNum(usage, "out")}}
+  if text.len == 0:
+    return
+  try:
+    result["graph_json"] = parseJson(text)
+  except JsonParsingError as exc:
+    let why = "graph draft is not JSON: " & exc.msg
+    result["reply"] = %why
+    result["logs"] = %*[{"level": "error", "message": why}]
+    return
+  let name = result["graph_json"].jget("name").getStr()
+  result["reply"] = %(if name.len > 0: "draft graph for " & name & " ready"
+                     else: "draft graph ready")
+
+proc graphBuilderValidate(graph: JsonNode): JsonNode =
+  ## The read-only half of `buildWorkerApp` for this role: the
+  ## validator's schema and the skill generator's fixed template, both
+  ## in memory. No file is written, no compiler runs, no `.so` exists
+  ## after this call, so `no_compile` has nothing to gate here.
+  try:
+    let parsed = validateSkillGraph(graph)
+    let source = generateSkillNim(parsed)
+    %*{"ok": true, "errors": [], "skillgen_bytes": source.len}
+  except CatchableError as exc:
+    %*{"ok": false, "errors": [exc.msg]}
+
 proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
   ## `waku --role worker --agent <name>`: the child half of the
   ## delegation contract. Exit 0 whenever a valid child line reached
@@ -751,15 +816,27 @@ proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
   ## answers through the loop without filing the outbox, on the same
   ## model override and memory snapshot. Both closures stay lazy — only
   ## the dispatched agent runs.
+  ##
+  ## T2 graph-builder: `--agent graph-builder:<slug>` reads the `v=2`
+  ## parcel and drafts one graph from `goal`, `targets` and
+  ## `context_curated` over the worker's own client. `capabilities`
+  ## and `no_compile` name what the parent allows; this role can only
+  ## read, so the validator and the skill generator run dry (in memory)
+  ## and it never writes or compiles. No `state.db`, tools, plugins,
+  ## memory store or outbox, and the orchestrator stays the single
+  ## writer of the turn (T3 gates the compile in the parent).
   let role = workerRole(args)
   if not role.isWorker:
     writeUsage()
     return 1
+  let isGraphBuilder = role.agent.startsWith(graphBuilderPrefix) and
+    role.agent.len > graphBuilderPrefix.len
   var gather: GatherFn = nil
   var brief: BriefFn = nil
   var pluginRun: PluginFn = nil
   var taskLine = ""
-  if role.agent in delegateWorkers or isPluginAgent(role.agent):
+  if role.agent in delegateWorkers or isPluginAgent(role.agent) or
+      isGraphBuilder:
     var w: Waku
     try:
       w = buildWorkerApp(dotenvStart)
@@ -783,6 +860,23 @@ proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
       pluginRun = pluginTaskRunner(w.settings.home,
         role.agent[pluginGraphPrefix.len .. ^1], taskLine,
         overrideModel, memoryText, w.client)
+    if isGraphBuilder:
+      # The same-binary graph-builder: one model draft, then the
+      # dry-run validator/generator over it. Both closures stay here so
+      # the pure module keeps its offline tests.
+      let graphModel = taskGraphBuilderModel(taskLine)
+      let overrideModel = if graphModel.len > 0: graphModel
+                          else: w.settings.model
+      let generate: GenerateFn = proc(task: JsonNode): JsonNode {.closure.} =
+        graphBuilderGenerate(w, task, overrideModel)
+      let validate: ValidateFn = proc(graph: JsonNode): JsonNode {.closure.} =
+        graphBuilderValidate(graph)
+      let body: WorkerBody = proc(task: JsonNode): seq[JsonNode] {.closure.} =
+        runGraphBuilderWorker(task, validate, generate)
+      for child in runWorkerLines(role.agent, taskLine,
+          @[(agent: role.agent, body: body)]):
+        stdout.writeLine($child)
+      return 0
   # An unknown agent answers here, without an app and without reading
   # stdin: there is nothing to run, so there is nothing to wait for.
   # A plugin agent runs through its own table entry, built per turn
