@@ -17,7 +17,7 @@ Two-line header: the orchestrator spawns a clone of itself as graph-builder to a
 - [x] T2 (S1,S2): `graph-builder` worker role with explicit targets + curated context, read-only — route: worker
 - [x] T3 (S3,S4): parent write-back (facts/traces) and `no_compile` gate — route: worker
 - [x] T4 (S5): A2A phase-1 stdio mapping (`message/send`, `tasks/get`, `tasks/cancel`) — route: worker
-- [ ] T5 (S6): deterministic evals + rulebook + full suite — route: inline
+- [x] T5 (S6): deterministic evals + rulebook + full suite — route: inline
 - [ ] T6: A2A phase-2 loopback HTTP + `agent.json` + SSE — route: worker (later slice)
 
 ## Log
@@ -27,3 +27,4 @@ Two-line header: the orchestrator spawns a clone of itself as graph-builder to a
 - L3: T2 landed via worker (mxdlfaur-6-i8ox). Verified inline: test_graph_builder 14/14, test_delegation 9/9, test_delegate green, test_plugin_workers green, test_workflows green, test_cli 38/38, rulebook 17/17. Assess: medium, writerSelfVerification (native untracked-declaration gap).
 - L4: T3 landed via worker (mxdn5esb-7-kkp0). Verified inline: test_delegate 52/52, test_delegation 9/9, test_graph_builder 14/14, test_workflows green, rulebook 17/17. Parent builds v2 parcel with no_compile + read allowlist, gates done payload with fail-open. Risk: none (gate-only, no state.db writes here).
 - L5: T4 landed via worker (mxdo8cru-8-i7qs). Verified inline: test_delegate 60/60, test_delegation 9/9, test_graph_builder 14/14, test_supervisor 8/8, test_workflows green, rulebook 17/17. Phase-1 A2A over stdio supervisor, no network. Risk: none (parent-side framing, same-binary contract byte-identical).
+- L6: T5 sweep. Nim full loop 109/109 suites green; rulebook 17/17; Python deterministic 3357 passed, 62 skipped, 2 failed pre-existing dashboard header (memory.js postJSON sites + diagram.js timers, files untouched by this branch). Risk: none (verification only).
