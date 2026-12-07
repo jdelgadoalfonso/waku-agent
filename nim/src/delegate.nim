@@ -5,17 +5,24 @@
 ## timeout; maps supervised child lines to the answer and to the trace
 ## pairs the orchestrator emits on the graph `notify` (which already
 ## fans out to `Tracer.event`).
+##
+## T3 adds the graph-builder write-back: the parent's own gate over the
+## `v=2` `done` payload (`graphBuilderWriteBack`), the read-only
+## capability allowlist it puts on the parcel, and the `no_compile`
+## promise S4 keeps in human hands.
 
 import std/json
 import std/strutils
 
 import ./aggregate
 import ./delegation
+import ./graph/skillgraph  # validateSkillGraph: the one graph validator
 import ./loop
 import ./supervisor
 import ./trace
 import ./triage
 import ./wire
+import ./worker_graph_builder  # graphBuilderPrefix: the role's one name
 import ./workers
 
 const delegateDefaultTimeoutMs* = 30000
@@ -153,6 +160,19 @@ proc delegateReply*(childLines: seq[JsonNode]): string =
       if reply.strip().len > 0:
         result = reply
 
+proc delegateDonePayload*(childLines: seq[JsonNode]): JsonNode =
+  ## The last `done` payload that carried a reply — the very payload
+  ## `delegateReply` answered from, so the write-back gate never reads a
+  ## different one than the reply came from. `{}` when none did.
+  result = %*{}
+  for child in childLines:
+    if child.kind != JObject or child.jget("type").getStr() != "done":
+      continue
+    let payload = child.jget("payload")
+    if payload.kind == JObject and
+        payload.jget("reply").getStr().strip().len > 0:
+      result = payload
+
 proc delegateLoopResult*(childLines: seq[JsonNode]): LoopResult =
   ## One headless worker turn as a `LoopResult`: no tool calls, one
   ## iteration, reply from the last `done`.
@@ -171,6 +191,249 @@ proc delegateEdge*(fromAgent, toAgent, traceId, turnId, route,
   ## One orchestrator -> worker edge, shaped like the engine `route`
   ## event so `graph.js` lights it with the same code path.
   delegationEvent(fromAgent, toAgent, traceId, turnId, route, reason)
+
+## T3 (S3,S4): the graph-builder write-back. The child proposes a graph,
+## facts, trace events and tool intents; the parent decides what crosses.
+## `no_compile:true` and the read-only capability allowlist are the
+## parent's, put on the parcel it builds — never the child's, never a
+## graph's — and the gate re-checks both plus the payload before the
+## reply is answered. Nothing in this module compiles, installs, writes a
+## `.so`, or opens `state.db`: the accepted `facts_to_keep` ride back as
+## data for the orchestrator to consolidate, and the human still owns the
+## `skill_graph_approve` path that compiles.
+
+const graphBuilderCanRead* = @["validator_dryrun", "skillgen_dryrun"]
+  ## The only read capabilities a graph-builder turn may hold: the graph
+  ## validator and the skill generator, both dry runs in memory.
+
+const graphBuilderCompileKeys* = @["compile", "install", "skillcompile",
+  "skillinstall"]
+  ## The keys that name an act only a human may authorize (S4). A payload
+  ## that sets one truthy is refused whole, so a half-authorized graph
+  ## never reaches the dashboard as if it were approved.
+
+proc graphBuilderCapabilities*(): JsonNode =
+  ## The capability block the parent puts on every graph-builder parcel:
+  ## both dry runs, and no write of any kind. Built here, not read from
+  ## the state, so a turn cannot widen what the role may do.
+  var readable = newJArray()
+  for cap in graphBuilderCanRead:
+    readable.add(%cap)
+  result = newJObject()
+  result["can_read"] = readable
+  result["can_write"] = newJArray()
+
+proc isGraphBuilderRoute*(agent: string): bool =
+  ## True for `graph-builder:<slug>`, the same rule `runWorkerCmd` uses to
+  ## route the child. The bare role name is not a route: a graph-builder
+  ## turn always names its skill.
+  agent.startsWith(graphBuilderPrefix) and
+    agent.len > graphBuilderPrefix.len
+
+proc delegateGraphBuilderTaskLine*(traceId, turnId, task, context: string,
+    goal, targets, contextCurated: JsonNode,
+    timeoutMs = delegateDefaultTimeoutMs,
+    maxToolCalls = delegateDefaultMaxToolCalls,
+    model = ""): JsonNode =
+  ## The `v=2` parcel the parent sends a graph-builder (S1,S2,S5): the
+  ## goal, targets and curated context the orchestrator chose, the
+  ## read-only capabilities, and `no_compile:true` (S4). The child never
+  ## discovers targets and never widens its own capabilities.
+  makeTaskLineV2(traceId, turnId, task, context, timeoutMs, maxToolCalls,
+    goal, targets, contextCurated, graphBuilderCapabilities(), model, true)
+
+type GraphBuilderWriteBack* = object
+  ## The parent's verdict on one graph-builder `done`. On `ok` the reply
+  ## and the proposals below are the turn's answer; on any failure every
+  ## proposal stays empty, so a caller that forgot to check `ok` still
+  ## cannot consolidate half a turn.
+  ok*: bool
+  error*: string
+  reply*: string
+  graphJson*: JsonNode
+  validationReport*: JsonNode
+  factsToKeep*: JsonNode
+    ## The child's proposed facts, verbatim: data for the orchestrator's
+    ## consolidation. This module never writes them to `state.db`.
+  traceEvents*: JsonNode
+    ## The proposals that name a known child type and are not a charge;
+    ## the caller maps each through `delegateTracePairs` on `notify`.
+  droppedTraceEvents*: int
+    ## Proposals nothing could map (unknown type, or a `cost` the usage
+    ## path already owns). Counted, never silently lost.
+  usage*: JsonNode
+    ## The turn's own token counts, `{}` when the child reported none.
+
+proc capabilitiesError(caps: JsonNode, who: string): string =
+  ## "" when `caps` stays inside the allowlist: reads may only name a dry
+  ## run, and writes are never granted. Missing is fine (nothing
+  ## claimed); malformed or wider is not.
+  if caps.kind == JNull:
+    return ""
+  if caps.kind != JObject:
+    return who & " capabilities must be an object"
+  let write = caps.jget("can_write")
+  if write.kind != JNull:
+    if write.kind != JArray:
+      return who & " capabilities.can_write must be an array"
+    if write.len > 0:
+      return who & " capabilities.can_write must stay empty"
+  let read = caps.jget("can_read")
+  if read.kind == JNull:
+    return ""
+  if read.kind != JArray:
+    return who & " capabilities.can_read must be an array"
+  for cap in read:
+    if cap.kind != JString:
+      return who & " capabilities.can_read must name capabilities"
+    if cap.getStr() notin graphBuilderCanRead:
+      return who & " capabilities.can_read allows only validator_dryrun " &
+        "and skillgen_dryrun (got '" & cap.getStr() & "')"
+
+proc compileIntentError(node: JsonNode): string =
+  ## "" when nothing in `node` asks to compile or install. Truthy means a
+  ## non-empty string/container or `true`, so `compile: []` is not a
+  ## request and `skillinstall: true` is.
+  if node.kind != JObject:
+    return ""
+  for key in graphBuilderCompileKeys:
+    if extraTruthy(node.jget(key)):
+      return "graph-builder payload asks to " & key &
+        ": compiling stays behind the human skill_graph_approve"
+  let noCompile = node.jget("no_compile")
+  if noCompile.kind == JBool and not noCompile.getBool():
+    return "graph-builder payload asks to compile: no_compile:true is " &
+      "the parent's promise, not the child's to revoke"
+  ""
+
+proc graphBuilderWriteBack*(parcel, payload: JsonNode): GraphBuilderWriteBack =
+  ## The parent's verdict on one graph-builder `done`. `parcel` is the
+  ## exact `v=2` line this turn sent, so the gate checks what crossed the
+  ## wire instead of what the child says about it; `payload` is the
+  ## `done` payload (`delegateDonePayload`).
+  ##
+  ## Fail-open, in this order: a parcel without `no_compile:true` (S4), a
+  ## capability block wider than the allowlist in either direction, a
+  ## payload asking to compile or install, an invalid or unhappy
+  ## `validation_report`, a `graph_json` the existing validator refuses,
+  ## a non-empty `tool_intents` (the child proposes no effects at all),
+  ## and a blank reply. Each sets `error` and leaves every proposal
+  ## empty, so the caller answers `fail_open` and triage falls back to
+  ## the loop.
+  result = GraphBuilderWriteBack(graphJson: %*{}, validationReport: %*{},
+    factsToKeep: %*[], traceEvents: newJArray(), usage: %*{})
+  let noCompile = parcel.jget("no_compile")
+  if noCompile.kind != JBool or not noCompile.getBool():
+    result.error = "graph-builder parcel must set no_compile:true"
+    return
+  let parcelCaps = capabilitiesError(parcel.jget("capabilities"),
+    "graph-builder parcel")
+  if parcelCaps.len > 0:
+    result.error = parcelCaps
+    return
+  if payload.kind != JObject:
+    result.error = "graph-builder done payload must be an object"
+    return
+  let payloadCaps = capabilitiesError(payload.jget("capabilities"),
+    "graph-builder payload")
+  if payloadCaps.len > 0:
+    result.error = payloadCaps
+    return
+  let intent = compileIntentError(payload)
+  if intent.len > 0:
+    result.error = intent
+    return
+  let report = payload.jget("validation_report")
+  if report.kind != JObject or report.jget("ok").kind != JBool:
+    result.error = "invalid validation_report: the parent needs {ok, errors}"
+    return
+  if not report.jget("ok").getBool():
+    result.error = "invalid validation_report: the validator refused the graph"
+    return
+  let graph = payload.jget("graph_json")
+  if graph.kind != JObject:
+    result.error = "graph_json failed validation: not an object"
+    return
+  try:
+    discard validateSkillGraph(graph)
+  except CatchableError as exc:
+    result.error = "graph_json failed validation: " & exc.msg
+    return
+  let intents = payload.jget("tool_intents")
+  if intents.kind != JArray or intents.len > 0:
+    result.error = "graph-builder tool_intents must stay empty"
+    return
+  result.reply = payload.jget("reply").getStr()
+  if result.reply.strip().len == 0:
+    result.error = "graph-builder answered nothing"
+    return
+  result.graphJson = graph
+  result.validationReport = report
+  let facts = payload.jget("facts_to_keep")
+  if facts.kind == JArray:
+    result.factsToKeep = facts
+  let usage = payload.jget("usage")
+  if usage.kind == JObject:
+    result.usage = usage
+  var accepted = newJArray()
+  let traces = payload.jget("trace_events")
+  if traces.kind == JArray:
+    for ev in traces:
+      if ev.kind != JObject:
+        inc result.droppedTraceEvents
+        continue
+      let kind = ev.jget("type").getStr()
+      if kind notin childTypes or kind == "cost":
+        # A proposal nothing here can map, or a charge the usage path
+        # already owns: counted as dropped so one call is one charge.
+        inc result.droppedTraceEvents
+        continue
+      accepted.add(ev)
+  result.traceEvents = accepted
+  result.ok = true
+
+proc hasCostLine(childLines: seq[JsonNode]): bool =
+  ## True when the worker already booked its own spend: the cost child
+  ## line owns the charge, so the payload's usage must not book a second.
+  for child in childLines:
+    if child.kind == JObject and child.jget("type").getStr() == "cost":
+      return true
+
+proc graphBuilderAnswer(agent, traceId, turnId, route, reason: string,
+    parcel: JsonNode, outcome: WorkerOutcome, notify: Observer): JsonNode =
+  ## One graph-builder turn through the gate: the reply plus the accepted
+  ## proposals on success, `%*{"fail_open": true}` plus a
+  ## `delegation_error` on anything the parent cannot vouch for.
+  let wb = graphBuilderWriteBack(parcel, delegateDonePayload(outcome.childLines))
+  if not wb.ok:
+    if not notify.isNil:
+      notify("delegation_error",
+        %*{"agent": agent, "route": route, "reason": reason,
+           "error": wb.error, "trace_id": traceId, "turn_id": turnId})
+    return %*{"fail_open": true}
+  if not notify.isNil:
+    var proposals: seq[JsonNode] = @[]
+    for ev in wb.traceEvents:
+      proposals.add(makeChildLine(ev.jget("type").getStr(), traceId,
+        turnId, agent, outcome.pid, ev.jget("payload")))
+    if wb.usage.kind == JObject and wb.usage.len > 0 and
+        not hasCostLine(outcome.childLines):
+      # The same `cost` pair the worker's own line produces (slice 10):
+      # one mapping, one ledger row, never two for one call.
+      proposals.add(makeChildLine("cost", traceId, turnId, agent,
+        outcome.pid, wb.usage))
+    if proposals.len > 0:
+      for pair in delegateTracePairs(proposals):
+        notify(pair.kind, pair.ev)
+  result = newJObject()
+  result["reply"] = %wb.reply
+  result["tool_calls"] = newJArray()
+  result["iterations"] = %1
+  result["graph_json"] = wb.graphJson
+  result["validation_report"] = wb.validationReport
+  result["facts_to_keep"] = wb.factsToKeep
+  result["trace_events"] = wb.traceEvents
+  result["trace_events_dropped"] = %wb.droppedTraceEvents
 
 proc makeDelegateFn*(agent, binary, traceId, turnId: string,
     runner: WorkerRunner, timeoutMs = delegateDefaultTimeoutMs,
@@ -194,6 +457,13 @@ proc makeDelegateFn*(agent, binary, traceId, turnId: string,
   ## what every caller gets today. `contextFn` (T21-D) fills the task
   ## line from gated retrieval, truncated and marked; nil keeps today's
   ## empty `context`.
+  ##
+  ## T3: a `graph-builder:<slug>` route gets the `v=2` parcel the parent
+  ## builds (`delegateGraphBuilderTaskLine`), and its `done` payload goes
+  ## through `graphBuilderWriteBack` before it is answered: the reply and
+  ## the accepted facts/proposals on success, `fail_open` plus a
+  ## `delegation_error` on anything the gate refuses. Every other route
+  ## keeps the v1 line and the slice-1 answer byte for byte.
   result = proc(state: JsonNode, notify: Observer): JsonNode {.closure.} =
     let wanted = state.jget("route").getStr(agent)
     if wanted != agent:
@@ -209,9 +479,17 @@ proc makeDelegateFn*(agent, binary, traceId, turnId: string,
       notify("delegation",
         delegateEdge("orchestrator", agent, traceId, turnId, route,
           reason))
-    let outcome = runWorker(delegateArgv(binary, agent),
-      delegateTaskLine(traceId, turnId, task, if contextFn.isNil: "" else: truncateContext(contextFn(task)), timeoutMs,
-        maxToolCalls, model), secs, runner)
+    let contextText = if contextFn.isNil: ""
+                      else: truncateContext(contextFn(task))
+    let parcel =
+      if isGraphBuilderRoute(agent):
+        delegateGraphBuilderTaskLine(traceId, turnId, task, contextText,
+          state.jget("goal"), state.jget("targets"),
+          state.jget("context_curated"), timeoutMs, maxToolCalls, model)
+      else:
+        delegateTaskLine(traceId, turnId, task, contextText, timeoutMs,
+          maxToolCalls, model)
+    let outcome = runWorker(delegateArgv(binary, agent), parcel, secs, runner)
     for pair in delegateTracePairs(outcome.childLines):
       if not notify.isNil:
         notify(pair.kind, pair.ev)
@@ -234,6 +512,9 @@ proc makeDelegateFn*(agent, binary, traceId, turnId: string,
       # empty reruns the full local loop (fail-open duplicates work
       # instead of dropping the turn). No reply, no claim.
       return %*{"fail_open": true}
+    if isGraphBuilderRoute(agent):
+      return graphBuilderAnswer(agent, traceId, turnId, route, reason,
+        parcel, outcome, notify)
     %*{"reply": res.reply, "tool_calls": %res.toolCalls,
         "iterations": res.iterations}
 
