@@ -813,3 +813,170 @@ suite "delegate T3 graph-builder write-back":
     assert costs == 1  # the payload usage only: a proposed cost is dropped
     assert ans["trace_events"].len == 1
     assert ans["trace_events_dropped"].getInt() == 3
+
+## T4 (S5): the same turn spoken as minimal A2A. Phase 1 adds no network:
+## the parent frames the `v=2` parcel as one JSON-RPC 2.0 `message/send`
+## request, the supervisor writes the request's `params` (the parcel
+## itself, so the child contract never changes), and the supervised turn
+## is read back as a `tasks/get` task: the `done` artifacts, the events and
+## the cost. `tasks/cancel` is the supervisor's own kill path, and any
+## non-completed task fails open with a `delegation_error` and no reply.
+## The T3 gate still decides what a completed turn may keep.
+
+suite "delegate T4 A2A stdio mapping":
+
+  test "message/send carries the v2 parcel as its params":
+    let parcel = gbParcel()
+    let req = makeA2aMessageSend("t_2", parcel)
+    assert req["jsonrpc"].getStr() == "2.0"
+    assert req["id"].getStr() == "t_2"
+    assert req["method"].getStr() == "message/send"
+    var err = ""
+    assert parseTaskLine(req["params"], err), err
+    assert req["params"]["v"].getInt() == 2
+    assert req["params"]["goal"]["slug"].getStr() == "mi-skill"
+    assert req["params"]["targets"][0]["name"].getStr() == "summary"
+    assert req["params"]["context_curated"]["mem_text"].getStr() == "hechos"
+    assert req["params"]["capabilities"]["can_write"].len == 0
+    assert req["params"]["budget"]["max_tool_calls"].getInt() == 8
+    assert req["params"]["no_compile"].getBool()  # S4 stays the parent's
+    # The supervisor writes the request's params: the line the child reads
+    # is the same v2 parcel a v1/v2 reader already knew.
+    assert a2aSendParcel(req) == parcel
+    assert a2aSendParcel(%*{"jsonrpc": "2.0", "method": "tasks/get"}) ==
+      %*{}
+    assert a2aSendParcel(%*{"jsonrpc": "1.0", "method": "message/send",
+      "params": {"v": 2}}) == %*{}
+
+  test "tasks/get reads the supervised turn back as done, events and cost":
+    let lines = @[
+      makeChildLine("event", "t_1", "t_2", "graph-builder:mi-skill",
+        4321, %*{"kind": "node_end", "node": "summary"}),
+      makeChildLine("cost", "t_1", "t_2", "graph-builder:mi-skill",
+        4321, %*{"kind": "skill_graph", "in": 5, "out": 7}),
+      makeChildLine("done", "t_1", "t_2", "graph-builder:mi-skill",
+        4321, gbPayload())]
+    let task = a2aTaskFromOutcome("t_2",
+      WorkerOutcome(exitCode: 0, childLines: lines, pid: 4321))
+    assert task["id"].getStr() == "t_2"
+    assert task["status"]["state"].getStr() == "completed"
+    assert task["artifacts"]["reply"].getStr() == "draft ready"
+    assert task["artifacts"]["graph_json"]["name"].getStr() == "mi-skill"
+    assert task["events"].len == 1
+    assert task["events"][0]["node"].getStr() == "summary"
+    assert task["cost"].len == 1
+    assert task["cost"][0]["in"].getInt() == 5
+    assert task["cost"][0]["out"].getInt() == 7
+    # get and cancel name the task the turn minted.
+    let get = makeA2aTasksGet("t_1", "t_2")
+    assert get["jsonrpc"].getStr() == "2.0"
+    assert get["method"].getStr() == "tasks/get"
+    assert get["params"]["id"].getStr() == "t_2"
+    assert makeA2aTasksCancel("t_1", "t_2")["method"].getStr() ==
+      "tasks/cancel"
+    for meth in ["message/send", "tasks/get", "tasks/cancel"]:
+      assert isA2aMethod(meth)
+    assert not isA2aMethod("tasks/send")
+    assert not isA2aMethod("")
+
+  test "a task state nothing can name never reads as completed":
+    let task = makeA2aTask("t_2", "done", newJString("nope"), %*{},
+      %*{})
+    assert task["status"]["state"].getStr() == "failed"
+    assert task["artifacts"] == %*{}
+    assert task["events"].len == 0
+    assert task["cost"].len == 0
+
+  test "the delegate writes the request's parcel on the supervised stdio":
+    var sent: seq[JsonNode] = @[]
+    let doneLine = makeChildLine("done", "t_1", "t_2",
+      "graph-builder:mi-skill", 0, gbPayload())
+    let fn = makeDelegateFn("graph-builder:mi-skill", "waku", "t_1",
+      "t_2", gbRunner(doneLine, sent))
+    let ans = fn(gbState(), nil)
+    assert ans["reply"].getStr() == "draft ready"
+    assert sent.len == 1
+    var err = ""
+    assert parseTaskLine(sent[0], err), err
+    assert sent[0]["v"].getInt() == 2
+    assert sent[0]["no_compile"].getBool()
+    assert sent[0]["capabilities"]["can_write"].len == 0
+    assert sent[0]["goal"]["slug"].getStr() == "mi-skill"
+
+  test "a cancel on the kill path fails open with a delegation_error":
+    var sent: seq[JsonNode] = @[]
+    let killed: WorkerRunner = proc(argv: seq[string], stdinText: string,
+        timeoutSec: int): tuple[res: ProcResult, pid: int] {.closure.} =
+      sent.add(parseJson(stdinText))
+      (res: ProcResult(timedOut: true, code: 124, stdout: "", stderr: ""),
+        pid: 4321)
+    var seen: seq[tuple[kind: string, ev: JsonNode]] = @[]
+    let fn = makeDelegateFn("graph-builder:mi-skill", "waku", "t_1",
+      "t_2", killed)
+    let ans = fn(gbState(), proc(kind: string, ev: JsonNode) =
+      seen.add((kind, copy(ev))))
+    assert ans["fail_open"].getBool(false)
+    assert not ans.hasKey("reply")  # no reply: the turn answers nothing
+    assert sent.len == 1
+    var kinds: seq[string] = @[]
+    for pair in seen:
+      kinds.add(pair.kind)
+    assert kinds[0] == "delegation"
+    let errors = gbErrors(seen)
+    assert errors.len == 1
+    assert errors[0].startsWith("A2A task canceled: ")
+    assert errors[0].contains("worker timed out")
+    let canceled = a2aTaskFromOutcome("t_2",
+      WorkerOutcome(timedOut: true, exitCode: 124, shouldFailOpen: true,
+        error: "worker timed out", pid: 4321))
+    assert canceled["status"]["state"].getStr() == "canceled"
+    assert canceled["artifacts"] == %*{}
+    assert canceled["events"].len == 0
+
+  test "failed supervision names the A2A state and the supervisor reason":
+    let refused: WorkerRunner = proc(argv: seq[string], stdinText: string,
+        timeoutSec: int): tuple[res: ProcResult, pid: int] {.closure.} =
+      (res: ProcResult(timedOut: false, code: 2, stdout: "",
+        stderr: "boom"), pid: 0)
+    var seen: seq[tuple[kind: string, ev: JsonNode]] = @[]
+    let fn = makeDelegateFn("graph-builder:mi-skill", "waku", "t_1",
+      "t_2", refused)
+    let ans = fn(gbState(), proc(kind: string, ev: JsonNode) =
+      seen.add((kind, copy(ev))))
+    assert ans["fail_open"].getBool(false)
+    let errors = gbErrors(seen)
+    assert errors.len == 1
+    assert errors[0] == "A2A task failed: worker exit code 2"
+
+  test "a graph-builder that answers nothing reads as a failed task":
+    let doneLine = makeChildLine("done", "t_1", "t_2",
+      "graph-builder:mi-skill", 0, %*{"reply": "  "})
+    var sent: seq[JsonNode] = @[]
+    var seen: seq[tuple[kind: string, ev: JsonNode]] = @[]
+    let fn = makeDelegateFn("graph-builder:mi-skill", "waku", "t_1",
+      "t_2", gbRunner(doneLine, sent))
+    let ans = fn(gbState(), proc(kind: string, ev: JsonNode) =
+      seen.add((kind, copy(ev))))
+    assert ans["fail_open"].getBool(false)
+    assert gbErrors(seen) == @["A2A task failed: no reply"]
+
+  test "the A2A path keeps the T3 no_compile gate":
+    var payload = gbPayload()
+    payload["no_compile"] = %false
+    let doneLine = makeChildLine("done", "t_1", "t_2",
+      "graph-builder:mi-skill", 0, payload)
+    var sent: seq[JsonNode] = @[]
+    var seen: seq[tuple[kind: string, ev: JsonNode]] = @[]
+    let fn = makeDelegateFn("graph-builder:mi-skill", "waku", "t_1",
+      "t_2", gbRunner(doneLine, sent))
+    let ans = fn(gbState(), proc(kind: string, ev: JsonNode) =
+      seen.add((kind, copy(ev))))
+    assert ans["fail_open"].getBool(false)
+    assert not ans.hasKey("graph_json")
+    let errors = gbErrors(seen)
+    assert errors.len == 1
+    assert errors[0].contains("compile")
+    # The parcel the parent put on the wire still promised no_compile: the
+    # gate refuses the child's revocation, not the parent's own promise.
+    assert sent.len == 1
+    assert sent[0]["no_compile"].getBool()

@@ -16,7 +16,7 @@ Two-line header: the orchestrator spawns a clone of itself as graph-builder to a
 - [x] T1 (S5): `v=2` wire extension in `delegation.nim` plus readers — route: inline
 - [x] T2 (S1,S2): `graph-builder` worker role with explicit targets + curated context, read-only — route: worker
 - [x] T3 (S3,S4): parent write-back (facts/traces) and `no_compile` gate — route: worker
-- [ ] T4 (S5): A2A phase-1 stdio mapping (`message/send`, `tasks/get`, `tasks/cancel`) — route: worker
+- [x] T4 (S5): A2A phase-1 stdio mapping (`message/send`, `tasks/get`, `tasks/cancel`) — route: worker
 - [ ] T5 (S6): deterministic evals + rulebook + full suite — route: inline
 - [ ] T6: A2A phase-2 loopback HTTP + `agent.json` + SSE — route: worker (later slice)
 
@@ -26,3 +26,4 @@ Two-line header: the orchestrator spawns a clone of itself as graph-builder to a
 - L2: T1 landed test-first (RED undeclared makeTaskLineV2, GREEN v2 round-trip + v1 compat + payload). Verified: test_delegation 9/9, test_delegate green, test_plugin_workers green, test_workflows green, rulebook 17/17. Risk: none (additive wire, old readers ignore new keys).
 - L3: T2 landed via worker (mxdlfaur-6-i8ox). Verified inline: test_graph_builder 14/14, test_delegation 9/9, test_delegate green, test_plugin_workers green, test_workflows green, test_cli 38/38, rulebook 17/17. Assess: medium, writerSelfVerification (native untracked-declaration gap).
 - L4: T3 landed via worker (mxdn5esb-7-kkp0). Verified inline: test_delegate 52/52, test_delegation 9/9, test_graph_builder 14/14, test_workflows green, rulebook 17/17. Parent builds v2 parcel with no_compile + read allowlist, gates done payload with fail-open. Risk: none (gate-only, no state.db writes here).
+- L5: T4 landed via worker (mxdo8cru-8-i7qs). Verified inline: test_delegate 60/60, test_delegation 9/9, test_graph_builder 14/14, test_supervisor 8/8, test_workflows green, rulebook 17/17. Phase-1 A2A over stdio supervisor, no network. Risk: none (parent-side framing, same-binary contract byte-identical).

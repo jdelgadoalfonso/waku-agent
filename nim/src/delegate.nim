@@ -10,6 +10,13 @@
 ## `v=2` `done` payload (`graphBuilderWriteBack`), the read-only
 ## capability allowlist it puts on the parcel, and the `no_compile`
 ## promise S4 keeps in human hands.
+##
+## T4 adds the phase-1 A2A mapping of that same turn: the parcel travels
+## as one JSON-RPC `message/send`, the supervisor still writes the
+## request's `params` (the parcel) on stdin, and the supervised turn is
+## read back as a `tasks/get` task. `tasks/cancel` is the supervisor's
+## kill path, and every non-completed task fails open with the reason.
+## No network, no `agent.json`, no SSE: phase 2 owns those.
 
 import std/json
 import std/strutils
@@ -435,6 +442,56 @@ proc graphBuilderAnswer(agent, traceId, turnId, route, reason: string,
   result["trace_events"] = wb.traceEvents
   result["trace_events_dropped"] = %wb.droppedTraceEvents
 
+## T4 (S5): the graph-builder turn as a phase-1 A2A task. `message/send`
+## carries the `v=2` parcel (the supervisor writes the request's params),
+## and `tasks/get` reads the supervised turn back: the state, the `done`
+## artifacts, the events and the cost. `tasks/cancel` is the supervisor's
+## kill path — `timedOut` — so cancel and deadline are one mapping, and
+## both fail open.
+
+proc a2aTaskState*(outcome: WorkerOutcome): string =
+  ## `tasks/get`'s `status.state` for one supervised turn. `canceled` is
+  ## the supervisor's kill (a deadline or a cancel request: the same
+  ## path); `failed` is any supervision that cannot answer — non-zero
+  ## exit, no valid child line, or no reply; `completed` needs a `done`
+  ## reply, so nothing empty ever reads as a finished task.
+  if outcome.timedOut:
+    return "canceled"
+  if outcome.shouldFailOpen:
+    return "failed"
+  if delegateReply(outcome.childLines).strip().len == 0:
+    return "failed"
+  "completed"
+
+proc a2aTaskError*(state: string, outcome: WorkerOutcome): string =
+  ## The one reason a non-completed task puts on `delegation_error`: the
+  ## A2A state plus the supervisor's own words, so the turn says what the
+  ## task ended as without hiding why the process stopped.
+  let why =
+    if outcome.error.len > 0: outcome.error
+    elif state == "canceled": "worker canceled"
+    else: "no reply"
+  "A2A task " & state & ": " & why
+
+proc a2aTaskFromOutcome*(taskId: string, outcome: WorkerOutcome): JsonNode =
+  ## The `tasks/get` result for one supervised turn: the `done` payload as
+  ## the task's artifacts, the `event`/`text` payloads as events, and the
+  ## `cost` payloads as cost, in wire order. The payloads already carry
+  ## the trace id, turn id, agent and pid, so identity stays the parent's
+  ## and no second copy is minted here.
+  let artifacts = delegateDonePayload(outcome.childLines)
+  var events = newJArray()
+  var cost = newJArray()
+  for child in outcome.childLines:
+    if child.kind != JObject:
+      continue
+    let payload = child.jget("payload")
+    case child.jget("type").getStr()
+    of "event", "text": events.add(payload)
+    of "cost": cost.add(payload)
+    else: discard
+  makeA2aTask(taskId, a2aTaskState(outcome), artifacts, events, cost)
+
 proc makeDelegateFn*(agent, binary, traceId, turnId: string,
     runner: WorkerRunner, timeoutMs = delegateDefaultTimeoutMs,
     maxToolCalls = delegateDefaultMaxToolCalls,
@@ -464,6 +521,14 @@ proc makeDelegateFn*(agent, binary, traceId, turnId: string,
   ## the accepted facts/proposals on success, `fail_open` plus a
   ## `delegation_error` on anything the gate refuses. Every other route
   ## keeps the v1 line and the slice-1 answer byte for byte.
+  ##
+  ## T4: that same graph-builder turn travels as one A2A `message/send`.
+  ## The request's `params` ARE the parcel, so `runWorker` still writes one
+  ## `v=2` line on stdin (the child contract is untouched), and the turn
+  ## is read back as a `tasks/get` task. A `canceled` (the supervisor's
+  ## kill) or `failed` task fails open here with the A2A state and the
+  ## supervisor's reason on `delegation_error`; only a `completed` task
+  ## reaches the T3 gate, so no refusal path skips it.
   result = proc(state: JsonNode, notify: Observer): JsonNode {.closure.} =
     let wanted = state.jget("route").getStr(agent)
     if wanted != agent:
@@ -481,18 +546,39 @@ proc makeDelegateFn*(agent, binary, traceId, turnId: string,
           reason))
     let contextText = if contextFn.isNil: ""
                       else: truncateContext(contextFn(task))
+    let graphBuilder = isGraphBuilderRoute(agent)
     let parcel =
-      if isGraphBuilderRoute(agent):
+      if graphBuilder:
         delegateGraphBuilderTaskLine(traceId, turnId, task, contextText,
           state.jget("goal"), state.jget("targets"),
           state.jget("context_curated"), timeoutMs, maxToolCalls, model)
       else:
         delegateTaskLine(traceId, turnId, task, contextText, timeoutMs,
           maxToolCalls, model)
-    let outcome = runWorker(delegateArgv(binary, agent), parcel, secs, runner)
+    # The A2A frame is the parent's: the supervisor carries the request's
+    # params, so the same parcel crosses the wire and the same turn names
+    # the task.
+    var wire = parcel
+    if graphBuilder:
+      wire = a2aSendParcel(makeA2aMessageSend(turnId, parcel))
+    let outcome = runWorker(delegateArgv(binary, agent), wire, secs, runner)
     for pair in delegateTracePairs(outcome.childLines):
       if not notify.isNil:
         notify(pair.kind, pair.ev)
+    if graphBuilder:
+      let a2aTask = a2aTaskFromOutcome(turnId, outcome)
+      let taskState = a2aTask["status"]["state"].getStr()
+      if taskState != "completed":
+        # `tasks/cancel` and the supervisor's deadline are the same kill
+        # path: fail open with the state on the turn and no reply.
+        if not notify.isNil:
+          notify("delegation_error",
+            %*{"agent": agent, "route": route, "reason": reason,
+               "error": a2aTaskError(taskState, outcome),
+               "trace_id": traceId, "turn_id": turnId})
+        return %*{"fail_open": true}
+      return graphBuilderAnswer(agent, traceId, turnId, route, reason,
+        parcel, outcome, notify)
     if outcome.shouldFailOpen:
       # A worker that ran and failed leaves its reason on the turn:
       # timeout, non-zero exit, or no valid child lines. Silent only
@@ -512,9 +598,6 @@ proc makeDelegateFn*(agent, binary, traceId, turnId: string,
       # empty reruns the full local loop (fail-open duplicates work
       # instead of dropping the turn). No reply, no claim.
       return %*{"fail_open": true}
-    if isGraphBuilderRoute(agent):
-      return graphBuilderAnswer(agent, traceId, turnId, route, reason,
-        parcel, outcome, notify)
     %*{"reply": res.reply, "tool_calls": %res.toolCalls,
         "iterations": res.iterations}
 

@@ -22,6 +22,11 @@
 ## parse, and validate only. No spawning, no file IO, no `getpid`
 ## (that would widen the dependency surface), so tests stay
 ## deterministic.
+##
+## T4 (S5) adds the phase-1 A2A framing, and it stays just as pure: the
+## parent wraps the `v=2` parcel in a JSON-RPC 2.0 `message/send` request
+## and reads the supervised turn back as a `tasks/get` task. There is no
+## network, no `agent.json`, no SSE and no new dependency here.
 
 import std/json
 import std/strutils
@@ -225,3 +230,86 @@ proc parseChildLine*(node: JsonNode, err: var string): bool =
     return false
   err = ""
   true
+
+## T4 (S5): minimal A2A over the same stdio transport. Phase 1 adds no
+## network. The parent frames the `v=2` parcel it already builds as one
+## JSON-RPC 2.0 `message/send` request, and the supervisor writes that
+## request's `params` — the parcel itself — so the child half keeps
+## reading exactly one v2 line and no worker changes. The supervised turn
+## comes back as a task (`tasks/get`): the state, the `done` artifacts,
+## the events and the cost are the child lines it emitted. `tasks/cancel`
+## names the same task, and the cancel is the supervisor's own kill path
+## (a deadline), which the parent answers fail-open like any timeout.
+## Phase 2 owns `agent.json`, HTTP and SSE; nothing here dials anywhere.
+
+const a2aJsonRpcVersion* = "2.0"
+const a2aMessageSend* = "message/send"
+const a2aTasksGet* = "tasks/get"
+const a2aTasksCancel* = "tasks/cancel"
+const a2aMethods* = @[a2aMessageSend, a2aTasksGet, a2aTasksCancel]
+  ## The three methods phase 1 speaks. Anything else is not A2A here.
+const a2aTaskStates* = @["submitted", "working", "completed", "failed",
+  "canceled"]
+  ## The A2A lifecycle. Phase 1 only ever answers the three terminal ones:
+  ## the parent speaks after supervision, so `submitted`/`working` are
+  ## vocabulary a phase-2 server may use while a turn is still live.
+
+proc isA2aMethod*(meth: string): bool =
+  meth in a2aMethods
+
+proc makeA2aRequest*(id, meth: string, params: JsonNode): JsonNode =
+  ## One JSON-RPC 2.0 request. `id` is the turn id, so the request, the
+  ## A2A task and the one supervised process correlate without a registry.
+  ## `params` must be an object; anything else rides as `{}` rather than a
+  ## request nobody can read.
+  let safe = if params.kind == JObject: params else: %*{}
+  %*{"jsonrpc": a2aJsonRpcVersion, "id": id, "method": meth,
+      "params": safe}
+
+proc makeA2aMessageSend*(id: string, parcel: JsonNode): JsonNode =
+  ## `message/send` for one `v=2` parcel (S5): the parcel IS the `params`,
+  ## so the object the parent validated is the object that crosses the
+  ## wire. `parseTaskLine` is what says a parcel is valid; the pins call
+  ## it on `params`, so an invalid parcel can never be framed as sent.
+  makeA2aRequest(id, a2aMessageSend, parcel)
+
+proc a2aSendParcel*(request: JsonNode): JsonNode =
+  ## The `v=2` parcel a `message/send` request carries: its `params`. This
+  ## is the exact object the supervisor writes on stdin, so phase 1 keeps
+  ## the child contract byte for byte. `{}` for anything that is not a
+  ## JSON-RPC 2.0 `message/send`: nothing can run it, and the caller fails
+  ## open exactly like a worker that never answered.
+  if request.kind == JObject and
+      request.jget("jsonrpc").getStr() == a2aJsonRpcVersion and
+      request.jget("method").getStr() == a2aMessageSend:
+    let params = request.jget("params")
+    if params.kind == JObject:
+      return params
+  %*{}
+
+proc makeA2aTasksGet*(id, taskId: string): JsonNode =
+  ## `tasks/get` for the task a turn minted. The task id is the `turn_id`:
+  ## one turn is one supervised process, so no separate registry exists.
+  makeA2aRequest(id, a2aTasksGet, %*{"id": taskId})
+
+proc makeA2aTasksCancel*(id, taskId: string): JsonNode =
+  ## `tasks/cancel` for the same task. Phase 1 has no live-task registry:
+  ## cancel is the supervisor's kill path (`timedOut`), the one answer a
+  ## deadline already produces, and it fails open like any timeout.
+  makeA2aRequest(id, a2aTasksCancel, %*{"id": taskId})
+
+proc makeA2aTask*(taskId, state: string, artifacts, events,
+    cost: JsonNode): JsonNode =
+  ## One `tasks/get` result: the id, the lifecycle `state`, and the three
+  ## payload groups a supervised turn produced — the `done` payload
+  ## (`artifacts`), the `event`/`text` payloads in wire order, and the
+  ## `cost` payloads in wire order. A state this module cannot name reads
+  ## as `failed`, so an unknown task never looks finished; non-object
+  ## artifacts and non-array groups coerce to empty, so no row is
+  ## half-drawn.
+  let safeState = if state in a2aTaskStates: state else: "failed"
+  let safeArtifacts = if artifacts.kind == JObject: artifacts else: %*{}
+  let safeEvents = if events.kind == JArray: events else: newJArray()
+  let safeCost = if cost.kind == JArray: cost else: newJArray()
+  %*{"id": taskId, "status": {"state": safeState},
+      "artifacts": safeArtifacts, "events": safeEvents, "cost": safeCost}
