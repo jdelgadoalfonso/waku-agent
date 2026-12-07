@@ -54,3 +54,39 @@ suite "delegation contract T1.1":
       assert isKnownChildType(kind)
     assert not isKnownChildType("route")
     assert not isKnownChildType("")
+
+suite "delegation contract v2 graph-builder":
+  test "v2 task line round-trips with goal targets curated capabilities no_compile":
+    let goal = %*{"kind": "skill", "slug": "mi-skill",
+      "when_to_use": "cuando se usa", "tasks": ["tag1"],
+      "contract": "devuelve grafo"}
+    let targets = %*[{"name": "llm-summary", "kind": "llm"}]
+    let curated = %*{"mem_text": "hechos", "skill_md": "# SKILL",
+      "cards": []}
+    let caps = %*{"can_read": ["validator_dryrun"], "can_write": []}
+    let line = makeTaskLineV2("t_abc", "t_def", "build mi-skill", "ctx",
+      30000, 8, goal, targets, curated, caps, "", true)
+    var err = ""
+    assert parseTaskLine(line, err), err
+    assert line["v"].getInt() == 2
+    assert taskGoal(line) == goal
+    assert taskTargets(line) == targets
+    assert taskContextCurated(line) == curated
+    assert taskCapabilities(line) == caps
+    assert taskNoCompile(line) == true
+
+  test "v1 lines still parse after v2 lands":
+    var err = ""
+    assert parseTaskLine(makeTaskLine("t_1", "t_2", "echo hi", "", 1, 1), err)
+    assert parseChildLine(makeChildLine("done", "t_1", "t_2", "gather", 0,
+      %*{"reply": "hi"}), err)
+
+  test "v2 done payload carries graph_json and validation_report":
+    let payload = makeGraphBuilderPayload("listo", %*{"name": "g"},
+      %*{"ok": true, "errors": []}, %*[], %*[], %*[], %*{"kind": "plugin"}, %*[])
+    assert payload["graph_json"]["name"].getStr() == "g"
+    assert payload["validation_report"]["ok"].getBool() == true
+    assert payload["facts_to_keep"].kind == JArray
+    let line = makeChildLine("done", "t_1", "t_2", "graph-builder:mi-skill", 0, payload)
+    var err = ""
+    assert parseChildLine(line, err), err
