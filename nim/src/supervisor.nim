@@ -12,9 +12,11 @@ import std/monotimes
 import std/os
 import std/osproc
 import std/streams
+import std/strtabs
 import std/strutils
 import std/times
 
+import ./a2a
 import ./delegation
 import ./tools
 
@@ -58,56 +60,148 @@ proc collectChildLines*(output: string): tuple[lines: seq[JsonNode],
       inc bad
   (lines: lines, malformed: bad)
 
-proc defaultWorkerRunner*(argv: seq[string], stdinText: string,
-    timeoutSec: int): tuple[res: ProcResult, pid: int] =
-  ## Live path: write the task line, wait to `timeoutSec`, kill past
-  ## the deadline. Mirrors `tools.runProcess` outcomes. The `pid` is
-  ## the observed child pid via `processID`, 0 when the child never
-  ## started.
+proc spawnWorker(argv: seq[string], env: StringTableRef = nil):
+    tuple[p: Process, pid: int, err: string] =
+  ## Start one worker process. `err` is set (and `p` nil) when it
+  ## cannot start, which the callers answer as exit 127.
   if argv.len == 0:
-    return (res: ProcResult(timedOut: false, code: 127, stdout: "",
-      stderr: "no command"), pid: 0)
-  var p: Process
+    return (p: nil, pid: 0, err: "no command")
   try:
-    p = startProcess(argv[0], args = argv[1 .. ^1],
+    let child = startProcess(argv[0], args = argv[1 .. ^1], env = env,
       options = {poUsePath})
+    (p: child, pid: child.processID, err: "")
   except OSError as exc:
-    return (res: ProcResult(timedOut: false, code: 127, stdout: "",
-      stderr: exc.msg), pid: 0)
-  let observedPid = p.processID
+    (p: nil, pid: 0, err: exc.msg)
+
+proc writeWorkerInput(p: Process, stdinText: string) =
+  ## The task line, then EOF: a worker that kept reading would hang on
+  ## a parent that already went away.
   try:
     write(p.inputStream, stdinText & "\n")
     flush(p.inputStream)
     close(p.inputStream)
   except OSError, IOError:
     discard
-  let deadline = getMonoTime() + initDuration(seconds = timeoutSec)
+
+proc waitWorker(p: Process,
+    timeoutSec: int): tuple[timedOut: bool, code: int] =
+  ## Wait to the deadline, kill past it (exit 124, like `runProcess`).
+  let deadline = getMonoTime() + initDuration(seconds = max(0, timeoutSec))
   while p.running and getMonoTime() < deadline:
     sleep(50)
-  var timedOut = false
-  var code = 0
   if p.running:
     try:
       p.kill()
     except OSError:
       discard
-    timedOut = true
-    code = 124
-  else:
-    code = p.waitForExit()
-  var stdoutText = ""
-  var stderrText = ""
+    return (timedOut: true, code: 124)
+  (timedOut: false, code: p.waitForExit())
+
+proc readWorkerOutput(p: Process): tuple[stdout, stderr: string] =
+  ## Drain both pipes after the process is done (or killed) and close it.
   try:
-    stdoutText = readAll(p.outputStream)
+    result.stdout = readAll(p.outputStream)
   except OSError, IOError:
     discard
   try:
-    stderrText = readAll(p.errorStream)
+    result.stderr = readAll(p.errorStream)
   except OSError, IOError:
     discard
   p.close()
-  (res: ProcResult(timedOut: timedOut, code: code, stdout: stdoutText,
-    stderr: stderrText), pid: observedPid)
+
+proc stdioWorkerRunner*(argv: seq[string], stdinText: string,
+    timeoutSec: int): tuple[res: ProcResult, pid: int] =
+  ## Phase 1: write the task line, wait to `timeoutSec`, kill past the
+  ## deadline. Mirrors `tools.runProcess` outcomes. The `pid` is the
+  ## observed child pid via `processID`, 0 when the child never started.
+  let started = spawnWorker(argv)
+  if started.p.isNil:
+    return (res: ProcResult(timedOut: false, code: 127, stdout: "",
+      stderr: started.err), pid: 0)
+  writeWorkerInput(started.p, stdinText)
+  let waited = waitWorker(started.p, timeoutSec)
+  let output = readWorkerOutput(started.p)
+  (res: ProcResult(timedOut: waited.timedOut, code: waited.code,
+    stdout: output.stdout, stderr: output.stderr), pid: started.pid)
+
+proc isGraphBuilderSpawn(argv: seq[string]): bool =
+  ## Phase 2 is for the graph-builder clone only: the other worker
+  ## roles never serve the loopback surface.
+  for arg in argv:
+    if arg.startsWith(graphBuilderAgentPrefix):
+      return true
+  false
+
+proc makeA2aWorkerRunner*(exchange: A2aExchangeFn = nil,
+    reservePort: A2aPortFn = nil, mintToken: A2aTokenFn = nil,
+    fallback: WorkerRunner = nil): WorkerRunner =
+  ## T6: the parent half of the phase-2 surface. `WAKU_A2A_HTTP` plus a
+  ## graph-builder spawn is the only case that tries loopback HTTP;
+  ## every other spawn and every failure keeps `fallback` byte for byte.
+  ## The parcel is always written on stdin too, so the child's own
+  ## bind-failure fallback still runs the turn over stdio.
+  let ex = if exchange.isNil: a2aExchange else: exchange
+  let reserve = if reservePort.isNil: reserveLoopbackPort else: reservePort
+  let mint = if mintToken.isNil: mintA2aToken else: mintToken
+  let stdioFn = if fallback.isNil: stdioWorkerRunner else: fallback
+  result = proc(argv: seq[string], stdinText: string,
+      timeoutSec: int): tuple[res: ProcResult, pid: int] {.closure.} =
+    if not a2aHttpOn(getEnv(a2aHttpEnv)) or not isGraphBuilderSpawn(argv):
+      return stdioFn(argv, stdinText, timeoutSec)
+    var port = 0
+    var token = ""
+    try:
+      port = reserve()
+      token = mint()
+    except OSError:
+      # No entropy or no port: the stdio turn is still a valid answer.
+      return stdioFn(argv, stdinText, timeoutSec)
+    if port <= 0 or token.len == 0:
+      return stdioFn(argv, stdinText, timeoutSec)
+    var childEnv = newStringTable(modeCaseSensitive)
+    for key, value in envPairs():
+      childEnv[key] = value
+    childEnv[a2aHttpEnv] = "1"
+    childEnv[a2aPortEnv] = $port
+    childEnv[a2aTokenEnv] = token
+    childEnv[a2aDeadlineEnv] = $max(1000, timeoutSec * 1000 - 2000)
+    let started = spawnWorker(argv, childEnv)
+    if started.p.isNil:
+      return (res: ProcResult(timedOut: false, code: 127, stdout: "",
+        stderr: started.err), pid: 0)
+    let totalSec = max(1, timeoutSec)
+    let startedAt = getMonoTime()
+    writeWorkerInput(started.p, stdinText)
+    let answer = ex(port, token, a2aRequestBody(stdinText), totalSec * 1000)
+    if answer.ok:
+      # The child exits right after answering; a short grace covers it.
+      discard waitWorker(started.p, 5)
+      let output = readWorkerOutput(started.p)
+      var stdoutText = ""
+      for line in answer.lines:
+        stdoutText.add($line & "\n")
+      return (res: ProcResult(timedOut: false, code: 0,
+        stdout: stdoutText, stderr: output.stderr), pid: started.pid)
+    # The exchange did not answer: the child may have failed to bind and
+    # run the stdio turn, so wait what is left of the budget and read it.
+    let elapsed = (getMonoTime() - startedAt).inSeconds.int
+    let waited = waitWorker(started.p, max(1, totalSec - elapsed))
+    let output = readWorkerOutput(started.p)
+    if output.stdout.strip().len > 0:
+      return (res: ProcResult(timedOut: waited.timedOut, code: waited.code,
+        stdout: output.stdout, stderr: output.stderr), pid: started.pid)
+    (res: ProcResult(timedOut: waited.timedOut, code: waited.code,
+      stdout: output.stdout, stderr: "a2a exchange failed: " & answer.err),
+      pid: started.pid)
+
+proc defaultWorkerRunner*(argv: seq[string], stdinText: string,
+    timeoutSec: int): tuple[res: ProcResult, pid: int] =
+  ## Live path. With `WAKU_A2A_HTTP` off this is phase 1 byte for byte;
+  ## on, a graph-builder spawn first tries the phase-2 loopback
+  ## exchange and falls back to the stdio turn the parcel was written
+  ## for either way.
+  let runner = makeA2aWorkerRunner()
+  runner(argv, stdinText, timeoutSec)
 
 proc runWorker*(argv: seq[string], task: JsonNode, timeoutSec: int,
     runner: WorkerRunner): WorkerOutcome =
