@@ -84,7 +84,7 @@ proc taskGraphBuilderContextCurated*(line: string): JsonNode =
   except CatchableError:
     %*{}
 
-proc graphBuilderAgentName(task: JsonNode): string =
+proc graphBuilderAgentName*(task: JsonNode): string =
   ## The `agent` stamped on every child line. The slug comes from the
   ## parcel's own `goal.slug`, so the caller's `--agent
   ## graph-builder:<slug>` and the line agree; a v1 line with no goal

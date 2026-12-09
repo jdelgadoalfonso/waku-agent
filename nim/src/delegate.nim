@@ -297,6 +297,95 @@ proc capabilitiesError(caps: JsonNode, who: string): string =
       return who & " capabilities.can_read allows only validator_dryrun " &
         "and skillgen_dryrun (got '" & cap.getStr() & "')"
 
+proc parcelCapabilitiesError*(caps: JsonNode): string =
+  ## T7: the parcel's capability block must equal the allowlist exactly:
+  ## both dry runs present, nothing else, no writes. Missing is not
+  ## "nothing claimed" here — the parent always puts the block on the
+  ## wire, so a parcel without it never came from this parent.
+  if caps.kind != JObject:
+    return "graph-builder parcel capabilities must be an object"
+  let write = caps.jget("can_write")
+  if write.kind != JArray:
+    return "graph-builder parcel capabilities.can_write must be an array"
+  if write.len > 0:
+    return "graph-builder parcel capabilities.can_write must stay empty"
+  let read = caps.jget("can_read")
+  if read.kind != JArray:
+    return "graph-builder parcel capabilities.can_read must be an array"
+  if read.len != graphBuilderCanRead.len:
+    return "graph-builder parcel capabilities.can_read must name exactly " &
+      "validator_dryrun and skillgen_dryrun"
+  for cap in read:
+    if cap.kind != JString or cap.getStr() notin graphBuilderCanRead:
+      return "graph-builder parcel capabilities.can_read allows only " &
+        "validator_dryrun and skillgen_dryrun"
+  for want in graphBuilderCanRead:
+    var found = false
+    for cap in read:
+      if cap.kind == JString and cap.getStr() == want:
+        found = true
+    if not found:
+      return "graph-builder parcel capabilities.can_read must name exactly " &
+        "validator_dryrun and skillgen_dryrun"
+  ""
+
+proc routeSlugError*(parcel: JsonNode, route: string): string =
+  ## T7: the parcel's `goal.slug` must equal the route's slug suffix.
+  ## The route is `graph-builder:<slug>`; a parcel for another slug
+  ## (or none) never runs on this route, so a swapped parcel fails open.
+  let prefix = graphBuilderPrefix
+  if not route.startsWith(prefix) or route.len <= prefix.len:
+    return "graph-builder route must name a skill slug"
+  let want = route[prefix.len .. ^1].strip()
+  if want.len == 0:
+    return "graph-builder route must name a skill slug"
+  let got = taskGoal(parcel).jget("slug")
+  if got.kind != JString or got.getStr().strip() != want:
+    return "graph-builder parcel slug '" & got.getStr().strip() &
+      "' does not match route '" & route & "'"
+  ""
+
+proc modelMismatchError*(parcel, payload: JsonNode): string =
+  ## T7: when the parcel names a model, the reported usage must not name
+  ## another one. An unnamed parcel means "inherit", so any reported
+  ## model passes there; a named parcel pins the ledger to that model.
+  let asked = taskGraphBuilderModel(parcel)
+  if asked.len == 0:
+    return ""
+  let usage = payload.jget("usage")
+  if usage.kind != JObject:
+    return ""
+  let reported = usage.jget("model")
+  if reported.kind == JNull:
+    return ""
+  if reported.kind != JString:
+    return "graph-builder usage.model must be a string"
+  if reported.getStr().strip().len > 0 and reported.getStr() != asked:
+    return "graph-builder usage.model '" & reported.getStr() &
+      "' does not match parcel model '" & asked & "'"
+  ""
+
+proc containsCompileKey*(node: JsonNode): bool =
+  ## T7: true when any object in `node` carries a truthy compile/install
+  ## key, at any depth. The top-level payload check stays where it is;
+  ## this catches the same ask nested inside `graph_json`.
+  case node.kind
+  of JObject:
+    for key in graphBuilderCompileKeys:
+      if extraTruthy(node.jget(key)):
+        return true
+    for _, v in node:
+      if containsCompileKey(v):
+        return true
+    false
+  of JArray:
+    for v in node:
+      if containsCompileKey(v):
+        return true
+    false
+  else:
+    false
+
 proc compileIntentError(node: JsonNode): string =
   ## "" when nothing in `node` asks to compile or install. Truthy means a
   ## non-empty string/container or `true`, so `compile: []` is not a
@@ -320,21 +409,21 @@ proc graphBuilderWriteBack*(parcel, payload: JsonNode): GraphBuilderWriteBack =
   ## `done` payload (`delegateDonePayload`).
   ##
   ## Fail-open, in this order: a parcel without `no_compile:true` (S4), a
-  ## capability block wider than the allowlist in either direction, a
-  ## payload asking to compile or install, an invalid or unhappy
-  ## `validation_report`, a `graph_json` the existing validator refuses,
-  ## a non-empty `tool_intents` (the child proposes no effects at all),
-  ## and a blank reply. Each sets `error` and leaves every proposal
-  ## empty, so the caller answers `fail_open` and triage falls back to
-  ## the loop.
+  ## parcel capability block that is not exactly the allowlist (T7), a
+  ## payload asking to compile or install (top level or nested in
+  ## `graph_json`, T7), a reported model that is not the parcel's model
+  ## (T7), an invalid or unhappy `validation_report`, a `graph_json`
+  ## the existing validator refuses, a non-empty `tool_intents` (the
+  ## child proposes no effects at all), and a blank reply. Each sets
+  ## `error` and leaves every proposal empty, so the caller answers
+  ## `fail_open` and triage falls back to the loop.
   result = GraphBuilderWriteBack(graphJson: %*{}, validationReport: %*{},
     factsToKeep: %*[], traceEvents: newJArray(), usage: %*{})
   let noCompile = parcel.jget("no_compile")
   if noCompile.kind != JBool or not noCompile.getBool():
     result.error = "graph-builder parcel must set no_compile:true"
     return
-  let parcelCaps = capabilitiesError(parcel.jget("capabilities"),
-    "graph-builder parcel")
+  let parcelCaps = parcelCapabilitiesError(parcel.jget("capabilities"))
   if parcelCaps.len > 0:
     result.error = parcelCaps
     return
@@ -350,6 +439,10 @@ proc graphBuilderWriteBack*(parcel, payload: JsonNode): GraphBuilderWriteBack =
   if intent.len > 0:
     result.error = intent
     return
+  let modelGap = modelMismatchError(parcel, payload)
+  if modelGap.len > 0:
+    result.error = modelGap
+    return
   let report = payload.jget("validation_report")
   if report.kind != JObject or report.jget("ok").kind != JBool:
     result.error = "invalid validation_report: the parent needs {ok, errors}"
@@ -360,6 +453,10 @@ proc graphBuilderWriteBack*(parcel, payload: JsonNode): GraphBuilderWriteBack =
   let graph = payload.jget("graph_json")
   if graph.kind != JObject:
     result.error = "graph_json failed validation: not an object"
+    return
+  if containsCompileKey(graph):
+    result.error = "graph-builder graph_json asks to compile: compiling " &
+      "stays behind the human skill_graph_approve"
     return
   try:
     discard validateSkillGraph(graph)
@@ -411,6 +508,46 @@ proc graphBuilderAnswer(agent, traceId, turnId, route, reason: string,
   ## One graph-builder turn through the gate: the reply plus the accepted
   ## proposals on success, `%*{"fail_open": true}` plus a
   ## `delegation_error` on anything the parent cannot vouch for.
+  ##
+  ## T7: the parcel slug must match the route, the `done` line must be
+  ## stamped for that same route, and a parcel-named model pins every
+  ## cost line that names one. Anything else fails open before the
+  ## write-back runs, so a swapped parcel or a mispriced charge never
+  ## reaches it.
+  let slugGap = routeSlugError(parcel, route)
+  if slugGap.len > 0:
+    if not notify.isNil:
+      notify("delegation_error",
+        %*{"agent": agent, "route": route, "reason": reason,
+           "error": slugGap, "trace_id": traceId, "turn_id": turnId})
+    return %*{"fail_open": true}
+  var doneAgent = ""
+  for child in outcome.childLines:
+    if child.kind == JObject and child.jget("type").getStr() == "done":
+      doneAgent = child.jget("agent").getStr()
+  if doneAgent.len > 0 and doneAgent != route:
+    if not notify.isNil:
+      notify("delegation_error",
+        %*{"agent": agent, "route": route, "reason": reason,
+           "error": "graph-builder done agent '" & doneAgent &
+             "' does not match route '" & route & "'",
+           "trace_id": traceId, "turn_id": turnId})
+    return %*{"fail_open": true}
+  let askedModel = taskGraphBuilderModel(parcel)
+  if askedModel.len > 0:
+    for child in outcome.childLines:
+      if child.kind != JObject or child.jget("type").getStr() != "cost":
+        continue
+      let got = child.jget("payload").jget("model")
+      if got.kind == JString and got.getStr().strip().len > 0 and
+          got.getStr() != askedModel:
+        if not notify.isNil:
+          notify("delegation_error",
+            %*{"agent": agent, "route": route, "reason": reason,
+               "error": "graph-builder cost model '" & got.getStr() &
+                 "' does not match parcel model '" & askedModel & "'",
+               "trace_id": traceId, "turn_id": turnId})
+        return %*{"fail_open": true}
   let wb = graphBuilderWriteBack(parcel, delegateDonePayload(outcome.childLines))
   if not wb.ok:
     if not notify.isNil:

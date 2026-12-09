@@ -790,12 +790,16 @@ proc graphBuilderValidate(graph: JsonNode): JsonNode =
   except CatchableError as exc:
     %*{"ok": false, "errors": [exc.msg]}
 
-proc serveGraphBuilderA2a(w: Waku): tuple[bound, terminal: bool] =
+proc serveGraphBuilderA2a(w: Waku, expectedAgent: string): tuple[bound, terminal: bool] =
   ## T6: the phase-2 HTTP surface for the graph-builder clone. The
   ## parent reserved the loopback port and minted the one-shot token;
   ## this binds them, serves the card and one token-guarded JSON-RPC
   ## endpoint, and streams the turn as SSE. A bind failure answers
   ## `bound: false` so the caller keeps the phase-1 stdio path.
+  ##
+  ## T7: `expectedAgent` is the `--agent` this binary was spawned with.
+  ## A parcel for another slug is refused before any model call, so a
+  ## swapped parcel never drafts.
   var port = 0
   try:
     port = parseInt(getEnv(a2aPortEnv))
@@ -817,6 +821,17 @@ proc serveGraphBuilderA2a(w: Waku): tuple[bound, terminal: bool] =
     ## One A2A turn is the same worker turn: the request's parcel is the
     ## stdin line, and every child line is one SSE frame. The seams are
     ## rebuilt per request because the parcel carries the model override.
+    ## T7: a parcel whose slug is not this spawn's agent is refused
+    ## before any model call.
+    if graphBuilderAgentName(task) != expectedAgent:
+      let turnId = task.jget("turn_id").getStr()
+      let traceId = task.jget("trace_id").getStr()
+      let errLine = makeChildLine("error", traceId, turnId,
+        expectedAgent, 0, %*{"message": "graph-builder parcel slug '" &
+          taskGoal(task).jget("slug").getStr().strip() &
+          "' does not match agent '" & expectedAgent & "'"})
+      emit("error", errLine)
+      return a2aTaskFromLines(turnId, @[errLine])
     let graphModel = taskGraphBuilderModel(task)
     let overrideModel = if graphModel.len > 0: graphModel
                         else: w.settings.model
@@ -889,7 +904,7 @@ proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
     if isGraphBuilder and a2aHttpOn(getEnv(a2aHttpEnv)):
       # T6: the parent drives this turn over loopback HTTP; a bind
       # failure falls through to the stdio line the parent also wrote.
-      let served = serveGraphBuilderA2a(w)
+      let served = serveGraphBuilderA2a(w, role.agent)
       if served.bound:
         return 0
     taskLine = readTaskLine()
@@ -911,6 +926,22 @@ proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
       # The same-binary graph-builder: one model draft, then the
       # dry-run validator/generator over it. Both closures stay here so
       # the pure module keeps its offline tests.
+      # T7: refuse a parcel for another slug before any model call.
+      var parcelAgent = ""
+      var parcelTurn = ""
+      var parcelTrace = ""
+      try:
+        let parsed = parseJson(taskLine.strip())
+        parcelAgent = graphBuilderAgentName(parsed)
+        parcelTurn = parsed.jget("turn_id").getStr()
+        parcelTrace = parsed.jget("trace_id").getStr()
+      except CatchableError:
+        discard
+      if parcelAgent.len > 0 and parcelAgent != role.agent:
+        stdout.writeLine($makeChildLine("error", parcelTrace, parcelTurn,
+          role.agent, 0, %*{"message": "graph-builder parcel slug '" &
+            parcelAgent & "' does not match agent '" & role.agent & "'"}))
+        return 0
       let graphModel = taskGraphBuilderModel(taskLine)
       let overrideModel = if graphModel.len > 0: graphModel
                           else: w.settings.model

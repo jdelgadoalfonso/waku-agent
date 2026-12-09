@@ -814,6 +814,127 @@ suite "delegate T3 graph-builder write-back":
     assert ans["trace_events"].len == 1
     assert ans["trace_events_dropped"].getInt() == 3
 
+## T7 (S2,S3,S4): the advisories, hardened. The parcel's capabilities
+## must equal the allowlist exactly, the parcel slug must match the
+## route, compile intent is refused at any depth, and a parcel-named
+## model pins the reported models.
+
+suite "delegate T7 hardening":
+  test "a parcel without capabilities or with a partial read fails open":
+    var missing = gbParcel()
+    missing.delete("capabilities")
+    let m = graphBuilderWriteBack(missing, gbPayload())
+    assert not m.ok
+    assert m.error.contains("capabilities")
+    var partial = gbParcel()
+    partial["capabilities"] = %*{"can_read": ["validator_dryrun"],
+      "can_write": []}
+    let q = graphBuilderWriteBack(partial, gbPayload())
+    assert not q.ok
+    assert q.error.contains("exactly")
+    var extra = gbParcel()
+    extra["capabilities"] = %*{"can_read": ["validator_dryrun",
+      "skillgen_dryrun", "skillinstall"], "can_write": []}
+    let x = graphBuilderWriteBack(extra, gbPayload())
+    assert not x.ok
+    assert x.error.contains("exactly") or x.error.contains("allows only")
+
+  test "a parcel for another slug fails open on its route":
+    var state = gbState()
+    state["route"] = %"graph-builder:other-skill"
+    let doneLine = makeChildLine("done", "t_1", "t_2",
+      "graph-builder:mi-skill", 0, gbPayload())
+    var sent: seq[JsonNode] = @[]
+    var seen: seq[tuple[kind: string, ev: JsonNode]] = @[]
+    let fn = makeDelegateFn("graph-builder:other-skill", "waku", "t_1",
+      "t_2", gbRunner(doneLine, sent))
+    let ans = fn(state, proc(kind: string, ev: JsonNode) =
+      seen.add((kind, copy(ev))))
+    assert ans["fail_open"].getBool(false)
+    let errors = gbErrors(seen)
+    assert errors.len == 1
+    assert errors[0].contains("does not match route")
+
+  test "a done line stamped for another route fails open":
+    let doneLine = makeChildLine("done", "t_1", "t_2",
+      "graph-builder:other-skill", 0, gbPayload())
+    var sent: seq[JsonNode] = @[]
+    var seen: seq[tuple[kind: string, ev: JsonNode]] = @[]
+    let fn = makeDelegateFn("graph-builder:mi-skill", "waku", "t_1", "t_2",
+      gbRunner(doneLine, sent))
+    let ans = fn(gbState(), proc(kind: string, ev: JsonNode) =
+      seen.add((kind, copy(ev))))
+    assert ans["fail_open"].getBool(false)
+    let errors = gbErrors(seen)
+    assert errors.len == 1
+    assert errors[0].contains("done agent")
+
+  test "a nested compile ask inside graph_json fails open":
+    var payload = gbPayload()
+    var nested = copy(payload["graph_json"])
+    nested["extra"] = %*{"skillinstall": true}
+    payload["graph_json"] = nested
+    let wb = graphBuilderWriteBack(gbParcel(), payload)
+    assert not wb.ok
+    assert wb.error.contains("compiling")
+
+  test "a reported model that is not the parcel model fails open":
+    var payload = gbPayload()
+    payload["usage"] = %*{"kind": "skill_graph", "model": "other-model",
+      "in": 5, "out": 7}
+    let doneLine = makeChildLine("done", "t_1", "t_2",
+      "graph-builder:mi-skill", 0, payload)
+    var sent: seq[JsonNode] = @[]
+    var seen: seq[tuple[kind: string, ev: JsonNode]] = @[]
+    let fn = makeDelegateFn("graph-builder:mi-skill", "waku", "t_1", "t_2",
+      gbRunner(doneLine, sent), model = "asked-model")
+    let ans = fn(gbState(), proc(kind: string, ev: JsonNode) =
+      seen.add((kind, copy(ev))))
+    assert ans["fail_open"].getBool(false)
+    let errors = gbErrors(seen)
+    assert errors.len == 1
+    assert errors[0].contains("usage.model")
+    assert sent.len == 1
+    assert sent[0]["model"].getStr() == "asked-model"
+
+  test "a cost line that names another model fails open":
+    let costLine = makeChildLine("cost", "t_1", "t_2",
+      "graph-builder:mi-skill", 0, %*{"kind": "skill_graph",
+        "model": "other-model", "in": 5, "out": 7})
+    var payload = gbPayload()
+    payload["usage"] = %*{"kind": "skill_graph", "model": "asked-model",
+      "in": 5, "out": 7}
+    let doneLine = makeChildLine("done", "t_1", "t_2",
+      "graph-builder:mi-skill", 0, payload)
+    let fake: WorkerRunner = proc(argv: seq[string], stdinText: string,
+        timeoutSec: int): tuple[res: ProcResult, pid: int] {.closure.} =
+      (res: ProcResult(timedOut: false, code: 0,
+        stdout: $costLine & "\n" & $doneLine & "\n", stderr: ""), pid: 0)
+    var seen: seq[tuple[kind: string, ev: JsonNode]] = @[]
+    let fn = makeDelegateFn("graph-builder:mi-skill", "waku", "t_1", "t_2",
+      fake, model = "asked-model")
+    let ans = fn(gbState(), proc(kind: string, ev: JsonNode) =
+      seen.add((kind, copy(ev))))
+    assert ans["fail_open"].getBool(false)
+    let errors = gbErrors(seen)
+    assert errors.len == 1
+    assert errors[0].contains("cost model")
+
+  test "the asked model riding the usage passes":
+    var payload = gbPayload()
+    payload["usage"] = %*{"kind": "skill_graph", "model": "asked-model",
+      "in": 5, "out": 7}
+    let doneLine = makeChildLine("done", "t_1", "t_2",
+      "graph-builder:mi-skill", 0, payload)
+    var sent: seq[JsonNode] = @[]
+    var seen: seq[tuple[kind: string, ev: JsonNode]] = @[]
+    let fn = makeDelegateFn("graph-builder:mi-skill", "waku", "t_1", "t_2",
+      gbRunner(doneLine, sent), model = "asked-model")
+    let ans = fn(gbState(), proc(kind: string, ev: JsonNode) =
+      seen.add((kind, copy(ev))))
+    assert not ans.hasKey("fail_open")
+    assert gbErrors(seen).len == 0
+
 ## T4 (S5): the same turn spoken as minimal A2A. Phase 1 adds no network:
 ## the parent frames the `v=2` parcel as one JSON-RPC 2.0 `message/send`
 ## request, the supervisor writes the request's `params` (the parcel
