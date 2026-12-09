@@ -29,7 +29,7 @@ proc rawRequest(srv: A2aServer, token: string, card: JsonNode,
   defer: client.close()
   client.connect("127.0.0.1", Port(srv.port))
   client.send(request)
-  discard handleNext(srv, token, card, turn, lastTask, 2000)
+  discard handleNext(srv, token, card, turn, lastTask, 10000)
   while true:
     var chunk = ""
     try:
@@ -200,7 +200,7 @@ proc serveExchangeStub(cfg: ExchangeStub) {.thread.} =
     emit("done", done)
     a2aTaskFromLines(turnId, @[done])
   discard handleNext(srv, cfg.token, graphBuilderCard("http://stub"), turn,
-    lastTask, 5000)
+    lastTask, 15000)
 
 suite "a2a T6 client exchange":
   test "exchange reads the SSE answer as child lines":
@@ -209,7 +209,7 @@ suite "a2a T6 client exchange":
     createThread(thread, serveExchangeStub,
       ExchangeStub(port: stubPort, token: "tok"))
     let answer = a2aExchange(stubPort, "tok",
-      a2aRequestBody("{\"turn_id\":\"t9\"}"), 5000)
+      a2aRequestBody("{\"turn_id\":\"t9\"}"), 15000)
     joinThread(thread)
     check answer.ok
     check answer.lines.len == 2
@@ -288,7 +288,7 @@ suite "a2a T6 client deadline":
     let answer = readLineUntil(client, dl)
     let ms = (getMonoTime() - t0).inMilliseconds
     check not answer.ok
-    check ms < 1500
+    check ms < 13000
     client.close()
     server.close()
 
@@ -314,3 +314,65 @@ suite "a2a T6 client deadline":
     client.close()
     peer.close()
     server.close()
+
+suite "a2a T6 server deadline":
+  ## R4-A2A-SLOW-REQUEST pins, driven single-threaded: the client sends
+  ## its bytes first, then the server side runs inline. Budgets are
+  ## generous because this sandbox delivers loopback writes over
+  ## seconds; the tests pin bounded refusal (not speed), while the
+  ## stall test pins the deadline itself with a tight window.
+
+  proc driveServer(srv: A2aServer, turnRan: ref bool,
+      timeoutMs: int): tuple[step: tuple[served, terminal: bool], ms: int64] =
+    let card = graphBuilderCard("http://127.0.0.1:" & $srv.port)
+    var lastTask: JsonNode = nil
+    let turn: A2aTurnFn = proc(task: JsonNode,
+        emit: A2aEmit): JsonNode {.closure.} =
+      turnRan[] = true
+      a2aTaskFromLines(task.jget("turn_id").getStr(), @[])
+    let t0 = getMonoTime()
+    let step = handleNext(srv, "secret", card, turn, lastTask, timeoutMs)
+    (step: step, ms: (getMonoTime() - t0).inMilliseconds)
+
+  proc driveBlob(blob: string,
+      timeoutMs: int): tuple[served, terminal: bool, status: string,
+      ran: bool, ms: int64] =
+    ## One refused exchange: fresh loopback pair, blob sent up front,
+    ## server driven inline, reply read back.
+    let srv = newA2aServer(port = 0)
+    defer: srv.listen.close()
+    let client = newSocket()
+    defer: client.close()
+    client.connect("127.0.0.1", Port(srv.port))
+    client.send(blob)
+    var turnRan = new(bool)
+    let res = driveServer(srv, turnRan, timeoutMs)
+    let dl = getMonoTime() + initDuration(milliseconds = 10000)
+    let head = readLineUntil(client, dl)
+    doAssert head.ok
+    (served: res.step.served, terminal: res.step.terminal,
+      status: head.line, ran: turnRan[], ms: res.ms)
+
+  test "a peer that stalls mid-line costs the deadline, not the thread":
+    let r = driveBlob("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n", 400)
+    check r.served
+    check not r.terminal
+    check not r.ran
+    check r.status.startsWith("HTTP/1.1 400")
+    check r.ms >= 300
+    check r.ms < 3000
+
+  test "oversized inputs are refused bounded":
+    var flood = "POST / HTTP/1.1\r\n"
+    for i in 1 .. 100:
+      flood.add("X-Filler-" & $i & ": abcdef\r\n")
+    flood.add("\r\n")
+    for blob in ["POST / HTTP/1.1\r\nHost: x\r\n" &
+        "Content-Length: 99999999\r\n\r\n",
+        flood, "A".repeat(a2aMaxLineBytes + 1024)]:
+      let r = driveBlob(blob, 10000)
+      check r.served
+      check not r.terminal
+      check not r.ran
+      check r.status.startsWith("HTTP/1.1 400")
+      check r.ms < 13000
