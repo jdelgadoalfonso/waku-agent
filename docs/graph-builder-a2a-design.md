@@ -1,6 +1,8 @@
 # Graph-builder via A2A — system design
 
-Status: PROPOSAL. No code. Needs maintainer yes before any implementation.
+Status: IMPLEMENTED. Phase 1 (A2A over stdio) and phase 2 (loopback HTTP
+surface behind `WAKU_A2A_HTTP`, `nim/src/a2a.nim`) are in the tree; §6 keeps
+the transport record.
 Precedents: `agent-graphs-design.md`, `graph-plugins-design.md`,
 `orchestrator-instances-design.md`, `skill-compiler-design.md`.
 Scope: orchestrator spawns a clone of itself as `graph-builder` to author
