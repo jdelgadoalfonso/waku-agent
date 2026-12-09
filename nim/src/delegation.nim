@@ -242,6 +242,11 @@ proc parseChildLine*(node: JsonNode, err: var string): bool =
 ## (a deadline), which the parent answers fail-open like any timeout.
 ## Phase 2 owns `agent.json`, HTTP and SSE; nothing here dials anywhere.
 
+const graphBuilderAgentPrefix* = "graph-builder:"
+  ## The `--agent` prefix that routes a spawn to the graph-builder clone:
+  ## the worker side reads it, and the parent side gates the phase-2 A2A
+  ## surface on it.
+
 const a2aJsonRpcVersion* = "2.0"
 const a2aMessageSend* = "message/send"
 const a2aTasksGet* = "tasks/get"

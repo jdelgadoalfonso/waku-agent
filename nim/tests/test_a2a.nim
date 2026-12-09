@@ -1,0 +1,229 @@
+## T6 tests: the phase-2 A2A loopback surface. Offline by construction:
+## `handleNext` is driven over a loopback client the test connects itself
+## (connect, send, serve, read: one thread, no scheduler), and the one
+## blocking client (`a2aExchange`) runs against a stub served by a helper
+## thread, the dashboard/http test precedent. No external network.
+
+import std/[json, net, strutils, unittest]
+
+import ../src/a2a
+import ../src/delegation
+import ../src/wire
+
+proc httpRequest(meth, path, token, body: string): string =
+  ## One raw HTTP/1.1 request: the test speaks the wire, not a client.
+  result = meth & " " & path & " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+  if token.len > 0:
+    result.add("Authorization: Bearer " & token & "\r\n")
+  if body.len > 0:
+    result.add("Content-Type: application/json\r\nContent-Length: " &
+      $body.len & "\r\n")
+  result.add("Connection: close\r\n\r\n")
+  result.add(body)
+
+proc rawRequest(srv: A2aServer, token: string, card: JsonNode,
+    turn: A2aTurnFn, lastTask: var JsonNode, request: string): string =
+  ## Connect and send first, then let the single-threaded server answer,
+  ## then read it all back: deterministic without a helper thread.
+  let client = newSocket()
+  defer: client.close()
+  client.connect("127.0.0.1", Port(srv.port))
+  client.send(request)
+  discard handleNext(srv, token, card, turn, lastTask, 2000)
+  while true:
+    var chunk = ""
+    try:
+      chunk = client.recv(4096)
+    except OSError:
+      break
+    if chunk.len == 0:
+      break
+    result.add(chunk)
+
+proc stubTurn(task: JsonNode, emit: A2aEmit): JsonNode =
+  let turnId = task.jget("turn_id").getStr()
+  emit("event", %*{"type": "event", "payload": {"kind": "stub"}})
+  let done = %*{"type": "done", "payload": {"reply": "ok", "turn_id": turnId}}
+  emit("done", done)
+  a2aTaskFromLines(turnId, @[done])
+
+suite "a2a T6 loopback surface":
+  test "card names the graph-builder and carries no secret":
+    let card = graphBuilderCard("http://127.0.0.1:1234")
+    check card["name"].getStr() == "graph-builder"
+    check card["url"].getStr() == "http://127.0.0.1:1234"
+    check card["capabilities"]["streaming"].getBool()
+    check "WAKU_A2A_TOKEN" notin $card
+    check "token" notin $card
+
+  test "tokenEqual is content-blind and refuses empty":
+    check tokenEqual("abc", "abc")
+    check not tokenEqual("abc", "abd")
+    check not tokenEqual("abc", "ab")
+    check not tokenEqual("", "")
+    check not tokenEqual("", "a")
+
+  test "mintA2aToken is 64 hex chars and fresh":
+    let first = mintA2aToken()
+    let second = mintA2aToken()
+    check first.len == 64
+    check first != second
+    for ch in first:
+      check ch in {'0' .. '9', 'a' .. 'f'}
+
+  test "reserveLoopbackPort hands a bindable port":
+    let port = reserveLoopbackPort()
+    check port > 0
+    let srv = newA2aServer(port = port)
+    check srv.port == port
+    srv.listen.close()
+
+  test "taskFromLines maps done to completed and error to failed":
+    let done = %*{"type": "done", "payload": {"reply": "ok"}}
+    let completed = a2aTaskFromLines("t1", @[done])
+    check completed["status"]["state"].getStr() == "completed"
+    check completed["artifacts"]["reply"].getStr() == "ok"
+    let failed = a2aTaskFromLines("t1", @[%*{"type": "error",
+      "payload": {"message": "nope"}}])
+    check failed["status"]["state"].getStr() == "failed"
+    let empty = a2aTaskFromLines("t1", @[])
+    check empty["status"]["state"].getStr() == "failed"
+
+  test "sse frame keeps kind first and the event fields over it":
+    let frame = a2aSseFrame("done", %*{"type": "done",
+      "payload": {"x": 1}})
+    check frame.startsWith("data: ")
+    check frame.endsWith("\n\n")
+    let obj = parseJson(frame[6 .. ^3])
+    check obj["kind"].getStr() == "done"
+    check obj["type"].getStr() == "done"
+    check obj["payload"]["x"].getInt() == 1
+
+  test "card is public and the rpc endpoint needs the token":
+    let srv = newA2aServer(port = 0)
+    defer: srv.listen.close()
+    let card = graphBuilderCard("http://127.0.0.1:" & $srv.port)
+    var lastTask: JsonNode = nil
+    let turn: A2aTurnFn = stubTurn
+    let publicCard = rawRequest(srv, "secret", card, turn, lastTask,
+      httpRequest("GET", a2aCardPath, "", ""))
+    check publicCard.startsWith("HTTP/1.1 200")
+    check "\"graph-builder\"" in publicCard
+    let noToken = rawRequest(srv, "secret", card, turn, lastTask,
+      httpRequest("POST", a2aRpcPath, "", "{}"))
+    check noToken.startsWith("HTTP/1.1 401")
+    let badToken = rawRequest(srv, "secret", card, turn, lastTask,
+      httpRequest("POST", a2aRpcPath, "guess", "{}"))
+    check badToken.startsWith("HTTP/1.1 401")
+
+  test "message/stream answers the turn as SSE frames":
+    let srv = newA2aServer(port = 0)
+    defer: srv.listen.close()
+    let card = graphBuilderCard("http://127.0.0.1:" & $srv.port)
+    var lastTask: JsonNode = nil
+    let turn: A2aTurnFn = stubTurn
+    let body = $makeA2aRequest("t1", a2aMessageStream,
+      %*{"turn_id": "t1"})
+    let resp = rawRequest(srv, "secret", card, turn, lastTask,
+      httpRequest("POST", a2aRpcPath, "secret", body))
+    check resp.startsWith("HTTP/1.1 200")
+    check "text/event-stream" in resp
+    check "\"kind\":\"event\"" in resp
+    check "\"kind\":\"done\"" in resp
+    check lastTask["status"]["state"].getStr() == "completed"
+
+  test "tasks/get answers the last task, and refuses before any turn":
+    let srv = newA2aServer(port = 0)
+    defer: srv.listen.close()
+    let card = graphBuilderCard("http://127.0.0.1:" & $srv.port)
+    var lastTask: JsonNode = nil
+    let turn: A2aTurnFn = stubTurn
+    let getBody = $makeA2aRequest("g1", a2aTasksGet, %*{"id": "t1"})
+    let none = rawRequest(srv, "secret", card, turn, lastTask,
+      httpRequest("POST", a2aRpcPath, "secret", getBody))
+    check "\"code\":-32001" in none.replace(" ", "")
+    let sendBody = $makeA2aRequest("t1", a2aMessageSend, %*{"turn_id": "t1"})
+    let sent = rawRequest(srv, "secret", card, turn, lastTask,
+      httpRequest("POST", a2aRpcPath, "secret", sendBody))
+    check sent.startsWith("HTTP/1.1 200")
+    check "\"state\":\"completed\"" in sent.replace(" ", "")
+    let again = rawRequest(srv, "secret", card, turn, lastTask,
+      httpRequest("POST", a2aRpcPath, "secret", getBody))
+    check "\"state\":\"completed\"" in again.replace(" ", "")
+
+  test "tasks/cancel keeps the phase-1 kill-path mapping":
+    let srv = newA2aServer(port = 0)
+    defer: srv.listen.close()
+    let card = graphBuilderCard("http://127.0.0.1:" & $srv.port)
+    var lastTask: JsonNode = nil
+    let turn: A2aTurnFn = stubTurn
+    let body = $makeA2aRequest("c1", a2aTasksCancel, %*{"id": "t1"})
+    let resp = rawRequest(srv, "secret", card, turn, lastTask,
+      httpRequest("POST", a2aRpcPath, "secret", body))
+    check resp.startsWith("HTTP/1.1 200")
+    check "\"state\":\"canceled\"" in resp.replace(" ", "")
+
+  test "unknown method and unknown path are honest errors":
+    let srv = newA2aServer(port = 0)
+    defer: srv.listen.close()
+    let card = graphBuilderCard("http://127.0.0.1:" & $srv.port)
+    var lastTask: JsonNode = nil
+    let turn: A2aTurnFn = stubTurn
+    let bogus = $makeA2aRequest("m1", "message/nope", %*{})
+    let methodResp = rawRequest(srv, "secret", card, turn, lastTask,
+      httpRequest("POST", a2aRpcPath, "secret", bogus))
+    check "\"code\":-32601" in methodResp.replace(" ", "")
+    let pathResp = rawRequest(srv, "secret", card, turn, lastTask,
+      httpRequest("POST", "/nope", "secret", "{}"))
+    check pathResp.startsWith("HTTP/1.1 404")
+
+type ExchangeStub = object
+  port: int
+  token: string
+
+proc serveExchangeStub(cfg: ExchangeStub) {.thread.} =
+  ## Stub A2A server for the one blocking client call: bind, serve one
+  ## streaming request, exit.
+  var srv: A2aServer
+  try:
+    srv = newA2aServer(port = cfg.port)
+  except OSError:
+    return
+  defer: srv.listen.close()
+  var lastTask: JsonNode = nil
+  let turn: A2aTurnFn = proc(task: JsonNode,
+      emit: A2aEmit): JsonNode {.closure.} =
+    let turnId = task.jget("turn_id").getStr()
+    emit("event", %*{"type": "event", "payload": {"kind": "stub"}})
+    let done = %*{"type": "done", "payload": {"reply": "ok",
+      "turn_id": turnId}}
+    emit("done", done)
+    a2aTaskFromLines(turnId, @[done])
+  discard handleNext(srv, cfg.token, graphBuilderCard("http://stub"), turn,
+    lastTask, 5000)
+
+suite "a2a T6 client exchange":
+  test "exchange reads the SSE answer as child lines":
+    const stubPort = 18089
+    var thread: Thread[ExchangeStub]
+    createThread(thread, serveExchangeStub,
+      ExchangeStub(port: stubPort, token: "tok"))
+    let answer = a2aExchange(stubPort, "tok",
+      a2aRequestBody("{\"turn_id\":\"t9\"}"), 5000)
+    joinThread(thread)
+    check answer.ok
+    check answer.lines.len == 2
+    check answer.lines[0]["type"].getStr() == "event"
+    check answer.lines[1]["type"].getStr() == "done"
+    check answer.lines[1]["payload"]["turn_id"].getStr() == "t9"
+
+  test "exchange fails soft on a wrong token":
+    const stubPort = 18090
+    var thread: Thread[ExchangeStub]
+    createThread(thread, serveExchangeStub,
+      ExchangeStub(port: stubPort, token: "tok"))
+    let answer = a2aExchange(stubPort, "guess",
+      a2aRequestBody("{\"turn_id\":\"t9\"}"), 3000)
+    joinThread(thread)
+    check not answer.ok
+    check answer.lines.len == 0

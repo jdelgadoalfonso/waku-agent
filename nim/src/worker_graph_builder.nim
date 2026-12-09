@@ -29,7 +29,7 @@ const
   graphBuilderAgent* = "graph-builder"
     ## The agent name when the parcel names no slug: a v1 line, or a
     ## caller that did not fill `goal.slug`.
-  graphBuilderPrefix* = "graph-builder:"
+  graphBuilderPrefix* = graphBuilderAgentPrefix
     ## The `--agent` prefix `runWorkerCmd` routes to this worker.
 
 type

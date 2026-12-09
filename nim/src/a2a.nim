@@ -1,0 +1,461 @@
+## A2A phase 2 (T6): the graph-builder clone served over loopback HTTP.
+##
+## Phase 1 (`delegation.nim`, `delegate.nim`) frames the same `v=2`
+## parcel as A2A JSON-RPC over the stdio the supervisor already owns.
+## Phase 2 adds the surface the design names for the future: the child
+## binds 127.0.0.1 on an ephemeral port the parent reserved, serves
+## `/.well-known/agent.json` (the graph-builder card) and one JSON-RPC
+## endpoint guarded by a one-shot bearer token, and streams the turn as
+## SSE frames.
+##
+## No threads and no scheduler: one request per connection, and the
+## turn runs inside the request that carries it. A `tasks/get` that
+## arrives mid-turn waits for it (single thread, honest); `tasks/cancel`
+## keeps phase 1's mapping (cancel is the supervisor's kill path).
+##
+## The module is offline by construction: `serveA2a` binds a real
+## loopback socket only when the entrypoint asks for it, and the tests
+## drive `handleNext` over a client they connect themselves.
+
+import std/[json, monotimes, nativesockets, net, os, strutils,
+  sysrand, times]
+
+import ./delegation
+import ./wire
+
+const
+  a2aCardPath* = "/.well-known/agent.json"
+    ## Discovery route: public, the card names no secret.
+  a2aRpcPath* = "/"
+    ## The JSON-RPC endpoint the card's `url` names.
+  a2aMessageStream* = "message/stream"
+    ## Phase 2's streaming method: the same task, answered as SSE.
+  a2aHttpEnv* = "WAKU_A2A_HTTP"
+    ## Gate for the whole phase-2 path. Off keeps phase 1 byte for byte.
+  a2aPortEnv* = "WAKU_A2A_PORT"
+    ## The ephemeral loopback port the parent reserved for this spawn.
+  a2aTokenEnv* = "WAKU_A2A_TOKEN"
+    ## The one-shot bearer token the parent minted for this spawn.
+  a2aDeadlineEnv* = "WAKU_A2A_DEADLINE_MS"
+    ## How long the child serves before giving up, always under the
+    ## parent's own deadline so the parent still owns the kill.
+  a2aDefaultDeadlineMs* = 120_000
+
+type
+  A2aEmit* = proc(kind: string, ev: JsonNode) {.closure.}
+    ## One SSE frame while a turn runs: the child line and its type.
+  A2aTurnFn* = proc(task: JsonNode, emit: A2aEmit): JsonNode {.closure.}
+    ## Run one turn for the parcel a request carries and answer its A2A
+    ## task (`makeA2aTask`). `emit` is called once per child line, in
+    ## wire order; the terminal line (`done`/`error`) ends the stream.
+  A2aServer* = object
+    listen*: Socket
+    port*: int
+  A2aExchangeFn* = proc(port: int, token, body: string, timeoutMs: int):
+      tuple[ok: bool, lines: seq[JsonNode], err: string] {.closure.}
+    ## One A2A request/response over loopback HTTP: tests inject a
+    ## recording, live code passes `a2aExchange`.
+  A2aPortFn* = proc(): int {.closure.}
+    ## Reserve the ephemeral loopback port for one spawn.
+  A2aTokenFn* = proc(): string {.closure.}
+    ## Mint the one-shot bearer token for one spawn.
+
+  A2aHttpRequest = object
+    meth*: string
+    path*: string
+    auth*: string
+    body*: string
+
+proc readyRead(s: Socket, timeoutMs: int): bool =
+  ## `selectRead` over the descriptor: true when a read would not block.
+  ## The stdlib helper takes handles, so the socket contributes its fd.
+  var handles: seq[SocketHandle] = @[s.getFd()]
+  selectRead(handles, timeoutMs) > 0
+
+proc a2aHttpOn*(value: string): bool =
+  ## The `WAKU_A2A_HTTP` switch, spelled like `config.nim`'s switches.
+  value in ["1", "true", "yes"]
+
+proc graphBuilderCard*(url: string): JsonNode =
+  ## The card `/.well-known/agent.json` serves: the same graph-builder
+  ## role phase 1 runs, now discoverable. No secret, no target, no model.
+  %*{
+    "name": "graph-builder",
+    "description": "Drafts and dry-run validates one skill graph from a " &
+      "parent-curated parcel. Read-only: the orchestrator writes state.db " &
+      "and a human compiles the plugin.",
+    "url": url,
+    "version": "1.0",
+    "capabilities": {"streaming": true, "pushNotifications": false},
+    "defaultInputModes": ["application/json"],
+    "defaultOutputModes": ["application/json", "text/event-stream"],
+    "skills": [{
+      "id": "skill-graph",
+      "name": "Skill graph authoring",
+      "description": "Draft a skill graph manifest and validate it " &
+        "without compiling."}]}
+
+proc mintA2aToken*(): string =
+  ## 32 random bytes as lowercase hex: unguessable on loopback, minted
+  ## per spawn, never stored and never logged. Raises `OSError` when
+  ## the OS entropy source is unavailable, and the caller then keeps
+  ## the stdio path instead of running with a weak token.
+  const hexDigits = "0123456789abcdef"
+  let raw = urandom(32)
+  result = newStringOfCap(raw.len * 2)
+  for b in raw:
+    result.add(hexDigits[int(b) shr 4])
+    result.add(hexDigits[int(b) and 0x0f])
+
+proc tokenEqual*(a, b: string): bool =
+  ## Constant-time compare, the `hmac.compare_digest` port this repo
+  ## already uses for signatures: a mismatch never short-circuits on
+  ## content. An empty token is never valid.
+  if a.len == 0 or a.len != b.len:
+    return false
+  var diff = 0
+  for i in 0 ..< a.len:
+    diff = diff or (ord(a[i]) xor ord(b[i]))
+  diff == 0
+
+proc reserveLoopbackPort*(): int =
+  ## Ask the kernel for a free loopback port and hand it on. The probe
+  ## closes before the child binds: a tiny race, and a bind failure
+  ## there is exactly why the child falls back to stdio.
+  let probe = newSocket()
+  try:
+    probe.bindAddr(Port(0), "127.0.0.1")
+    result = int(probe.getLocalAddr()[1])
+  finally:
+    probe.close()
+
+proc newA2aServer*(host = "127.0.0.1", port = 0): A2aServer =
+  ## Bind and listen on an ephemeral port (`0`) or the reserved one.
+  ## Raises `OSError` like the socket does: the caller fails open.
+  result.listen = newSocket()
+  result.listen.setSockOpt(OptReuseAddr, true)
+  result.listen.bindAddr(Port(port), host)
+  result.listen.listen()
+  result.port = int(result.listen.getLocalAddr()[1])
+
+proc a2aSseFrame*(kind: string, ev: JsonNode): string =
+  ## One SSE frame: `data: {"kind": kind, ...ev}\n\n`, the dashboard's
+  ## shape (`kind` first, the event's own fields over it).
+  var obj = newJObject()
+  obj["kind"] = %kind
+  if ev.kind == JObject:
+    for k, v in ev:
+      obj[k] = v
+  "data: " & $obj & "\n\n"
+
+proc a2aTaskFromLines*(taskId: string, lines: seq[JsonNode]): JsonNode =
+  ## The `tasks/get` result one finished child turn describes: the
+  ## `done` payload as artifacts, the `event`/`text` payloads as events,
+  ## the `cost` payloads as cost. `completed` needs a `done` line; an
+  ## `error` line (or nothing) is `failed`, so no empty turn reads as
+  ## success.
+  var artifacts = %*{}
+  var events = newJArray()
+  var cost = newJArray()
+  var state = "failed"
+  for line in lines:
+    if line.kind != JObject:
+      continue
+    let payload = line.jget("payload")
+    case line.jget("type").getStr()
+    of "done":
+      if payload.kind == JObject:
+        artifacts = payload
+      state = "completed"
+    of "event", "text":
+      events.add(payload)
+    of "cost":
+      cost.add(payload)
+    of "error":
+      state = "failed"
+    else:
+      discard
+  makeA2aTask(taskId, state, artifacts, events, cost)
+
+proc rpcResult(id, answer: JsonNode): JsonNode =
+  %*{"jsonrpc": a2aJsonRpcVersion, "id": id, "result": answer}
+
+proc rpcError(id: JsonNode, code: int, message: string): JsonNode =
+  %*{"jsonrpc": a2aJsonRpcVersion, "id": id,
+      "error": {"code": code, "message": message}}
+
+proc bearerToken(header: string): string =
+  ## The token in `Authorization: Bearer <token>`; the scheme is
+  ## case-insensitive, anything else is no token.
+  let parts = header.split(' ')
+  if parts.len == 2 and parts[0].toLowerAscii() == "bearer":
+    parts[1]
+  else:
+    ""
+
+proc sendHttp(client: Socket, status, contentType, body: string) =
+  client.send("HTTP/1.1 " & status & "\r\nContent-Type: " & contentType &
+    "\r\nContent-Length: " & $body.len & "\r\nConnection: close\r\n\r\n" &
+    body)
+
+proc sendSseHead(client: Socket) =
+  client.send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" &
+    "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
+
+proc readHttpRequest(client: Socket): tuple[ok: bool, req: A2aHttpRequest] =
+  ## One HTTP/1.1 request: request line, headers, and exactly the
+  ## `Content-Length` body. A malformed start line is not a request.
+  var start = ""
+  try:
+    start = client.recvLine()
+  except OSError:
+    return
+  let parts = start.split(' ')
+  if parts.len < 2:
+    return
+  result.req.meth = parts[0].toUpperAscii()
+  result.req.path = parts[1]
+  var contentLen = 0
+  while true:
+    var header = ""
+    try:
+      header = client.recvLine()
+    except OSError:
+      return
+    if header.strip().len == 0:
+      break
+    let pair = header.split(":", 1)
+    if pair.len != 2:
+      continue
+    let name = pair[0].strip().toLowerAscii()
+    let value = pair[1].strip()
+    case name
+    of "authorization":
+      result.req.auth = value
+    of "content-length":
+      try: contentLen = parseInt(value)
+      except ValueError: contentLen = 0
+    else:
+      discard
+  while result.req.body.len < contentLen:
+    var chunk = ""
+    try:
+      chunk = client.recv(contentLen - result.req.body.len)
+    except OSError:
+      return
+    if chunk.len == 0:
+      break
+    result.req.body.add(chunk)
+  result.ok = true
+
+proc handleNext*(srv: A2aServer, token: string, card: JsonNode,
+    turn: A2aTurnFn, lastTask: var JsonNode, timeoutMs: int):
+    tuple[served, terminal: bool] =
+  ## Serve at most one request. `served` is false when nothing connected
+  ## before `timeoutMs`; `terminal` is true once the turn-bearing request
+  ## was answered, which ends the caller's loop. The card is public, the
+  ## JSON-RPC endpoint needs the bearer token, and every malformed input
+  ## gets an honest HTTP or JSON-RPC error instead of a turn.
+  if timeoutMs <= 0 or not readyRead(srv.listen, timeoutMs):
+    return (served: false, terminal: false)
+  var client: Socket
+  try:
+    srv.listen.accept(client)
+  except OSError:
+    return (served: false, terminal: false)
+  defer: client.close()
+  let read = readHttpRequest(client)
+  if not read.ok:
+    try: sendHttp(client, "400 Bad Request", "application/json", "{}")
+    except OSError: discard
+    return (served: true, terminal: false)
+  let req = read.req
+  if req.meth == "GET" and req.path == a2aCardPath:
+    try: sendHttp(client, "200 OK", "application/json", $card)
+    except OSError: discard
+    return (served: true, terminal: false)
+  if req.meth != "POST" or req.path != a2aRpcPath:
+    try: sendHttp(client, "404 Not Found", "application/json", "{}")
+    except OSError: discard
+    return (served: true, terminal: false)
+  if not tokenEqual(bearerToken(req.auth), token):
+    try: sendHttp(client, "401 Unauthorized", "application/json", "{}")
+    except OSError: discard
+    return (served: true, terminal: false)
+  var request: JsonNode
+  try:
+    request = parseJson(req.body)
+  except JsonParsingError:
+    request = nil
+  if request.isNil or request.kind != JObject:
+    try:
+      sendHttp(client, "400 Bad Request", "application/json",
+        $rpcError(nil, -32700, "parse error"))
+    except OSError: discard
+    return (served: true, terminal: false)
+  let id = request.jget("id")
+  let meth = request.jget("method").getStr()
+  let params = request.jget("params")
+  case meth
+  of a2aMessageSend, a2aMessageStream:
+    let stream = meth == a2aMessageStream
+    var sawTerminal = false
+    var broken = false
+    let emit: A2aEmit = proc(kind: string, ev: JsonNode) {.closure.} =
+      # Only a streaming request has a body to write frames into; a
+      # `message/send` answers the task as one JSON result instead.
+      if not stream or sawTerminal or broken:
+        return
+      try:
+        client.send(a2aSseFrame(kind, ev))
+      except OSError:
+        broken = true
+      if kind in ["done", "error"]:
+        sawTerminal = true
+    if stream:
+      try: sendSseHead(client)
+      except OSError:
+        return (served: true, terminal: false)
+    var task: JsonNode = nil
+    # The turn is a caller closure on this same thread: no GC state is
+    # shared across threads, only the socket the emit closure writes.
+    {.cast(gcsafe).}:
+      task = turn(params, emit)
+    lastTask = task
+    if stream:
+      if not sawTerminal and not broken:
+        # Never leave a subscriber without its terminal frame.
+        let fallback = %*{"type": "error", "payload": {
+          "message": "turn ended without a terminal line"}}
+        try: client.send(a2aSseFrame("error", fallback))
+        except OSError: discard
+    else:
+      try: sendHttp(client, "200 OK", "application/json", $rpcResult(id, task))
+      except OSError: discard
+    return (served: true, terminal: true)
+  of a2aTasksGet:
+    let answer =
+      if lastTask.isNil: rpcError(id, -32001, "task not found")
+      else: rpcResult(id, lastTask)
+    try: sendHttp(client, "200 OK", "application/json", $answer)
+    except OSError: discard
+    return (served: true, terminal: false)
+  of a2aTasksCancel:
+    # Phase 1's mapping: cancel is the supervisor's kill path. With no
+    # live registry, answer the task as canceled and let the parent's
+    # deadline do the killing.
+    let canceled = makeA2aTask(params.jget("id").getStr(), "canceled",
+      %*{}, newJArray(), newJArray())
+    lastTask = canceled
+    try: sendHttp(client, "200 OK", "application/json", $rpcResult(id, canceled))
+    except OSError: discard
+    return (served: true, terminal: false)
+  else:
+    try:
+      sendHttp(client, "200 OK", "application/json",
+        $rpcError(id, -32601, "method not found"))
+    except OSError: discard
+    return (served: true, terminal: false)
+
+proc serveA2a*(port: int, token: string, card: JsonNode, turn: A2aTurnFn,
+    deadlineMs = a2aDefaultDeadlineMs): tuple[bound, terminal: bool] =
+  ## Bind and serve until one turn-bearing request is answered or the
+  ## deadline expires. `bound: false` means the port was taken: the
+  ## caller keeps its phase-1 stdio path. A bound server that expires
+  ## reports `terminal: false` and the caller just exits.
+  var srv: A2aServer
+  try:
+    srv = newA2aServer(port = port)
+  except OSError:
+    return (bound: false, terminal: false)
+  defer: srv.listen.close()
+  var lastTask: JsonNode = nil
+  let deadline = getMonoTime() + initDuration(milliseconds = deadlineMs)
+  while true:
+    let left = (deadline - getMonoTime()).inMilliseconds.int
+    if left <= 0:
+      return (bound: true, terminal: false)
+    let step = handleNext(srv, token, card, turn, lastTask, left)
+    if step.terminal:
+      return (bound: true, terminal: true)
+
+proc a2aRequestBody*(parcelText: string): string =
+  ## The JSON-RPC `message/stream` request the parent posts: the same
+  ## `v=2` parcel phase 1 writes on stdin, as `params`. An unreadable
+  ## line rides as `{}` so the child's parser is the one that answers.
+  var parcel: JsonNode
+  try:
+    parcel = parseJson(parcelText.strip())
+  except JsonParsingError:
+    parcel = %*{}
+  if parcel.kind != JObject:
+    parcel = %*{}
+  $makeA2aRequest(parcel.jget("turn_id").getStr(), a2aMessageStream, parcel)
+
+proc readLineUntil(client: Socket, deadline: MonoTime):
+    tuple[ok: bool, line: string] =
+  ## One line bounded by the exchange deadline: `selectRead` first, so a
+  ## silent peer costs the deadline instead of a hang.
+  let left = (deadline - getMonoTime()).inMilliseconds.int
+  if left <= 0 or not readyRead(client, left):
+    return (ok: false, line: "")
+  try:
+    (ok: true, line: client.recvLine())
+  except OSError:
+    (ok: false, line: "")
+
+proc a2aExchange*(port: int, token, body: string, timeoutMs: int):
+    tuple[ok: bool, lines: seq[JsonNode], err: string] =
+  ## POST one JSON-RPC request and read the SSE answer as child lines.
+  ## `ok` only when a terminal child line (`done`/`error`) arrived: every
+  ## failure is soft, so the caller falls back or fails open.
+  let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+  var client: Socket
+  var connected = false
+  while not connected and getMonoTime() < deadline:
+    client = newSocket()
+    try:
+      client.connect("127.0.0.1", Port(port))
+      connected = true
+    except OSError:
+      client.close()
+      sleep(50)
+  if not connected:
+    return (ok: false, lines: @[], err: "a2a connect failed")
+  defer: client.close()
+  let request = "POST " & a2aRpcPath & " HTTP/1.1\r\nHost: 127.0.0.1\r\n" &
+    "Authorization: Bearer " & token & "\r\nAccept: text/event-stream" &
+    "\r\nContent-Type: application/json\r\nContent-Length: " & $body.len &
+    "\r\nConnection: close\r\n\r\n" & body
+  try:
+    client.send(request)
+  except OSError as exc:
+    return (ok: false, lines: @[], err: "a2a send failed: " & exc.msg)
+  let head = readLineUntil(client, deadline)
+  if not head.ok or not head.line.startsWith("HTTP/1.1 200"):
+    return (ok: false, lines: @[], err: "a2a status: " & head.line)
+  while true:
+    let header = readLineUntil(client, deadline)
+    if not header.ok or header.line.strip().len == 0:
+      break
+  var lines: seq[JsonNode] = @[]
+  var terminal = false
+  while not terminal:
+    let got = readLineUntil(client, deadline)
+    if not got.ok:
+      break
+    let line = got.line.strip()
+    if not line.startsWith("data:"):
+      continue
+    try:
+      let node = parseJson(line[5 .. ^1].strip())
+      if node.kind == JObject:
+        lines.add(node)
+        if node.jget("type").getStr() in ["done", "error"]:
+          terminal = true
+    except JsonParsingError:
+      discard
+  if not terminal:
+    return (ok: false, lines: lines,
+      err: "a2a stream ended without a terminal line")
+  (ok: true, lines: lines, err: "")
