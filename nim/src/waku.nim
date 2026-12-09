@@ -40,6 +40,7 @@ import std/times
 when defined(wakuStyle):
   import std/terminal
 
+import ./a2a
 import ./apple
 import ./brief
 import ./cli
@@ -789,6 +790,46 @@ proc graphBuilderValidate(graph: JsonNode): JsonNode =
   except CatchableError as exc:
     %*{"ok": false, "errors": [exc.msg]}
 
+proc serveGraphBuilderA2a(w: Waku): tuple[bound, terminal: bool] =
+  ## T6: the phase-2 HTTP surface for the graph-builder clone. The
+  ## parent reserved the loopback port and minted the one-shot token;
+  ## this binds them, serves the card and one token-guarded JSON-RPC
+  ## endpoint, and streams the turn as SSE. A bind failure answers
+  ## `bound: false` so the caller keeps the phase-1 stdio path.
+  var port = 0
+  try:
+    port = parseInt(getEnv(a2aPortEnv))
+  except ValueError:
+    port = 0
+  let token = getEnv(a2aTokenEnv)
+  if port <= 0 or token.len == 0:
+    return (bound: false, terminal: false)
+  var deadlineMs = a2aDefaultDeadlineMs
+  try:
+    let asked = parseInt(getEnv(a2aDeadlineEnv))
+    if asked >= 1000:
+      deadlineMs = asked
+  except ValueError:
+    discard
+  let card = graphBuilderCard("http://127.0.0.1:" & $port)
+  let turn: A2aTurnFn = proc(task: JsonNode,
+      emit: A2aEmit): JsonNode {.closure.} =
+    ## One A2A turn is the same worker turn: the request's parcel is the
+    ## stdin line, and every child line is one SSE frame. The seams are
+    ## rebuilt per request because the parcel carries the model override.
+    let graphModel = taskGraphBuilderModel(task)
+    let overrideModel = if graphModel.len > 0: graphModel
+                        else: w.settings.model
+    let generate: GenerateFn = proc(t: JsonNode): JsonNode {.closure.} =
+      graphBuilderGenerate(w, t, overrideModel)
+    let validate: ValidateFn = proc(g: JsonNode): JsonNode {.closure.} =
+      graphBuilderValidate(g)
+    let lines = runGraphBuilderWorker(task, validate, generate)
+    for line in lines:
+      emit(line.jget("type").getStr(), line)
+    a2aTaskFromLines(task.jget("turn_id").getStr(), lines)
+  serveA2a(port, token, card, turn, deadlineMs)
+
 proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
   ## `waku --role worker --agent <name>`: the child half of the
   ## delegation contract. Exit 0 whenever a valid child line reached
@@ -845,6 +886,12 @@ proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
       # as a failed worker and fails open.
       stderr.writeLine(exc.msg)
       return 1
+    if isGraphBuilder and a2aHttpOn(getEnv(a2aHttpEnv)):
+      # T6: the parent drives this turn over loopback HTTP; a bind
+      # failure falls through to the stdio line the parent also wrote.
+      let served = serveGraphBuilderA2a(w)
+      if served.bound:
+        return 0
     taskLine = readTaskLine()
     let model = taskLineModel(taskLine)
     let memoryText = taskLineContext(taskLine)
