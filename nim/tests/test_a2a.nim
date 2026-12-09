@@ -4,7 +4,7 @@
 ## blocking client (`a2aExchange`) runs against a stub served by a helper
 ## thread, the dashboard/http test precedent. No external network.
 
-import std/[json, net, strutils, unittest]
+import std/[json, monotimes, nativesockets, net, strutils, times, unittest]
 
 import ../src/a2a
 import ../src/delegation
@@ -227,3 +227,90 @@ suite "a2a T6 client exchange":
     joinThread(thread)
     check not answer.ok
     check answer.lines.len == 0
+
+proc waitAccept(srv: Socket): Socket =
+  ## Accept one connection, single-threaded: the peer already connected,
+  ## so the listener is readable at once; the assert only guards the
+  ## harness, it never waits out a real delay.
+  var h: seq[SocketHandle] = @[srv.getFd()]
+  doAssert selectRead(h, 2000) > 0
+  srv.accept(result)
+
+suite "a2a T6 client deadline":
+  ## R4-A2A-DEADLINE pins, driven single-threaded: the client and the
+  ## stub take turns in one thread, so no scheduler or sandbox thread
+  ## stall can move the measured bound. The stub never blocks: it only
+  ## reads what is already pending and writes once.
+
+  test "a peer that stalls mid-line costs the deadline, not a hang":
+    var server = newSocket()
+    server.setSockOpt(OptReuseAddr, true)
+    server.bindAddr(Port(18091), "127.0.0.1")
+    server.listen()
+    var client = newSocket()
+    client.connect("127.0.0.1", Port(18091))
+    var peer = waitAccept(server)
+    # The full request the client posts; the server drains it so the
+    # client's send always completes, then answers with a head line
+    # that never terminates.
+    doAssert sendBounded(client, "GET /x HTTP/1.1\r\n\r\n",
+      getMonoTime() + initDuration(milliseconds = 2000))
+    var got = ""
+    while got.len < 19:
+      var hs: seq[SocketHandle] = @[peer.getFd()]
+      doAssert selectRead(hs, 2000) > 0
+      # Exact remainder: a buffered chunked read would wait for more.
+      got.add(peer.recv(19 - got.len))
+    peer.send("HTTP/1.1 200 OK")
+    let t0 = getMonoTime()
+    let dl = t0 + initDuration(milliseconds = 400)
+    let answer = readLineUntil(client, dl)
+    let ms = (getMonoTime() - t0).inMilliseconds
+    check not answer.ok
+    check ms < 4000
+    check ms >= 300
+    client.close()
+    peer.close()
+    server.close()
+
+  test "a clean EOF ends the wait at once":
+    var server = newSocket()
+    server.setSockOpt(OptReuseAddr, true)
+    server.bindAddr(Port(18092), "127.0.0.1")
+    server.listen()
+    var client = newSocket()
+    client.connect("127.0.0.1", Port(18092))
+    var peer = waitAccept(server)
+    # The peer closes at once: nothing is ever sent.
+    peer.close()
+    let t0 = getMonoTime()
+    let dl = t0 + initDuration(milliseconds = 2000)
+    let answer = readLineUntil(client, dl)
+    let ms = (getMonoTime() - t0).inMilliseconds
+    check not answer.ok
+    check ms < 1500
+    client.close()
+    server.close()
+
+  test "a bounded send carries the whole request":
+    var server = newSocket()
+    server.setSockOpt(OptReuseAddr, true)
+    server.bindAddr(Port(18093), "127.0.0.1")
+    server.listen()
+    var client = newSocket()
+    client.connect("127.0.0.1", Port(18093))
+    var peer = waitAccept(server)
+    let body = "x".repeat(8192)
+    doAssert sendBounded(client, body,
+      getMonoTime() + initDuration(milliseconds = 2000))
+    var got = ""
+    while got.len < body.len:
+      var hs: seq[SocketHandle] = @[peer.getFd()]
+      doAssert selectRead(hs, 2000) > 0
+      let chunk = peer.recv(body.len - got.len)
+      doAssert chunk.len > 0
+      got.add(chunk)
+    check got == body
+    client.close()
+    peer.close()
+    server.close()

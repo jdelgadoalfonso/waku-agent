@@ -392,17 +392,64 @@ proc a2aRequestBody*(parcelText: string): string =
     parcel = %*{}
   $makeA2aRequest(parcel.jget("turn_id").getStr(), a2aMessageStream, parcel)
 
-proc readLineUntil(client: Socket, deadline: MonoTime):
+proc readyWrite(s: Socket, timeoutMs: int): bool =
+  ## Mirror of `readyRead`: true when a send would not block.
+  var handles: seq[SocketHandle] = @[s.getFd()]
+  selectWrite(handles, timeoutMs) > 0
+
+proc sendBounded*(client: Socket, data: string, deadline: MonoTime): bool =
+  ## Send all of `data` without crossing `deadline`: wait writable in
+  ## slices, then write only what the kernel takes per pass. A peer
+  ## that stops reading costs the deadline instead of a hang. Returns
+  ## false on expiry or socket error.
+  var rest = data
+  var sent = 0
+  while sent < rest.len:
+    let left = (deadline - getMonoTime()).inMilliseconds.int
+    if left <= 0 or not readyWrite(client, left):
+      return false
+    let n =
+      try:
+        # Raw handle send: writes what fits without the stdlib's
+        # internal blocking loop, at least one byte once writable.
+        send(client.getFd(), unsafeAddr rest[sent], rest.len - sent, 0.cint)
+      except OSError:
+        return false
+    if n <= 0:
+      return false
+    sent += n
+  true
+
+proc readLineUntil*(client: Socket, deadline: MonoTime):
     tuple[ok: bool, line: string] =
-  ## One line bounded by the exchange deadline: `selectRead` first, so a
-  ## silent peer costs the deadline instead of a hang.
-  let left = (deadline - getMonoTime()).inMilliseconds.int
-  if left <= 0 or not readyRead(client, left):
-    return (ok: false, line: "")
-  try:
-    (ok: true, line: client.recvLine())
-  except OSError:
-    (ok: false, line: "")
+  ## One line bounded by the exchange deadline: wait readable in slices
+  ## and consume only what arrived, so a peer that stalls mid-line or
+  ## goes silent costs the deadline instead of a hang. A clean EOF ends
+  ## the wait at once instead of spinning on empty reads. Bytes are
+  ## consumed one at a time: Nim's buffered `recv(size)` waits for the
+  ## full `size`, so a chunked read would hang on a short line the peer
+  ## keeps open.
+  var buf = ""
+  while true:
+    let nl = buf.find('\n')
+    if nl >= 0:
+      var line = buf[0 ..< nl]
+      if line.endsWith("\r"):
+        line = line[0 .. ^2]
+      return (ok: true, line: line)
+    let left = (deadline - getMonoTime()).inMilliseconds.int
+    if left <= 0 or not readyRead(client, left):
+      return (ok: false, line: "")
+    var chunk = ""
+    try:
+      # One byte: the buffered socket serves it from its internal
+      # buffer without waiting for more, and EOF still reads as empty.
+      chunk = client.recv(1)
+    except OSError:
+      return (ok: false, line: "")
+    if chunk.len == 0:
+      return (ok: false, line: "")
+    buf.add(chunk)
 
 proc a2aExchange*(port: int, token, body: string, timeoutMs: int):
     tuple[ok: bool, lines: seq[JsonNode], err: string] =
@@ -427,10 +474,9 @@ proc a2aExchange*(port: int, token, body: string, timeoutMs: int):
     "Authorization: Bearer " & token & "\r\nAccept: text/event-stream" &
     "\r\nContent-Type: application/json\r\nContent-Length: " & $body.len &
     "\r\nConnection: close\r\n\r\n" & body
-  try:
-    client.send(request)
-  except OSError as exc:
-    return (ok: false, lines: @[], err: "a2a send failed: " & exc.msg)
+  if not sendBounded(client, request, deadline):
+    return (ok: false, lines: @[], err: "a2a send failed: deadline " &
+      "exceeded or socket closed")
   let head = readLineUntil(client, deadline)
   if not head.ok or not head.line.startsWith("HTTP/1.1 200"):
     return (ok: false, lines: @[], err: "a2a status: " & head.line)
