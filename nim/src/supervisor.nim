@@ -201,10 +201,16 @@ proc makeA2aWorkerRunner*(exchange: A2aExchangeFn = nil,
     for key, value in envPairs():
       childEnv[key] = value
     childEnv[a2aHttpEnv] = "1"
+    # The counterpart transport key is cleared either way: the child
+    # env copies the parent's, and a stray WAKU_A2A_SOCK (TCP mode)
+    # or WAKU_A2A_PORT (unix mode) must never flip the child's
+    # transport away from the one this runner is driving.
     if useUnix:
       childEnv[a2aSockEnv] = sockPath
+      childEnv[a2aPortEnv] = ""
     else:
       childEnv[a2aPortEnv] = $port
+      childEnv[a2aSockEnv] = ""
     childEnv[a2aTokenEnv] = token
     childEnv[a2aDeadlineEnv] = $max(1000, timeoutSec * 1000 - 2000)
     let started = spawnWorker(argv, childEnv)

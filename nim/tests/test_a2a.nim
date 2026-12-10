@@ -540,6 +540,25 @@ when defined(posix):
       # A second cleanup of what is already gone must not raise.
       removeMintedA2aSocket(first)
 
+    test "mint refuses a root that would outgrow the sockaddr_un limit":
+      let saved = getEnv("XDG_RUNTIME_DIR")
+      let longRoot = getTempDir() / ("waku-a2a-long" & "x".repeat(80))
+      createDir(longRoot)
+      defer:
+        if saved.len > 0:
+          putEnv("XDG_RUNTIME_DIR", saved)
+        else:
+          delEnv("XDG_RUNTIME_DIR")
+        try: removeDir(longRoot)
+        except OSError: discard
+      putEnv("XDG_RUNTIME_DIR", longRoot)
+      expect ValueError:
+        discard mintA2aSocketPath()
+      var leftovers = 0
+      for kind, path in walkDir(longRoot):
+        inc leftovers
+      check leftovers == 0
+
     test "exchange to a missing socket fails soft within the deadline":
       let path = mintA2aSocketPath()
       removeMintedA2aSocket(path)

@@ -182,7 +182,16 @@ proc mintA2aSocketPath*(): string =
           try: removeDir(dir)
           except OSError: discard
           raiseOSError(err)
-        return dir / "s.sock"
+        let path = dir / "s.sock"
+        if path.len > 100:
+          # Past the sockaddr_un limit the bind could only fail later,
+          # after the parent burned its whole exchange deadline
+          # retrying: refuse here so the supervisor falls open now.
+          try: removeDir(dir)
+          except CatchableError: discard
+          raise newException(ValueError,
+            "a2a socket path too long: " & path)
+        return path
       let err = osLastError()
       if err != OSErrorCode(EEXIST):
         raiseOSError(err)
@@ -262,8 +271,17 @@ proc newA2aServerUnix*(path: string): A2aServer =
   ## `sockaddr_un` limit): the caller fails open.
   when defined(posix):
     result.listen = newUnixStreamSocket()
-    result.listen.bindUnix(path)
-    result.listen.listen()
+    try:
+      result.listen.bindUnix(path)
+      result.listen.listen()
+    except CatchableError:
+      # Partial bind (bound but listen failed): do not leak the fd
+      # or leave the socket file behind for the caller to trip on.
+      try: result.listen.close()
+      except CatchableError: discard
+      try: removeFile(path)
+      except CatchableError: discard
+      raise
     result.sockPath = path
     result.port = 0
   else:

@@ -431,3 +431,50 @@ when defined(posix):
       check answer.pid == 0
       check not unixCalled
       check not dirExists(minted.dir)
+
+    test "tcp mode clears a stray parent WAKU_A2A_SOCK from the child env":
+      putEnv(a2aHttpEnv, "1")
+      delEnv(a2aUnixEnv)
+      putEnv(a2aSockEnv, "/tmp/waku-stray.sock")
+      defer:
+        delEnv(a2aHttpEnv)
+        delEnv(a2aSockEnv)
+      let exchange: A2aExchangeFn = proc(port: int, token, body: string,
+          timeoutMs: int): tuple[ok: bool, lines: seq[JsonNode],
+          err: string] =
+        (ok: false, lines: @[], err: "refused-tcp")
+      let runner = makeA2aWorkerRunner(exchange = exchange,
+        reservePort = proc(): int = 45683,
+        mintToken = proc(): string = "tok")
+      let answer = runner(@["sh", "-c",
+        "cat >/dev/null; printf 'SOCK=[%s] PORT=[%s]\\n' " &
+          "\"$WAKU_A2A_SOCK\" \"$WAKU_A2A_PORT\"",
+        "graph-builder:demo"], "{}", 5)
+      check answer.res.stdout.strip() == "SOCK=[] PORT=[45683]"
+      check "a2a fallback to stdio" in answer.res.stderr
+
+    test "unix mode clears a stray parent WAKU_A2A_PORT from the child env":
+      putEnv(a2aHttpEnv, "1")
+      putEnv(a2aUnixEnv, "1")
+      putEnv(a2aPortEnv, "9999")
+      defer:
+        delEnv(a2aHttpEnv)
+        delEnv(a2aUnixEnv)
+        delEnv(a2aPortEnv)
+      let minted = t3Minted("port-clear")
+      defer: t3RemoveBase(minted.base)
+      let unixExchange: A2aUnixExchangeFn = proc(path, token, body: string,
+          timeoutMs: int): tuple[ok: bool, lines: seq[JsonNode],
+          err: string] =
+        (ok: false, lines: @[], err: "refused-unix")
+      let mintPathFn: A2aPathFn = proc(): string = minted.path
+      let runner = makeA2aWorkerRunner(
+        mintToken = proc(): string = "tok-unix",
+        mintPath = mintPathFn, unixExchange = unixExchange)
+      let answer = runner(@["sh", "-c",
+        "cat >/dev/null; printf 'SOCK=[%s] PORT=[%s]\\n' " &
+          "\"$WAKU_A2A_SOCK\" \"$WAKU_A2A_PORT\"",
+        "graph-builder:demo"], "{}", 5)
+      check answer.res.stdout.strip() ==
+        "SOCK=[" & minted.path & "] PORT=[]"
+      check not dirExists(minted.dir)
