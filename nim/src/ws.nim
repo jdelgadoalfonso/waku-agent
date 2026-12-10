@@ -134,7 +134,7 @@ proc applyWsMask*(payload, maskKey: string): string =
   for i in 0 ..< payload.len:
     result[i] = char(ord(payload[i]) xor ord(maskKey[i mod 4]))
 
-proc encodeWsFrame*(opcode: int, payload, maskKey = "", fin = true): string =
+proc encodeWsFrame*(opcode: int, payload: string, maskKey = "", fin = true): string =
   ## One frame on the wire. An empty `maskKey` writes it unmasked
   ## (the server's shape); any four-byte key masks the payload,
   ## which is what a client must do.

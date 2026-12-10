@@ -130,6 +130,7 @@ import ./turn_evals
 import ./voiceio
 import ./whatsapp
 import ./wire
+import ./ws
 
 export catalog.FetchFn
 ## The SSE event type lives in `arena.nim` so the race pipeline shares it.
@@ -211,13 +212,14 @@ const
     ## (`POST_ROUTES` + `STREAM_ROUTES` + the judgment/memory-arena exact checks). 8b serves
     ## a SUBSET; the arena entries stay honest 501s until 8c/8d.
 
-  portOnlyGetRoutes*: seq[string] = @[]
+  portOnlyGetRoutes*: seq[string] = @["/api/ws"]
     ## GET paths this port serves that the `pinned_get` contract does not
     ## name YET, each one a documented divergence rather than a drift.
-    ## Empty since the origin/main sync: the rebase landed
-    ## `waku/ops/observability.py` and its pin, so `/api/observability`
-    ## moved into `pythonPinnedGet` and this list emptied — the
-    ## divergence the port carried closed.
+    ## `/api/ws` is the one deliberate entry: the port-only
+    ## WebSocket push channel (see the server-loop section). It is
+    ## invisible to the hosted route contract by design; where the
+    ## hosted loop or a proxy does not serve the upgrade, the
+    ## dashboard client falls back to the pinned polling routes.
     ##
     ## `pythonPinnedGet`/`pythonPinnedPost` stay an EXACT mirror of the
     ## contract in `data/dashboard_routes.json` (a test enforces it); this list is what keeps a
@@ -376,11 +378,28 @@ type
     gatewayReload*: GatewayReloadFn
     gatewayStatus*: GatewayStatusFn
 
+  WsPushClient* = object
+    ## One registered push socket: its transport, the partial-frame
+    ## buffer, and the cadences `wsTick` paces on. `cursor`/`hasCursor`
+    ## mirror the `/api/events` poll cursor, server-side.
+    sock*: Socket
+    buffer*: string
+    cursor*: int
+    hasCursor*: bool
+    lastSeenMs*: int64
+      ## Last inbound frame (any kind); the pong window reaps on it.
+    lastPingMs*: int64
+    lastDirtyMs*: int64
+    lastEventMs*: int64
+
   DashboardServer* = object
     ## One prepared dashboard: where it serves and with what deps.
     host*: string
     port*: int
     deps*: DashboardDeps
+    wsClients*: seq[WsPushClient]
+      ## Push sockets registered by upgrade. Only `defaultServe`
+      ## ticks them; the gateway rig refuses upgrades instead.
 
 proc readGetRoutes*(): seq[string] =
   ## The served GET API surface (8a reads + the 8b `reveal` side effect +
@@ -2820,7 +2839,10 @@ proc handlePost*(d: var DashboardDeps, target,
 # one local user, and turns already serialize behind the chat seam, so a
 # streaming turn briefly queues the polls behind it — the same posture as
 # the single-threaded gateways. Threaded accept is a follow-up, not a
-# silent behaviour change.
+# silent behaviour change. The WebSocket push loop rides the idle wait:
+# `defaultServe` selects over the listener with a short timeout and
+# ticks push clients between accepts — still one thread, still one
+# request at a time.
 
 proc pickPort*(base: int, taken: PortTakenFn): int =
   ## Walk `base .. base+9` past busy ports, like Python's `main` loop.
@@ -2854,6 +2876,7 @@ proc sendResponse(client: Socket, status: int, ctype, body: string) =
   let reason =
     if status == 200: "OK"
     elif status == 400: "Bad Request"
+    elif status == 403: "Forbidden"
     elif status == 404: "Not Found"
     elif status == 501: "Not Implemented"
     else: "OK"
@@ -2862,14 +2885,64 @@ proc sendResponse(client: Socket, status: int, ctype, body: string) =
     "Content-Length: " & $body.len & "\r\n" &
     "Connection: close\r\n\r\n" & body)
 
-proc serveOne(srv: var DashboardServer, client: Socket) =
+proc nowMonoMs*(): int64 =
+  ## Monotonic milliseconds: the push loop's clock (cadences and the
+  ## reap window), never wall time a trace could disagree with.
+  getMonoTime().ticks div 1_000_000
+
+proc wsIsUpgradeAttempt*(headers: Table[string, string]): bool =
+  ## True when the request asks for the WebSocket upgrade at all
+  ## (`Upgrade: websocket`), whatever else it carries. The gateway
+  ## loop refuses even attempts; `defaultServe` validates via
+  ## `wsUpgradeKey` before registering anything.
+  "websocket" in headers.getOrDefault("upgrade", "").toLowerAscii()
+
+proc wsUpgradeKey*(headers: Table[string, string]): string =
+  ## The `Sec-WebSocket-Key` of a valid upgrade, else `""`. Valid:
+  ## Upgrade websocket, Connection carrying the upgrade token, a
+  ## key, version 13 when sent, and an Origin (when a browser
+  ## sends one) naming this very host — a cross-origin page must
+  ## not ride this unauthenticated loopback channel to read trace
+  ## events. A client with no Origin (non-browser) is allowed.
+  if not wsIsUpgradeAttempt(headers):
+    return ""
+  if "upgrade" notin headers.getOrDefault("connection", "").toLowerAscii():
+    return ""
+  let version = headers.getOrDefault("sec-websocket-version", "")
+  if version.len > 0 and version != "13":
+    return ""
+  let key = headers.getOrDefault("sec-websocket-key", "")
+  if key.len == 0:
+    return ""
+  let origin = headers.getOrDefault("origin", "")
+  if origin.len > 0:
+    var originHost = origin
+    for scheme in ["https://", "http://"]:
+      if originHost.startsWith(scheme):
+        originHost = originHost[scheme.len ..< originHost.len]
+        break
+    let slash = originHost.find('/')
+    if slash >= 0:
+      originHost = originHost[0 ..< slash]
+    if originHost.toLowerAscii() !=
+        headers.getOrDefault("host", "").toLowerAscii():
+      return ""
+  key
+
+proc serveOne*(srv: var DashboardServer, client: Socket,
+    allowWs = true): bool =
   ## One connection: parse the request line + headers + Content-Length
   ## body, dispatch to the pure handlers, write the answer, return. The
   ## caller closes (and swallows disconnects — the browser navigating
-  ## away mid-stream is normal, like Python's BrokenPipeError pass).
+  ## away mid-stream is normal, like Python's BrokenPipeError pass) —
+  ## except a WebSocket upgrade, which returns true with the socket
+  ## registered in `srv.wsClients`: ownership passes to the push loop
+  ## and the caller must not close it. `allowWs = false` is the
+  ## gateway rig's posture: its loop never ticks push clients, so it
+  ## refuses upgrades and the dashboard client keeps polling there.
   let parts = client.recvLine().strip().split(' ')
   if parts.len < 2:
-    return
+    return false
   let meth = parts[0]
   let target = parts[1]
   var headers = initTable[string, string]()
@@ -2881,6 +2954,19 @@ proc serveOne(srv: var DashboardServer, client: Socket) =
     if colon > 0:
       headers[line[0 ..< colon].strip().toLowerAscii()] =
         line[colon + 1 .. ^1].strip()
+  if meth == "GET" and splitTarget(target)[0] == "/api/ws" and
+      wsIsUpgradeAttempt(headers):
+    let key = wsUpgradeKey(headers)
+    if not allowWs or key.len == 0:
+      sendResponse(client, 403, "application/json",
+        $(%*{"error": "websocket push refused"}))
+      return false
+    client.send(wsServerHandshake(key))
+    let now = nowMonoMs()
+    srv.wsClients.add(WsPushClient(sock: client, buffer: "",
+      cursor: 0, hasCursor: false, lastSeenMs: now, lastPingMs: now,
+      lastDirtyMs: now, lastEventMs: now))
+    return true
   var length = 0
   try:
     length = parseInt(headers.getOrDefault("content-length", "0"))
@@ -2913,24 +2999,144 @@ proc serveOne(srv: var DashboardServer, client: Socket) =
   else:
     sendResponse(client, 404, "application/json",
       $(%*{"error": "unknown api path"}))
+  false
+
+proc wsSendFrame(c: var WsPushClient, opcode: int,
+    payload: string): bool =
+  ## One whole frame out, or false when the peer is gone. `send` may
+  ## write short, so the remainder loops until it is all out.
+  let wire = encodeWsFrame(opcode, payload)
+  var sent = 0
+  try:
+    while sent < wire.len:
+      let n = c.sock.send(cast[pointer](addr wire[sent]),
+        wire.len - sent)
+      if n <= 0:
+        return false
+      sent += n
+  except OSError:
+    return false
+  true
+
+proc wsDrainClient(c: var WsPushClient, nowMs: int64): bool =
+  ## Inbound pass: every complete client frame already arrived.
+  ## Ping is answered pong (payload echoed), pong refreshes
+  ## liveness by arriving, close ends the client. Data frames are
+  ## ignored — the push channel is one-way; a fragment tail is
+  ## consumed and dropped with the rest. False = the peer is gone
+  ## or the bytes were not frames. The 1ms poll recv is the A2A
+  ## reader's pattern: byte-wise with a first-byte timeout, no
+  ## `selectRead` on data sockets (unreliable in this sandbox; it
+  ## earns its keep only on the listener below), and no wide
+  ## `recv` — a sized recv waits to fill its buffer and would
+  ## strand a short control frame inside the timeout.
+  var drained = 0
+  while drained < 65_536:
+    var byte = ""
+    try:
+      discard c.sock.recv(byte, 1, 1)
+    except TimeoutError:
+      return true
+    except OSError:
+      return false
+    if byte.len == 0:
+      return false
+    inc drained
+    c.lastSeenMs = nowMs
+    c.buffer.add(byte)
+    while true:
+      let size = wsFrameSize(c.buffer)
+      if size < 0 or c.buffer.len < size:
+        break
+      var frame: WsFrame
+      try:
+        frame = decodeWsFrame(c.buffer)
+      except ValueError:
+        return false
+      c.buffer = if size == c.buffer.len: ""
+        else: c.buffer[size ..< c.buffer.len]
+      case frame.opcode:
+      of wsOpPing:
+        if not wsSendFrame(c, wsOpPong, frame.payload):
+          return false
+      of wsOpClose:
+        return false
+      else:
+        discard
+  true
+
+proc wsTick*(srv: var DashboardServer, nowMs: int64) =
+  ## One push pass over the registered clients, paced by the
+  ## injected clock: drain inbound control frames, push new trace
+  ## events past each client's cursor, fire the dirty tick on its
+  ## 5s cadence (the client's cue to refetch `/api/data`), ping on
+  ## 30s, and reap whatever closed, garbled, or went silent past
+  ## the 90s pong window. Only `defaultServe` calls this; a loop
+  ## that never ticks (the gateway rig) refuses upgrades instead,
+  ## so no client waits on a push that cannot come.
+  var i = srv.wsClients.len - 1
+  while i >= 0:
+    var alive = wsDrainClient(srv.wsClients[i], nowMs)
+    if alive and nowMs - srv.wsClients[i].lastSeenMs > 90_000:
+      alive = false
+    if alive and nowMs - srv.wsClients[i].lastEventMs >= 250:
+      srv.wsClients[i].lastEventMs = nowMs
+      let node = eventsSince(srv.deps.home, srv.wsClients[i].cursor,
+        srv.wsClients[i].hasCursor, srv.deps.today)
+      srv.wsClients[i].cursor = node["cursor"].getInt()
+      srv.wsClients[i].hasCursor = true
+      if node["events"].len > 0:
+        alive = wsSendFrame(srv.wsClients[i], wsOpText,
+          $(%*{"type": "events", "events": node["events"],
+               "cursor": srv.wsClients[i].cursor}))
+    if alive and nowMs - srv.wsClients[i].lastDirtyMs >= 5_000:
+      srv.wsClients[i].lastDirtyMs = nowMs
+      alive = wsSendFrame(srv.wsClients[i], wsOpText,
+        $(%*{"type": "dirty"}))
+    if alive and nowMs - srv.wsClients[i].lastPingMs >= 30_000:
+      srv.wsClients[i].lastPingMs = nowMs
+      alive = wsSendFrame(srv.wsClients[i], wsOpPing, "")
+    if not alive:
+      try:
+        srv.wsClients[i].sock.close()
+      except CatchableError:
+        discard
+      srv.wsClients.delete(i)
+    dec i
+
+proc bindDashboardListener*(srv: DashboardServer): Socket =
+  ## The dashboard listener on `srv.host:srv.port`, bound and
+  ## listening — factored out of `defaultServe` so a test can hold
+  ## the same listener the loop serves on.
+  result = newSocket()
+  result.setSockOpt(OptReuseAddr, true)
+  result.bindAddr(Port(srv.port), srv.host)
+  result.listen()
 
 proc defaultServe*(srv: var DashboardServer) =
-  ## The blocking accept loop over stdlib sockets.
-  var listener = newSocket()
-  listener.setSockOpt(OptReuseAddr, true)
-  listener.bindAddr(Port(srv.port), srv.host)
-  listener.listen()
+  ## The accept loop over stdlib sockets. `selectRead` over the
+  ## listener with a short timeout is the tick the WebSocket push
+  ## clients ride (`wsTick`); HTTP requests are still served one
+  ## at a time between ticks, exactly as before — a streaming turn
+  ## pauses the push while it runs, the same posture the polls
+  ## always had behind it.
+  var listener = bindDashboardListener(srv)
   while true:
-    var client: Socket
-    listener.accept(client)
-    try:
-      serveOne(srv, client)
-    except CatchableError:
-      discard
-    try:
-      client.close()
-    except CatchableError:
-      discard
+    var handles: seq[SocketHandle] = @[listener.getFd()]
+    if selectRead(handles, 50) > 0:
+      var client: Socket
+      listener.accept(client)
+      var keep = false
+      try:
+        keep = serveOne(srv, client, allowWs = true)
+      except CatchableError:
+        discard
+      if not keep:
+        try:
+          client.close()
+        except CatchableError:
+          discard
+    wsTick(srv, nowMonoMs())
 
 proc prepareDashboard*(deps: DashboardDeps,
                        taken: PortTakenFn = nil): DashboardServer =
@@ -4364,14 +4570,17 @@ proc serveWebhookRequest*(rig: GatewayRig, client: Socket) =
 proc browserStep*(listener: Socket): LoopStepFn =
   ## The browser channel: one accepted connection through `serveOne`,
   ## closed exactly like `defaultServe` closes it (including the swallow —
-  ## one bad request must not take the loop down).
+  ## one bad request must not take the loop down). WebSocket upgrades
+  ## are refused here (`allowWs = false`): this loop never ticks push
+  ## clients, so the dashboard client keeps its polling fallback
+  ## while gateways are supervised.
   let take = takeConn(listener)
   result = proc(srv: var DashboardServer): bool {.closure.} =
     let (got, client) = take()
     if not got:
       return false
     try:
-      serveOne(srv, client)
+      discard serveOne(srv, client, allowWs = false)
     except CatchableError:
       discard
     try:

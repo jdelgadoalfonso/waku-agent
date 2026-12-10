@@ -993,8 +993,11 @@ suite "phase 8a route surface":
       assert r notin pythonPinnedGet, r
     for r in pythonPinnedGet:
       assert r notin portOnlyGetRoutes, r
-    assert portOnlyGetRoutes == @[],
+    assert portOnlyGetRoutes == @["/api/ws"],
       "a new port-only route is a decision, not a detail: name it here"
+    # /api/ws is that decision: the port-only WebSocket push channel.
+    # It answers 200 only as a 101 upgrade through `serveOne` (pinned
+    # in test_dashboard_ws.nim), never as a plain GET.
 
   test "every 8a route answers 200 against an empty home":
     let root = freshDir("waku-dash-routes")
@@ -1003,6 +1006,8 @@ suite "phase 8a route surface":
     writeFile(web / "index.html", "<html></html>")
     let d = testDeps(root, web)
     for r in readGetRoutes():
+      if r == "/api/ws":
+        continue  # upgrade-only: 101 via serveOne, never a plain 200
       let (status, _, _) = handleGet(d, r)
       assert status == 200, r
     removeDir(root)
