@@ -389,6 +389,11 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   tools: `save_note`, `send_message` (outbox drafts), `manage_memory`,
   `update_soul` (+ `SOUL.md` default) and `create_skill` (+ SKILL.md
   validation). Sync branches, web search and gateway tools are later phases.
+- `src/selfinventory.nim` is new, not a port: the read-only
+  `self_inventory` tool enumerates skills with their compiled state,
+  executable graphs and the memory store by name, re-read live on
+  every call, so the chat can answer what it has instead of guessing.
+  The bundled `self-knowledge` skill (in `skills/`) guides calling it.
 - `src/gmail.nim` ports the Gmail tools: `gmail_search`, `gmail_read` and
   `gmail_send` behind `WAKU_GMAIL` and, for sending, `WAKU_GMAIL_SEND`. It reads
   `.waku/gmail-token.json` (never the calendar's file), refreshes it without a

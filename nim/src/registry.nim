@@ -26,6 +26,8 @@ import ./gitlab
 import ./gmail
 import ./run_command
 import ./schedule
+import ./selfinventory
+import ./skills
 import ./google_auth
 import ./mcp
 import ./memory_admin
@@ -90,6 +92,8 @@ proc buildRegistry*(db: DbConn, home: string, settings: Settings,
   result.register(makeManageMemoryTool(db, facts, episodes))
   result.register(makeUpdateSoulTool(home))
   result.register(makeCreateSkillTool(home))
+  result.register(makeSelfInventoryTool(home, settings, mcpTools,
+    bundledSkillDirs()))
   if settings.experimental:
     result.register(makeFetchTool(searchFetch))
     let bf = if browseFetch.isNil: adaptSearchFetch(searchFetch)

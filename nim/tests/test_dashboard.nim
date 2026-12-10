@@ -614,8 +614,12 @@ suite "phase 8a /api/data status":
     for t in tools["catalog"]:
       names.add(t["name"].getStr())
     for want in ["create_event", "list_events", "save_note",
-        "send_message", "manage_memory", "update_soul", "create_skill"]:
+        "send_message", "manage_memory", "update_soul", "create_skill",
+        "self_inventory"]:
       assert want in names, want
+    for t in tools["catalog"]:
+      if t["name"].getStr() == "self_inventory":
+        assert t["source"].getStr() == "self-management"
     removeDir(root)
 
   test "state rows serve seeded facts, episodes, calendar and chat":

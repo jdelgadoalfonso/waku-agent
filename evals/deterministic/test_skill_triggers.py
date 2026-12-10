@@ -51,6 +51,12 @@ EVERYDAY = [
     "what is 17 times 23",
     "summarize this article for me",
     "who won the game last night",
+    # Near-misses for self-knowledge (2026-12-10): generic words like
+    # tools/memory/installed must not load it off-topic.
+    "I just installed new cabinets, what tools and skills do I need for the kitchen",
+    "recommend tools to improve my memory",
+    "what do you remember from your memory of our last trip",
+    "¿qué herramientas tienes disponibles en el garaje?",
 ]
 
 # Each skill must be the FIRST one loaded for its own messages. With every
@@ -91,6 +97,12 @@ MESSAGES = {
         "help me practice behavioral interview questions",
         "mock interview me",
         "what should I revise for my placement interview",
+    ],
+    "self-knowledge": [
+        "¿de qué grafos dispones?",
+        "what skills and graphs do you have available",
+        "¿qué memoria y herramientas tienes?",
+        "muéstrame tus capacidades y tus skills instaladas",
     ],
     "waku-memory": [
         "connect waku memory",

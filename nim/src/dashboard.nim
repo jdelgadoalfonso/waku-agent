@@ -120,6 +120,7 @@ import ./graph/skillinstall
 from ./graph/engine import runGraph, describe
 import ./schedule
 import ./search
+import ./selfinventory
 import ./session
 import ./supervisor
 import ./skills except FetchFn
@@ -1274,7 +1275,8 @@ proc toolCatalog*(db: DbConn, home: string,
   ## after the user flipped the switch.
   const flagship = ["create_event", "list_events", "save_note",
     "send_message"]
-  const selfmgmt = ["manage_memory", "update_soul", "create_skill"]
+  const selfmgmt = ["manage_memory", "update_soul", "create_skill",
+    "self_inventory"]
   var mcpNames: seq[string] = @[]
   let mcpPath = home / "mcp.json"
   if fileExists(mcpPath):
@@ -1294,7 +1296,8 @@ proc toolCatalog*(db: DbConn, home: string,
     makeListEventsTool(db, home, liveGoogleFetch), makeSaveNoteTool(db),
     makeSendMessageTool(home), makeUpdateSoulTool(home),
     makeManageMemoryTool(db, sqliteFactStore(db), sqliteEpisodeStore(db)),
-    makeCreateSkillTool(home)]
+    makeCreateSkillTool(home),
+    makeSelfInventoryTool(home, Settings())]
   if env.getOrDefault("WAKU_GMAIL", "") in ["1", "true", "yes"]:
     let sendMail = env.getOrDefault("WAKU_GMAIL_SEND", "") in
       ["1", "true", "yes"]
