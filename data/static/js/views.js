@@ -612,7 +612,7 @@ const VIEWS = {
         <option value="" ${!st.experimental?"selected":""}>off</option>
         <option value="1" ${st.experimental?"selected":""}>on</option>
       </select></label>
-      ${uiButton("Save", {level: "primary", onclick: "saveSettings()"})}<span class="meta" id="set-msg"></span>`)}
+      ${uiButton("Save", {level: "primary", onclick: "saveSettings('set-exp-msg',{experimental:document.getElementById('set-experimental')?.value})"})}<span class="meta" id="set-exp-msg"></span>`)}
     <h2>Graph workflows</h2>${uiCard(`
       <div class="meta" style="margin-bottom:var(--space-2)">Off by default. When on, <b>every</b> message is triaged
         through a graph first: a small model classifies it while today's calendar loads in parallel — trivial
@@ -625,8 +625,8 @@ const VIEWS = {
           <option value="" ${!st.graph_workflows?"selected":""}>off — every turn runs the classic loop (default)</option>
           <option value="1" ${st.graph_workflows?"selected":""}>on — triage graph routes each message</option>
         </select></label>
-      <div style="margin-top:var(--space-3)">${uiButton("Save &amp; switch", {level: "primary", onclick: "saveSettings()"})}
-        <span class="meta" style="margin-left:var(--space-2)">rebuilds the agent in-process — no restart</span></div>
+      <div style="margin-top:var(--space-3)">${uiButton("Save &amp; switch", {level: "primary", onclick: "saveSettings('set-graph-msg',{graph_workflows:document.getElementById('set-graph-workflows')?.value})"})}
+        <span class="meta" style="margin-left:var(--space-2)">rebuilds the agent in-process — no restart</span><span class="meta" id="set-graph-msg"></span></div>
     `)}`;
   },
   tools(d, sub){

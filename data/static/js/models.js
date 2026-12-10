@@ -2,12 +2,15 @@
 // Split out of app.js: classic <script>, shared global scope (no build
 // step, no modules). Load order + rules: static/README.md.
 
-async function saveSettings(){
-  const experimental = document.getElementById("set-experimental")?.value;
-  const graph_workflows = document.getElementById("set-graph-workflows")?.value;
-  document.getElementById("set-msg").textContent = "switching…";
-  const r = await postJSON("/api/settings", {experimental, graph_workflows});
-  document.getElementById("set-msg").textContent = r.error ? ("Error: "+r.error) : "Saved.";
+async function saveSettings(msgId, payload){
+  // Each Settings card posts only its own field (the server treats an
+  // absent field as "don't touch") and reports into its own span —
+  // a single hardcoded #set-msg used to announce Save & switch's result
+  // next to the Experimental tools button above.
+  const msg = document.getElementById(msgId);
+  if (msg) msg.textContent = "switching…";
+  const r = await postJSON("/api/settings", payload);
+  if (msg) msg.textContent = r.error ? ("Error: "+r.error) : "Saved.";
 }
 function markEditing(){ editing = true; }
 
