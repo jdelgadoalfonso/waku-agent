@@ -49,8 +49,13 @@ and genuinely close its set; this file cannot, and an earlier version of
 this paragraph claimed it did while four live pollers went through.
 
 So the other transports are denied BY NAME too — XMLHttpRequest,
-EventSource, WebSocket, navigator.sendBeacon. Reaching for one fails here
-and forces the same deliberate decision a new fetch does.
+EventSource, navigator.sendBeacon. Reaching for one fails here
+and forces the same deliberate decision a new fetch does. WebSocket
+is the one deliberate exception since the dashboard push channel:
+confined to connectWs in main.js and bounded there (closed on a
+hidden tab and on pause; the hosted Python dashboard never serves
+the upgrade, so tenants keep the BG-marked polling) — see
+WEBSOCKET_PUSH_SITES and its test below.
 
 A named list is a blocklist, and a blocklist is never complete. Known to
 go through, and verified to: a name built at runtime and reached by
@@ -277,6 +282,12 @@ NETWORK_CALLERS = {
     ("memory.js", "delMem"): "user",
     ("memory.js", "saveSoul"): "user",
     ("memory.js", "saveSkill"): "user",
+    # the skill-graph buttons in the Memory tab (propose/approve/fork a
+    # graph): clicks, like the saves above — declared here because the
+    # graph work landed them without naming them in this table
+    ("memory.js", "proposeSkillGraph"): "user",
+    ("memory.js", "approveSkillGraph"): "user",
+    ("memory.js", "forkSkill"): "user",
     ("models.js", "saveSettings"): "user",
     ("models.js", "loadModelList"): "user",
     ("models.js", "switchModel"): "user",
@@ -313,9 +324,6 @@ FORBIDDEN_TRANSPORTS = {
         "a server-sent-events stream is a PERMANENT keepalive and carries no "
         "per-request header at all, so it can never be marked background — an "
         "open tab would hold a hosted tenant's container awake indefinitely",
-    "WebSocket":
-        "same as EventSource: one long-lived connection, no per-message "
-        "header the gateway reads, and no way to call it idle",
     "sendBeacon":
         "fire-and-forget POST with no header control and no response to check",
 }
@@ -356,6 +364,13 @@ DECLARED_TIMERS = {
     # the demo animation: a self-rescheduling repaint, no request
     ("diagram.js", "hot", "setTimeout"): {"()=>el.classList.remove(cls)"},
     ("diagram.js", "playNext", "setTimeout"): {"playNext"},
+    # the Memory tab's elapsed-seconds repaint while a skill write is
+    # pending: text only, no request (same shape as sendChat's ticker)
+    ("memory.js", "pendingStart", "setInterval"): {
+        "() => {\n"
+        "    const s = Math.round((Date.now() - t0) / 1000);\n"
+        "    msg.innerHTML = esc(base) + \" (\" + s + \"s) <span class=\\\"caret\\\"></span>\";\n"
+        "  }"},
     # the graph card's repaint while a run is streaming: render() only
     ("graph.js", "runGraph", "setInterval"): {"() => { if (graphRun.running) render(); }"},
     # carries a render's provenance to a load it defers; the load itself is in
@@ -365,6 +380,13 @@ DECLARED_TIMERS = {
     ("main.js", "<top level>", "setTimeout"): {'()=>{ i.placeholder = "Message Waku…"; }'},
     # the two timer-driven polls, the reason this file exists
     ("main.js", "startTimers", "setInterval"): {"() => refresh(true)", "() => pollEvents(true)"},
+    # the push channel's fallback poll restart and bounded reconnect:
+    # the interval is the declared 450ms poll under another roof; the
+    # timeout retries the socket at most 3 times (wsAttempts), after
+    # which polling carries on unaided — a refused upgrade (gateway
+    # rig, proxy, hosted) must not become a 5s handshake metronome
+    ("main.js", "connectWs", "setInterval"): {"() => pollEvents(true)"},
+    ("main.js", "connectWs", "setTimeout"): {"() => connectWs()"},
     # the status line's "updated Ns ago" tick: text only, no request
     ("main.js", "<top level>", "setInterval"): {"tickLive"},
     # the dock's elapsed counter while waiting for the first token: repaint only
@@ -442,6 +464,48 @@ def test_no_other_transport_appears_in_the_dashboards_js():
         "removed from FORBIDDEN_TRANSPORTS. If it is only a mention in a "
         "comment, reword the comment."
     )
+
+
+# The deliberate exception to the transport blocklist above, bounded:
+# the push channel's socket may be named only inside connectWs, and
+# its lifecycle hooks (close with the timers on hide/pause, reopen
+# on show/resume) are pinned by the test below. The hosted Python
+# dashboard serves no /api/ws, so a tenant's browser never holds this
+# socket open — it gets the refused upgrade, three bounded retries,
+# and the BG-marked polling this file exists to protect.
+WEBSOCKET_PUSH_SITES = {("main.js", "connectWs")}
+
+
+def test_websocket_push_channel_is_confined_and_bounded():
+    """The long-lived-transport objection, answered by construction:
+    every naming of the transport sits in the one declared function,
+    and that function's socket is closed wherever the polls are
+    stopped (hidden tab, paused container) and reopened wherever
+    they resume. A future edit that opens the socket anywhere else,
+    or drops one of those hooks, fails here."""
+    failures = []
+    for path in sorted(JS_DIR.glob("*.js")):
+        src = path.read_text()
+        ranges = _function_ranges(src)
+        for m in re.finditer(r"\bWebSocket\b", src):
+            site = (path.name, _enclosing(ranges, m.start()))
+            if site not in WEBSOCKET_PUSH_SITES:
+                failures.append(
+                    f"{path.name}:{src[:m.start()].count(chr(10)) + 1}: "
+                    f"WebSocket named in {site[1]} — the push channel "
+                    "lives in connectWs only; see WEBSOCKET_PUSH_SITES")
+    main = _read("main.js")
+    vis = re.search(
+        r'document\.addEventListener\("visibilitychange".*?\}\);', main, re.DOTALL)
+    assert vis and "closeWs()" in vis.group(0), (
+        "hiding the tab must close the push socket with the timers")
+    assert "connectWs()" in vis.group(0), (
+        "showing the tab must reopen the push socket")
+    assert "closeWs()" in _function_body(main, "handleNotOk"), (
+        "pausing must close the push socket with the timers")
+    assert "connectWs()" in _function_body(main, "resumeLive"), (
+        "resuming must reopen the push socket")
+    assert not failures, "\n".join(failures)
 
 
 def test_a_network_function_is_always_called_never_passed_around():

@@ -3081,6 +3081,7 @@ proc wsTick*(srv: var DashboardServer, nowMs: int64) =
       alive = false
     if alive and nowMs - srv.wsClients[i].lastEventMs >= 250:
       srv.wsClients[i].lastEventMs = nowMs
+      let wasSync = not srv.wsClients[i].hasCursor
       let node = eventsSince(srv.deps.home, srv.wsClients[i].cursor,
         srv.wsClients[i].hasCursor, srv.deps.today)
       srv.wsClients[i].cursor = node["cursor"].getInt()
@@ -3089,6 +3090,12 @@ proc wsTick*(srv: var DashboardServer, nowMs: int64) =
         alive = wsSendFrame(srv.wsClients[i], wsOpText,
           $(%*{"type": "events", "events": node["events"],
                "cursor": srv.wsClients[i].cursor}))
+      elif wasSync:
+        # The first tick only syncs the cursor (like `/api/events`
+        # without one returning just the tail position): say so, so
+        # the client knows the next events frame is news, not replay.
+        alive = wsSendFrame(srv.wsClients[i], wsOpText,
+          $(%*{"type": "sync", "cursor": srv.wsClients[i].cursor}))
     if alive and nowMs - srv.wsClients[i].lastDirtyMs >= 5_000:
       srv.wsClients[i].lastDirtyMs = nowMs
       alive = wsSendFrame(srv.wsClients[i], wsOpText,

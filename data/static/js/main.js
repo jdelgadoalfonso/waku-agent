@@ -155,6 +155,7 @@ async function handleNotOk(res){
     paused = true;
     pausedMsg = body.error || "Paused. Send a message to wake it.";
     stopTimers();
+    closeWs();
   }
   tickLive();
 }
@@ -169,6 +170,7 @@ function resumeLive(){
   if (!paused) return;
   paused = false; pausedMsg = "";
   startTimers();
+  connectWs();
 }
 async function refresh(background = false){
   bgRefresh = background;
@@ -324,14 +326,69 @@ function stopTimers(){
   clearInterval(refreshTimer); clearInterval(pollTimer);
   refreshTimer = null; pollTimer = null;
 }
+let wsPush = null, wsRetryTimer = null, wsAttempts = 0;
+let lastWsDirtyRefresh = 0;
+function connectWs(){
+  // The push channel: one long-lived socket carrying trace events
+  // (server-side cursor) and dirty ticks. The 5s refresh timer keeps
+  // running beside it; losing the socket restarts the 450ms event
+  // poll, so every loop that does not serve the upgrade (the gateway
+  // rig, a proxy, the hosted Python dashboard) keeps today's polling
+  // unaided. The transport's name is confined to this function by the
+  // background-header eval — see its declared exception there.
+  if (wsPush || document.hidden || paused) return;
+  if (typeof WebSocket === "undefined") return;
+  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://")
+    + location.host + "/api/ws");
+  wsPush = ws;
+  ws.onopen = () => {
+    wsAttempts = 0;
+    if (pollTimer){ clearInterval(pollTimer); pollTimer = null; }
+  };
+  ws.onmessage = ev => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch(e){ return; }
+    if (msg.type === "sync"){ evCursor = msg.cursor; }
+    else if (msg.type === "events"){
+      if (msg.events && msg.events.length){
+        evQueue.push(...msg.events);
+        if (!playing) playNext();
+      }
+      evCursor = msg.cursor;
+    } else if (msg.type === "dirty"){
+      const now = Date.now();
+      if (now - lastWsDirtyRefresh >= 1000){
+        lastWsDirtyRefresh = now; refresh(true);
+      }
+    }
+  };
+  ws.onclose = () => {
+    if (wsPush !== ws) return;   // we closed it ourselves (hidden/paused)
+    wsPush = null;
+    if (!pollTimer && !document.hidden && !paused)
+      pollTimer = setInterval(() => pollEvents(true), 450);
+    if (wsAttempts < 3){
+      wsAttempts++;
+      wsRetryTimer = setTimeout(() => connectWs(), 5000);
+    }
+  };
+  ws.onerror = () => { try { ws.close(); } catch(e){} };
+}
+function closeWs(){
+  // Hidden tab or paused container: the socket goes with the timers,
+  // and the retry budget resets for the next deliberate return.
+  wsAttempts = 0;
+  if (wsRetryTimer){ clearTimeout(wsRetryTimer); wsRetryTimer = null; }
+  if (wsPush){ const ws = wsPush; wsPush = null; try { ws.close(); } catch(e){} }
+}
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden){ stopTimers(); }
+  if (document.hidden){ stopTimers(); closeWs(); }
   // Showing a tab is not a user action that may wake a stopped container, so
   // the refresh is timer-driven AND the timers stay stopped while we are
   // paused — restarting them here would fire background polls at a container
   // the pause deliberately stopped talking to. A 2xx from that one refresh
   // resumes them through resumeLive(), which is the only way back.
-  else { if (!paused) startTimers(); refresh(true); }
+  else { if (!paused) startTimers(); refresh(true); connectWs(); }
 });
 
 window.addEventListener("hashchange", render);
@@ -342,3 +399,4 @@ wireDock(); wireChrome(); wireMic();
 refresh(); pollEvents();   // initial load: a real user action, no header
 setInterval(tickLive, 1000);   // status text only, no fetch of its own
 startTimers();
+connectWs();

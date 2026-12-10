@@ -13,7 +13,7 @@ Live state stops polling: a WebSocket push channel carries trace events and dirt
 
 - [x] T1 (S1,S4): `ws.nim` RFC 6455 primitives — server `Sec-WebSocket-Accept` digest, frame encode (server unmasked), incremental frame decode (client-masked, control frames), reusing or extracting the codec Discord already speaks as a client; pins incl. the RFC accept vector and masked/unmasked round-trips — route: inline — commit: this slice
 - [x] T2 (S1,S2): dashboard endpoint + loop — `GET /api/ws` upgrade in the sequential server, `defaultServe` select loop over listener + registered WS clients with per-client cursors (events push, dirty ticks, ping/reap), GatewayRig loop untouched in v1 (client falls back to polling there); loopback pins — route: inline — commit: this slice
-- [ ] T3 (S2): JS client in `data/static/js/` — try WebSocket, apply events like today's `pollEvents`, refresh `/api/data` on dirty ticks throttled, close on hidden tab, polling fallback when WS never opens; rulebook pins updated with the change — route: inline — commit: pending
+- [x] T3 (S2): JS client in `data/static/js/` — try WebSocket, apply events like today's `pollEvents`, refresh `/api/data` on dirty ticks throttled, close on hidden tab, polling fallback when WS never opens; rulebook pins updated with the change — route: inline — commit: this slice
 - [ ] T4 (S2,S4): hosted route policy entry for `/api/ws`, docs (`nim/README.md`, `docs/status.md` if made false), full sweep (affected Nim suites + rulebook + route contract), assess + independent verification — route: inline — commit: pending
 
 ## Log

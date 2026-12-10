@@ -148,9 +148,13 @@ suite "dashboard ws push over loopback":
     check head.startsWith("HTTP/1.1 101 Switching Protocols")
     check "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in head
 
-    # First tick only syncs the cursor (line 1 is history, not news).
+    # First tick only syncs the cursor (line 1 is history, not news):
+    # a sync frame names the position, then silence until real news.
     wsTick(srv, t0 + 300)
     check srv.wsClients[0].cursor == 1
+    let sync = parseJson(readWsFrame(client).payload)
+    check sync["type"].getStr() == "sync"
+    check sync["cursor"].getInt() == 1
     check noDataWithin(client, 50)
 
     appendTrace(root, """{"kind":"turn","n":2}""")
