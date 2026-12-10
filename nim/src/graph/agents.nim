@@ -12,6 +12,7 @@
 ## filters by the list it is given.
 
 import std/json
+import std/strutils
 
 import ../wire
 
@@ -87,8 +88,18 @@ proc cardTasks*(card: JsonNode): seq[string] =
 proc agentKind*(name: string): string =
   ## Worker shape for `name`: builtins triage/gather are graphs (they
   ## mirror `registry.defaultPlugins`), enrolled cards declare their
-  ## own, anything else is "".
+  ## own, anything else is "". Two shapes are known without a card:
+  ## `brief` is the builtin loop worker (`delegateWorkers` holds it,
+  ## but no card enrols it), and a `plugin:` name is a plugin graph by
+  ## construction (`plugins.pluginGraphPrefix` — spelled literally
+  ## here because plugins imports this module) whether or not a card
+  ## was enrolled for it. Without these the agents panel would hide
+  ## enrolled, routable agents it merely cannot describe.
   if name == "triage" or name == "gather":
+    return "graph"
+  if name == "brief":
+    return "loop"
+  if name.startsWith("plugin:"):
     return "graph"
   let card = agentCard(name)
   if card != nil:

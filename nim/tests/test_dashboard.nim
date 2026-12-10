@@ -5,6 +5,7 @@
 
 import std/json
 import std/os
+import std/osproc
 import std/strutils
 import std/tables
 import std/times
@@ -21,6 +22,8 @@ import ../src/loop
 import ../src/integrations
 import ../src/factstore
 import ../src/graph/skillgraph
+import ../src/graph/hostfns
+import ../src/tools
 from ../src/graph/registry import pluginGraph
 import ../src/memory
 import factstore_fakes
@@ -2867,3 +2870,61 @@ suite "T7a2 the dashboard's own draft backend":
     assert not node["ok"].getBool()
     assert "no model backend" in node["error"].getStr().toLowerAscii()
     removeDir(root)
+
+suite "cold dashboard plugin registration":
+
+  proc buildChainFixture(target: string) =
+    ## Compile the known-good graph fixture straight into `target`
+    ## (the test_plugin_graphs buildFixture pattern).
+    let nim = findExe("nim")
+    assert nim.len > 0, "nim must be on PATH to build the fixture"
+    let (output, code) = execCmdEx(nim &
+      " c --app:lib --panics:off --hints:off " &
+      "-o:" & target & " tests/fixture_graph_plugin.nim")
+    assert code == 0, "fixture build failed: " & output
+
+  test "statusPayload registers home plugins without building an agent":
+    # A freshly started dashboard served only polls: no chat has built
+    # the lazy agent yet, so ensureWaku's loadPluginGraphs has not run.
+    # The Graph tab must still list the home's plugin graphs — serving
+    # /api/data registers them (registration only, no agent build).
+    let home = freshDir("waku-dash-coldplugins")
+    createDir(home / "plugins")
+    buildChainFixture(home / "plugins" / "chainfx.so")
+    createDir(home / "static")
+    let node = statusPayload(testDeps(home, home / "static"))
+    var names: seq[string] = @[]
+    for wf in node["graph"]["workflows"]:
+      names.add(wf["name"].getStr())
+    check "plugin:chainfx" in names
+    removeDir(home)
+
+  test "serving data after the agent built keeps the real host scope":
+    # Order matters: if a chat built the agent first (ensureWaku installed
+    # the real host table), the first /api/data poll must not let the
+    # cold-load warm replace that scope with an empty-registry table —
+    # plugin toolCalls would then hit a registry with no tools.
+    let home = freshDir("waku-dash-coldplugins-built")
+    createDir(home / "static")
+    var reg = ToolRegistry()
+    reg.register(Tool(name: "echo", description: "echo",
+      inputSchema: newJObject(),
+      fn: proc(args: JsonNode): string = "echo:ok"))
+    let dummy = LlmClient(create: proc(req: JsonNode): JsonNode =
+      newJObject())
+    let scope = newHostScope(dummy, reg, "sentinel-model")
+    let table = hostFns(scope)
+    beginHostCall(4242, %*{"message": "hola"}, @["tool"])
+    var settings = defaultSettings()
+    settings.home = home
+    settings.provider = ""
+    var deps = testDeps(home, home / "static")
+    deps.box = WakuBox(built: true, settings: settings)
+    discard statusPayload(deps)
+    let raw = table.toolCall(4242, "echo".cstring, "{}".cstring)
+    let env = parseJson($raw)
+    table.stringFree(raw)
+    endHostCall(4242)
+    check env["ok"].getBool()
+    check env["value"].getStr() == "echo:ok"
+    removeDir(home)

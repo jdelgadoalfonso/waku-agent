@@ -18,6 +18,19 @@ suite "lot 3 t3.2 agents panel":
     check cards[0]["state"].getStr() == "idle"
     check cards[0]["last_route"].getStr() == ""
 
+  test "brief and plugin graphs read by their worker shape without a card":
+    # brief is a loop worker with no enrolled card, and a loaded plugin
+    # graph may have no card either (no skill folder to read one from).
+    # The panel must still list both when enabled — invisibility is not
+    # unreachability: the roster routes them via delegateWorkers /
+    # runnableAgents regardless of cards.
+    let cards = agentsOverview(@["brief", "plugin:textops", "nope-agent"])
+    check cards.len == 2
+    check cards[0]["name"].getStr() == "brief"
+    check cards[0]["kind"].getStr() == "loop"
+    check cards[1]["name"].getStr() == "plugin:textops"
+    check cards[1]["kind"].getStr() == "graph"
+
   test "live merge overlays pid and state without second parse":
     let rows = agentsOverview(@["triage"])
     let live = %*[

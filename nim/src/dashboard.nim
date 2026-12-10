@@ -1480,6 +1480,45 @@ proc traceSection*(home: string): JsonNode =
     "trace_file": (if files.len > 0: %lastPathPart(files[^1])
                      else: newJNull())}
 
+var warmedPluginDirs: seq[string] = @[]
+  ## Plugin dirs this process has already registered graphs for;
+  ## warming is keyed by dir so the 5s `/api/data` poll does not
+  ## rebuild plugin describes every cycle (registration itself is
+  ## process-global and deduped by path in `loadPluginGraphs`).
+
+proc warmPluginGraphs*(d: DashboardDeps) =
+  ## Register the home's plugin graphs without building the agent.
+  ## Plugin registration otherwise happens only inside `ensureWaku`
+  ## — lazily, on the first chat — so a freshly started dashboard
+  ## served only polls by `/api/data` listed no plugin graphs until
+  ## somebody chatted. Loading here is registration only
+  ## (dlopen + manifest + describe; no node executes), through a
+  ## throwaway host table: `ensureWaku` installs the real table
+  ## before any turn can run a node, and its own `loadPluginGraphs`
+  ## call dedups by path. Fail-open like the loader itself.
+  let dir = pluginDir(d.home)
+  if dir in warmedPluginDirs:
+    return
+  warmedPluginDirs.add(dir)
+  if not d.box.isNil and d.box.built:
+    # The agent already built (a chat beat the first poll): ensureWaku
+    # loaded the plugins through the real host table, and installing
+    # the warm table here would replace that process-wide scope with an
+    # empty registry — ensureWaku never reinstalls it. Registration
+    # is already done; leave the scope alone.
+    return
+  var client: LlmClient
+  if not d.box.isNil:
+    try:
+      var s = d.box.settings
+      let key = if d.box.apiKey.len > 0: d.box.apiKey
+                else: getEnv("WAKU_API_KEY")
+      client = clientFor(s, d.box.providers, key, d.box.dotenvPath)
+    except CatchableError:
+      discard
+  var table = newHostTable(client, ToolRegistry())
+  discard loadPluginGraphs(dir, addr table[])
+
 proc statusPayload*(d: DashboardDeps): JsonNode =
   ## The `/api/data` blob: everything the page shows, like Python
   ## `collect()` — identity, spend (Python's `total_*` shape), health,
@@ -1487,6 +1526,7 @@ proc statusPayload*(d: DashboardDeps): JsonNode =
   ## rows and db introspection, skills, tools, settings, eval report and
   ## the inline trace sections. See the module docstring for what is
   ## still honestly unwired elsewhere.
+  warmPluginGraphs(d)
   let usage = usageSummary(d.home, d.providers)
   var byDay = newJArray()
   for row in usage.byDay:
