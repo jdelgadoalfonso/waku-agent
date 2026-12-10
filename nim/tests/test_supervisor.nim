@@ -221,3 +221,213 @@ suite "a2a T6 parent runner":
     check "stdio" in answer.res.stdout
     check "a2a fallback to stdio" in answer.res.stderr
     check "peer-junk-xyz" notin answer.res.stderr
+
+when defined(posix):
+  ## Unix selection pins (T3, S2/S3/S4): `WAKU_A2A_UNIX` on top of the
+  ## phase-2 gate mints a path in a pre-created private dir, hands
+  ## path + token to the child env, drives `a2aExchangeUnix`, and the
+  ## deferred cleanup removes dir + socket on every exit.
+
+  proc t3Minted(label: string): tuple[base, dir, path: string] =
+    let base = getTempDir() / ("waku-a2a-t3-" & label)
+    let dir = base / "minted"
+    createDir(dir)
+    (base: base, dir: dir, path: dir / "s.sock")
+
+  proc t3RemoveBase(base: string) =
+    try:
+      removeDir(base / "minted")
+    except OSError:
+      discard
+    try:
+      removeDir(base)
+    except OSError:
+      discard
+
+  suite "a2a unix parent runner (T3)":
+    test "unix selected: exchange carries path, token and parcel; dir cleaned":
+      putEnv(a2aHttpEnv, "1")
+      putEnv(a2aUnixEnv, "1")
+      defer:
+        delEnv(a2aHttpEnv)
+        delEnv(a2aUnixEnv)
+      let minted = t3Minted("ok")
+      defer: t3RemoveBase(minted.base)
+      var seenPath = ""
+      var seenToken = ""
+      var seenBody = ""
+      var tcpCalled = false
+      var reserveCalled = false
+      let exchange: A2aExchangeFn = proc(port: int, token, body: string,
+          timeoutMs: int): tuple[ok: bool, lines: seq[JsonNode],
+          err: string] =
+        tcpCalled = true
+        (ok: false, lines: @[], err: "tcp must not run")
+      let reserve: A2aPortFn = proc(): int =
+        reserveCalled = true
+        45678
+      let unixExchange: A2aUnixExchangeFn = proc(path, token, body: string,
+          timeoutMs: int): tuple[ok: bool, lines: seq[JsonNode],
+          err: string] =
+        seenPath = path
+        seenToken = token
+        seenBody = body
+        (ok: true, lines: @[%*{"type": "event", "payload": {"k": 1}},
+          %*{"type": "done", "payload": {"reply": "ok"}}], err: "")
+      let mintPathFn: A2aPathFn = proc(): string = minted.path
+      let runner = makeA2aWorkerRunner(exchange = exchange,
+        reservePort = reserve,
+        mintToken = proc(): string = "tok-unix",
+        mintPath = mintPathFn, unixExchange = unixExchange)
+      let answer = runner(@["sh", "-c", "cat >/dev/null",
+        "graph-builder:demo"], "{\"turn_id\":\"t1\"}", 5)
+      check seenPath == minted.path
+      check seenToken == "tok-unix"
+      check seenBody == a2aRequestBody("{\"turn_id\":\"t1\"}")
+      check not tcpCalled
+      check not reserveCalled
+      check answer.res.code == 0
+      check "\"type\":\"done\"" in answer.res.stdout
+      check answer.pid > 0
+      check not dirExists(minted.dir)
+
+    test "unix env handoff: fail-soft exchange reads child stdout, marker, cleanup":
+      putEnv(a2aHttpEnv, "1")
+      putEnv(a2aUnixEnv, "1")
+      defer:
+        delEnv(a2aHttpEnv)
+        delEnv(a2aUnixEnv)
+      let minted = t3Minted("handoff")
+      defer: t3RemoveBase(minted.base)
+      var seenPath = ""
+      let unixExchange: A2aUnixExchangeFn = proc(path, token, body: string,
+          timeoutMs: int): tuple[ok: bool, lines: seq[JsonNode],
+          err: string] =
+        seenPath = path
+        (ok: false, lines: @[], err: "refused-unix")
+      let mintPathFn: A2aPathFn = proc(): string = minted.path
+      let runner = makeA2aWorkerRunner(
+        mintToken = proc(): string = "tok-unix",
+        mintPath = mintPathFn, unixExchange = unixExchange)
+      let answer = runner(@["sh", "-c",
+        "cat >/dev/null; echo \"$WAKU_A2A_SOCK\"",
+        "graph-builder:demo"], "{}", 5)
+      check seenPath == minted.path
+      check answer.res.code == 0
+      check answer.res.stdout.strip() == minted.path
+      check "a2a fallback to stdio" in answer.res.stderr
+      check "refused-unix" notin answer.res.stderr
+      check not dirExists(minted.dir)
+
+    test "unix gate alone does nothing without the http gate":
+      delEnv(a2aHttpEnv)
+      putEnv(a2aUnixEnv, "1")
+      defer: delEnv(a2aUnixEnv)
+      var fallbackCalled = false
+      var mintCalled = false
+      var unixCalled = false
+      let fallback: WorkerRunner = proc(argv: seq[string], stdinText: string,
+          timeoutSec: int): tuple[res: ProcResult, pid: int] =
+        fallbackCalled = true
+        (res: ProcResult(timedOut: false, code: 0,
+          stdout: "stdio-unix-gate-off", stderr: ""), pid: 7)
+      let mintPathFn: A2aPathFn = proc(): string =
+        mintCalled = true
+        "/tmp/waku-a2a-t3-never/s.sock"
+      let unixExchange: A2aUnixExchangeFn = proc(path, token, body: string,
+          timeoutMs: int): tuple[ok: bool, lines: seq[JsonNode],
+          err: string] =
+        unixCalled = true
+        (ok: true, lines: @[], err: "")
+      let runner = makeA2aWorkerRunner(fallback = fallback,
+        mintToken = proc(): string = "tok-unix",
+        mintPath = mintPathFn, unixExchange = unixExchange)
+      let answer = runner(@["/bin/true", "graph-builder:demo"], "{}", 5)
+      check fallbackCalled
+      check not mintCalled
+      check not unixCalled
+      check answer.res.stdout == "stdio-unix-gate-off"
+      check answer.pid == 7
+
+    test "mint path OSError falls back to stdio without raising":
+      putEnv(a2aHttpEnv, "1")
+      putEnv(a2aUnixEnv, "1")
+      defer:
+        delEnv(a2aHttpEnv)
+        delEnv(a2aUnixEnv)
+      var fallbackCalled = false
+      var unixCalled = false
+      let fallback: WorkerRunner = proc(argv: seq[string], stdinText: string,
+          timeoutSec: int): tuple[res: ProcResult, pid: int] =
+        fallbackCalled = true
+        (res: ProcResult(timedOut: false, code: 0,
+          stdout: "stdio-mint-fail", stderr: ""), pid: 3)
+      let mintPathFn: A2aPathFn = proc(): string =
+        raise newException(OSError, "no private dir")
+      let unixExchange: A2aUnixExchangeFn = proc(path, token, body: string,
+          timeoutMs: int): tuple[ok: bool, lines: seq[JsonNode],
+          err: string] =
+        unixCalled = true
+        (ok: true, lines: @[], err: "")
+      let runner = makeA2aWorkerRunner(fallback = fallback,
+        mintToken = proc(): string = "tok-unix",
+        mintPath = mintPathFn, unixExchange = unixExchange)
+      let answer = runner(@["/bin/true", "graph-builder:demo"], "{}", 5)
+      check fallbackCalled
+      check not unixCalled
+      check answer.res.stdout == "stdio-mint-fail"
+      check answer.pid == 3
+
+    test "mint path ValueError (too-long path) falls back to stdio":
+      putEnv(a2aHttpEnv, "1")
+      putEnv(a2aUnixEnv, "1")
+      defer:
+        delEnv(a2aHttpEnv)
+        delEnv(a2aUnixEnv)
+      var fallbackCalled = false
+      var unixCalled = false
+      let fallback: WorkerRunner = proc(argv: seq[string], stdinText: string,
+          timeoutSec: int): tuple[res: ProcResult, pid: int] =
+        fallbackCalled = true
+        (res: ProcResult(timedOut: false, code: 0,
+          stdout: "stdio-long-path", stderr: ""), pid: 3)
+      let mintPathFn: A2aPathFn = proc(): string =
+        raise newException(ValueError, "path too long")
+      let unixExchange: A2aUnixExchangeFn = proc(path, token, body: string,
+          timeoutMs: int): tuple[ok: bool, lines: seq[JsonNode],
+          err: string] =
+        unixCalled = true
+        (ok: true, lines: @[], err: "")
+      let runner = makeA2aWorkerRunner(fallback = fallback,
+        mintToken = proc(): string = "tok-unix",
+        mintPath = mintPathFn, unixExchange = unixExchange)
+      let answer = runner(@["/bin/true", "graph-builder:demo"], "{}", 5)
+      check fallbackCalled
+      check not unixCalled
+      check answer.res.stdout == "stdio-long-path"
+
+    test "spawn failure is code 127 and still cleans the minted dir":
+      putEnv(a2aHttpEnv, "1")
+      putEnv(a2aUnixEnv, "1")
+      defer:
+        delEnv(a2aHttpEnv)
+        delEnv(a2aUnixEnv)
+      let minted = t3Minted("spawn-fail")
+      defer: t3RemoveBase(minted.base)
+      var unixCalled = false
+      let unixExchange: A2aUnixExchangeFn = proc(path, token, body: string,
+          timeoutMs: int): tuple[ok: bool, lines: seq[JsonNode],
+          err: string] =
+        unixCalled = true
+        (ok: true, lines: @[], err: "")
+      let mintPathFn: A2aPathFn = proc(): string = minted.path
+      let runner = makeA2aWorkerRunner(
+        mintToken = proc(): string = "tok-unix",
+        mintPath = mintPathFn, unixExchange = unixExchange)
+      let answer = runner(@["/nonexistent/waku-a2a-missing",
+        "graph-builder:demo"], "{}", 5)
+      check answer.res.code == 127
+      check not answer.res.timedOut
+      check answer.pid == 0
+      check not unixCalled
+      check not dirExists(minted.dir)

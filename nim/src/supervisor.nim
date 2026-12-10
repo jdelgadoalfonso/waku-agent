@@ -36,6 +36,14 @@ type
     error*: string
     pid*: int
 
+  A2aPathFn* = proc(): string {.closure.}
+    ## Mint the AF_UNIX socket path for one spawn: tests inject a
+    ## recording, live code passes `mintA2aSocketPath`.
+  A2aUnixExchangeFn* = proc(path, token, body: string, timeoutMs: int):
+      tuple[ok: bool, lines: seq[JsonNode], err: string] {.closure.}
+    ## One A2A request/response over a Unix socket: tests inject a
+    ## recording, live code passes `a2aExchangeUnix`.
+
 proc collectChildLines*(output: string): tuple[lines: seq[JsonNode],
     malformed: int] =
   ## Split stdout into lines, keep valid child lines, count the rest.
@@ -134,35 +142,69 @@ proc isGraphBuilderSpawn(argv: seq[string]): bool =
 
 proc makeA2aWorkerRunner*(exchange: A2aExchangeFn = nil,
     reservePort: A2aPortFn = nil, mintToken: A2aTokenFn = nil,
-    fallback: WorkerRunner = nil): WorkerRunner =
+    fallback: WorkerRunner = nil, mintPath: A2aPathFn = nil,
+    unixExchange: A2aUnixExchangeFn = nil): WorkerRunner =
   ## T6: the parent half of the phase-2 surface. `WAKU_A2A_HTTP` plus a
   ## graph-builder spawn is the only case that tries loopback HTTP;
   ## every other spawn and every failure keeps `fallback` byte for byte.
   ## The parcel is always written on stdin too, so the child's own
   ## bind-failure fallback still runs the turn over stdio.
+  ## T3: `WAKU_A2A_UNIX` on top of that gate (POSIX builds only)
+  ## selects the Unix-socket transport instead: mint a private-dir
+  ## path, hand path + token to the child, drive `a2aExchangeUnix`,
+  ## and clean the minted dir up on every exit. Off, the TCP flow
+  ## below is byte for byte the T6 one.
   let ex = if exchange.isNil: a2aExchange else: exchange
   let reserve = if reservePort.isNil: reserveLoopbackPort else: reservePort
   let mint = if mintToken.isNil: mintA2aToken else: mintToken
   let stdioFn = if fallback.isNil: stdioWorkerRunner else: fallback
+  let mintSockPath = if mintPath.isNil: mintA2aSocketPath else: mintPath
+  let unixEx = if unixExchange.isNil: a2aExchangeUnix else: unixExchange
   result = proc(argv: seq[string], stdinText: string,
       timeoutSec: int): tuple[res: ProcResult, pid: int] {.closure.} =
     if not a2aHttpOn(getEnv(a2aHttpEnv)) or not isGraphBuilderSpawn(argv):
       return stdioFn(argv, stdinText, timeoutSec)
+    var useUnix = false
+    when defined(posix):
+      useUnix = a2aHttpOn(getEnv(a2aUnixEnv))
     var port = 0
+    var sockPath = ""
     var token = ""
-    try:
-      port = reserve()
-      token = mint()
-    except OSError:
-      # No entropy or no port: the stdio turn is still a valid answer.
-      return stdioFn(argv, stdinText, timeoutSec)
-    if port <= 0 or token.len == 0:
-      return stdioFn(argv, stdinText, timeoutSec)
+    # Cleanup defer registered here, at proc scope, not inside the
+    # mint branch below: a defer ends with its enclosing block, so
+    # one inside the `if useUnix` branch would fire before the child
+    # even spawns. Guarded on the minted path, it is a no-op until a
+    # Unix mint fills `sockPath`, then it runs on every exit.
+    defer:
+      if sockPath.len > 0:
+        removeMintedA2aSocket(sockPath)
+    if useUnix:
+      try:
+        token = mint()
+        sockPath = mintSockPath()
+      except OSError, ValueError:
+        # No entropy, no private dir, or a minted path past the
+        # sockaddr_un limit: the stdio turn is still a valid answer.
+        return stdioFn(argv, stdinText, timeoutSec)
+      if token.len == 0 or sockPath.len == 0:
+        return stdioFn(argv, stdinText, timeoutSec)
+    else:
+      try:
+        port = reserve()
+        token = mint()
+      except OSError:
+        # No entropy or no port: the stdio turn is still a valid answer.
+        return stdioFn(argv, stdinText, timeoutSec)
+      if port <= 0 or token.len == 0:
+        return stdioFn(argv, stdinText, timeoutSec)
     var childEnv = newStringTable(modeCaseSensitive)
     for key, value in envPairs():
       childEnv[key] = value
     childEnv[a2aHttpEnv] = "1"
-    childEnv[a2aPortEnv] = $port
+    if useUnix:
+      childEnv[a2aSockEnv] = sockPath
+    else:
+      childEnv[a2aPortEnv] = $port
     childEnv[a2aTokenEnv] = token
     childEnv[a2aDeadlineEnv] = $max(1000, timeoutSec * 1000 - 2000)
     let started = spawnWorker(argv, childEnv)
@@ -174,7 +216,11 @@ proc makeA2aWorkerRunner*(exchange: A2aExchangeFn = nil,
     writeWorkerInput(started.p, stdinText)
     var answer: tuple[ok: bool, lines: seq[JsonNode], err: string]
     try:
-      answer = ex(port, token, a2aRequestBody(stdinText), totalSec * 1000)
+      if useUnix:
+        answer = unixEx(sockPath, token, a2aRequestBody(stdinText),
+          totalSec * 1000)
+      else:
+        answer = ex(port, token, a2aRequestBody(stdinText), totalSec * 1000)
     except OSError:
       # A socket that cannot even be created (fd exhaustion) must land
       # on the same stdio fallback as a refused exchange, never raise
