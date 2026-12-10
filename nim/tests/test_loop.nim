@@ -55,6 +55,21 @@ suite "phase 3d run_loop":
     assert llmEvents.len == 1
     assert llmEvents[0]["stop_reason"].getStr() == "end_turn"
 
+  test "leaked tool-call markup never reaches the reply":
+    # Live 2026-12-10: the no-tools brief worker's model emitted its
+    # calendar call as raw text; the loop read it as the final reply
+    # verbatim and the chat showed </tool_calls> markup over the
+    # briefing. The reply seam strips leaked call envelopes.
+    let leaked = "Voy a revisar tu calendario.\n</tool_calls>\n<tool_call>\n" &
+      "<parameter name=\"time_min\">2026-12-07T00:00:00+00:00</parameter>\n" &
+      "</tool_call>\n</tool_calls>\nAquí tienes tu briefing, Jose."
+    let script = Script(items: @[textResp(leaked)])
+    var messages = @[%*{"role": "user", "content": "brief me"}]
+    let res = runLoop(scriptedClient(script), "m", "sys", messages,
+                      echoRegistry())
+    assert res.reply == "Voy a revisar tu calendario.\n\n" &
+      "Aquí tienes tu briefing, Jose."
+
   test "tool turn executes and feeds results back":
     let script = Script(items: @[toolResp("t1", "echo", %*{"text": "x"}), textResp("done")])
     var messages = @[%*{"role": "user", "content": "go"}]

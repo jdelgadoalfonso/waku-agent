@@ -37,11 +37,59 @@ proc extraTruthy*(node: JsonNode): bool =
   of JInt: node.getInt() != 0
   of JFloat: node.getFloat() != 0.0
 
+proc findTagOpen(s: string, tag: string): int =
+  ## Index of `<tag` where the name ends at a tag boundary (`>`,
+  ## whitespace, `/`), so `tool_call` never matches `<tool_calls>`.
+  let needle = "<" & tag
+  var i = s.find(needle)
+  while i >= 0:
+    let after = i + needle.len
+    if after >= s.len or s[after] in {'>', ' ', '\t', '\n', '/'}:
+      return i
+    i = s.find(needle, i + 1)
+  -1
+
+proc stripLeakedToolMarkup*(s: string): string =
+  ## Remove tool-call markup a model leaked into its TEXT instead of
+  ## emitting structured calls (live 2026-12-10: the no-tools brief
+  ## worker answered with a raw `</tool_calls><tool_call>...` block
+  ## over the briefing and the chat rendered it verbatim). Paired
+  ## blocks for the known envelopes go first, outermost first, so
+  ## nested invoke/parameter children vanish with their parent; then
+  ## orphan openers and closers. Only the envelope tags are touched:
+  ## ordinary XML in an answer survives.
+  result = s
+  for tag in ["atem:function_calls", "tool_calls", "tool_call", "invoke",
+      "parameter"]:
+    while true:
+      let openIdx = findTagOpen(result, tag)
+      if openIdx < 0:
+        break
+      let closeTag = "</" & tag & ">"
+      let closeIdx = result.find(closeTag, openIdx)
+      if closeIdx >= 0:
+        result = result[0 ..< openIdx] &
+          result[closeIdx + closeTag.len .. ^1]
+      else:
+        let gt = result.find(">", openIdx)
+        if gt < 0:
+          break
+        let suffix = if gt + 1 < result.len: result[gt + 1 .. ^1] else: ""
+        result = result[0 ..< openIdx] & suffix
+    result = result.replace("</" & tag & ">", "")
+  # Markup removal leaves the lines it occupied behind: collapse
+  # 3+ newlines to a paragraph break and trim edge newlines.
+  while "\n\n\n" in result:
+    result = result.replace("\n\n\n", "\n\n")
+  result = result.strip(leading = true, trailing = true, chars = {'\n'})
+
 proc textOf*(blocks: JsonNode): string =
-  ## Concatenated text of an assistant content-block list.
+  ## Concatenated text of an assistant content-block list, with leaked
+  ## tool-call markup stripped (see `stripLeakedToolMarkup`).
   for b in blocks:
     if b.kind == JObject and b.jget("type").getStr() == "text":
       result.add(b.jget("text").getStr())
+  result = stripLeakedToolMarkup(result)
 
 proc toOpenAi*(model: string, messages: JsonNode, maxTokens: int,
                system = "", tools = newJArray()): JsonNode =

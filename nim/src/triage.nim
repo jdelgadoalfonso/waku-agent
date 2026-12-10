@@ -125,9 +125,21 @@ proc triagePromptFor*(allowedRoutes: seq[string] = @[]): string =
     # with a generic briefing, because the worker is blind to memory by
     # design (slice 9). Naming the boundary in the prompt is the fix the
     # small model can actually read.
-    legend.add "        gather — only an explicit digest, briefing or report that it\n" &
-      "        builds with its own tools: never a memory or identity question,\n" &
+    legend.add "        gather — only an explicit digest or report that it\n" &
+      "        builds by scanning its sources with its own tools: never a\n" &
+      "        morning briefing, never a memory or identity question,\n" &
       "        never plain chat.\n"
+  if "brief" in agents:
+    # brief has no inventory card (a loop worker with no graph
+    # topology), so the card loop below can never describe it: without
+    # its own line the small model has nothing to echo for the route
+    # and briefing requests fail open to full (live 2026-12-10). Same
+    # briefing job as gather, done as a plain loop turn — so the line
+    # claims the day briefing by job, not by addressee, and the gather
+    # line above claims only the scanning digest.
+    legend.add "        brief — the morning briefing as a plain loop turn:\n" &
+      "        calendar, mail needing attention and today's focus. Hand it\n" &
+      "        a day-briefing request whether or not the user names it.\n"
   for agent in agents:
     let card = agentCard(agent)
     if card != nil:

@@ -23,6 +23,16 @@ suite "supervisor T1.2":
     assert outcome.timedOut
     assert outcome.shouldFailOpen
 
+  test "a timed-out real child is killed and reaped, not zombied":
+    # Live 2026-12-10: the timeout path killed the brief worker and
+    # abandoned it, leaving a defunct child under the dashboard.
+    let (res, pid) = stdioWorkerRunner(@["sleep", "30"], "x\n", 1)
+    assert res.timedOut
+    assert res.code == 124
+    assert pid > 0
+    when defined(linux):
+      assert not dirExists("/proc/" & $pid)
+
   test "non-zero exit fails open":
     let task = makeTaskLine("t_1", "t_2", "gather news", "", 30000, 8)
     let fake: WorkerRunner = proc(argv: seq[string], stdinText: string,

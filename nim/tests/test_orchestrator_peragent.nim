@@ -148,3 +148,20 @@ suite "lot 3 t3.4 per-agent observability":
     check rows[0]["state"].getStr() == "done"
     check rows[0]["cost"].getFloat() == 0.02
     check rows[0]["turns"].getInt() == 1
+
+  test "delegation_error alone ends a running worker":
+    # Live 2026-12-10: a timed-out brief worker never sent a terminal
+    # child line, so the panel card stayed "running" forever. A
+    # delegation_error with no worker_done before it IS the end of
+    # the story; after a worker_done it stays a late annotation.
+    let rows = agentsSummary(@[
+      %*{"type": "delegation", "workflow": "brief",
+         "router": "orchestrator", "target": "brief",
+         "trace_id": "tr1", "turn_id": "tu1"},
+      %*{"type": "delegation_error", "agent": "brief", "pid": 4242,
+         "trace_id": "tr1", "turn_id": "tu1",
+         "error": "worker timed out"}
+    ])
+    check rows.len == 1
+    check rows[0]["state"].getStr() == "done"
+    check rows[0]["pid"].getInt() == 4242

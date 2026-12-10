@@ -131,6 +131,12 @@ proc runProcess*(argv: seq[string], workdir = "", timeoutSec = 20,
       p.kill()
     except OSError:
       discard
+    # Reap (mirror of supervisor.waitWorker): never leave the killed
+    # child as a zombie under this process.
+    try:
+      discard p.waitForExit()
+    except OSError:
+      discard
     result = ProcResult(timedOut: true, code: 124, stdout: "",
       stderr: "")
   else:

@@ -34,6 +34,9 @@ import ./workers
 
 const delegateDefaultTimeoutMs* = 30000
   ## Tests and the binder agree on one budget: 30s / 8 tool calls.
+const delegateBriefTimeoutMs* = 180_000
+  ## The brief loop worker's budget at the default (see
+  ## `delegateTimeoutMsFor`): a full loop turn, not a bounded graph run.
 const delegateDefaultMaxToolCalls* = 8
 
 const delegateMaxContextChars* = 5000
@@ -156,6 +159,20 @@ proc delegateTimeoutSec*(timeoutMs: int): int =
   ## Supervisor seconds that never kill before the child votes
   ## fail-open: ceil(ms/1000) + 1s grace, minimum 1s. 30000ms -> 31s.
   max(1, (timeoutMs + 999) div 1000 + 1)
+
+proc delegateTimeoutMsFor*(agent: string, requestedMs: int): int =
+  ## The budget a delegation actually runs under. An explicit caller
+  ## budget always wins; at the default, the brief loop worker gets a
+  ## turn budget instead of the graph budget: it runs a full loop turn
+  ## (observed 12s on the fast path, ~100s slow tail on the free
+  ## model) where gather/plugin graphs are bounded node runs that
+  ## finish inside 30s. Live 2026-12-10: the uniform default killed
+  ## brief mid-turn and the delegation failed open with no child lines.
+  if requestedMs != delegateDefaultTimeoutMs:
+    return requestedMs
+  if agent == "brief":
+    return delegateBriefTimeoutMs
+  requestedMs
 
 proc delegateReply*(childLines: seq[JsonNode]): string =
   ## The answer is the last `done` payload's reply. Anything else
@@ -675,8 +692,9 @@ proc makeDelegateFn*(agent, binary, traceId, turnId: string,
     let task = state.jget("message").getStr()
     let route = wanted
     let reason = state.jget("triage_reason").getStr("delegated")
+    let budgetMs = delegateTimeoutMsFor(agent, timeoutMs)
     let secs = if timeoutSec > 0: timeoutSec
-               else: delegateTimeoutSec(timeoutMs)
+               else: delegateTimeoutSec(budgetMs)
     if not notify.isNil:
       notify("delegation",
         delegateEdge("orchestrator", agent, traceId, turnId, route,
@@ -688,9 +706,9 @@ proc makeDelegateFn*(agent, binary, traceId, turnId: string,
       if graphBuilder:
         delegateGraphBuilderTaskLine(traceId, turnId, task, contextText,
           state.jget("goal"), state.jget("targets"),
-          state.jget("context_curated"), timeoutMs, maxToolCalls, model)
+          state.jget("context_curated"), budgetMs, maxToolCalls, model)
       else:
-        delegateTaskLine(traceId, turnId, task, contextText, timeoutMs,
+        delegateTaskLine(traceId, turnId, task, contextText, budgetMs,
           maxToolCalls, model)
     # The A2A frame is the parent's: the supervisor carries the request's
     # params, so the same parcel crosses the wire and the same turn names
@@ -711,6 +729,7 @@ proc makeDelegateFn*(agent, binary, traceId, turnId: string,
         if not notify.isNil:
           notify("delegation_error",
             %*{"agent": agent, "route": route, "reason": reason,
+               "pid": outcome.pid,
                "error": a2aTaskError(taskState, outcome),
                "trace_id": traceId, "turn_id": turnId})
         return %*{"fail_open": true}
@@ -724,6 +743,7 @@ proc makeDelegateFn*(agent, binary, traceId, turnId: string,
       if outcome.error.len > 0 and not notify.isNil:
         notify("delegation_error",
           %*{"agent": agent, "route": route, "reason": reason,
+             "pid": outcome.pid,
              "error": outcome.error, "trace_id": traceId,
              "turn_id": turnId})
       return %*{"fail_open": true}

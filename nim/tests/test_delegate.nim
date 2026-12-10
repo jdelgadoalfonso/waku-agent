@@ -31,6 +31,19 @@ suite "delegate slice 1":
     assert delegateTimeoutSec(0) == 1
     assert delegateTimeoutSec(1000) == 2
 
+  test "the brief loop worker gets a turn budget, not a graph budget":
+    # Live 2026-12-10: the uniform 30s budget killed the brief loop
+    # worker mid-turn (it runs a full loop turn, not a bounded graph
+    # run), so the delegation failed open with no child lines.
+    assert delegateTimeoutMsFor("brief", delegateDefaultTimeoutMs) ==
+      delegateBriefTimeoutMs
+    assert delegateTimeoutMsFor("brief", delegateDefaultTimeoutMs) >= 180_000
+    assert delegateTimeoutMsFor("gather", delegateDefaultTimeoutMs) ==
+      delegateDefaultTimeoutMs
+    assert delegateTimeoutMsFor("plugin:textops",
+      delegateDefaultTimeoutMs) == delegateDefaultTimeoutMs
+    assert delegateTimeoutMsFor("brief", 5000) == 5000
+
   test "reply is the last done payload":
     let lines = @[
       makeChildLine("event", "t_1", "t_2", "gather", 0,

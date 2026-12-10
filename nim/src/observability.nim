@@ -255,9 +255,11 @@ proc agentsSummary*(events: seq[JsonNode]): JsonNode =
   ## `cost`), `last_route` keeps the newest `route`/`target` seen, `pid`
   ## keeps the newest non-zero stamped `pid` (null when no event names
   ## one), and `state` is `done` once a `worker_done`/`worker_error` is
-  ## seen, else `running` (`cost` alone never flips it, so a late charge
-  ## cannot resurrect a finished worker and a new delegation/message
-  ## returns it to `running`). Pure and offline, so `/api/observability`
+  ## seen — or a `delegation_error` arrives with no terminal event
+  ## before it (timeout/EOF: the child sent nothing) — else `running`
+  ## (`cost` alone never flips it, so a late charge cannot resurrect
+  ## a finished worker and a new delegation/message returns it to
+  ## `running`). Pure and offline, so `/api/observability`
   ## aggregates per agent from the one trace read it already does — no new
   ## polling loop. A trace with no worker events reads `[]`, and unknown
   ## shapes are skipped, never an error.
@@ -298,7 +300,15 @@ proc agentsSummary*(events: seq[JsonNode]): JsonNode =
     case ev.jget("type").getStr()
     of "worker_done", "worker_error":
       result[idx]["state"] = %"done"
-    of "cost", "delegation_error", "turn_error":
+    of "delegation_error":
+      # Terminal when nothing terminal came before it (timeout/EOF:
+      # the child sent no line, so no worker_done ever arrives) —
+      # flip running -> done so the card cannot stick at running
+      # forever (live 2026-12-10). After a worker_done this is a late
+      # annotation and leaves the done state untouched.
+      if result[idx]["state"].getStr() == "running":
+        result[idx]["state"] = %"done"
+    of "cost", "turn_error":
       # Charges and error annotations ride the turn but never move it:
       # a late cost cannot resurrect a finished worker, and a recorded
       # failure must not flip a done worker back to running.

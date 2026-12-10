@@ -102,6 +102,14 @@ proc waitWorker(p: Process,
       p.kill()
     except OSError:
       discard
+    # Reap before returning: a killed child that is never waited on
+    # stays a zombie under the parent (live 2026-12-10: the timed-out
+    # brief worker sat defunct under the dashboard), and the caller's
+    # pipe drain below only terminates once the child is gone.
+    try:
+      discard p.waitForExit()
+    except OSError:
+      discard
     return (timedOut: true, code: 124)
   (timedOut: false, code: p.waitForExit())
 

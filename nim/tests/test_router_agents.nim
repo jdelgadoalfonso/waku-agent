@@ -107,13 +107,23 @@ suite "router agents T16 misrouting":
 
   test "the agent legend keeps digest work apart from memory questions":
     let prompt = triagePromptFor(@["quick", "full", "gather"])
-    assert "gather — only an explicit digest, briefing or report" in prompt
+    assert "gather — only an explicit digest or report that it" in prompt
+    assert "morning briefing, never a memory or identity question" in prompt
     assert "never a memory or identity question" in prompt
 
   test "an agent that is not gather gets no digest rule":
     let prompt = triagePromptFor(@["quick", "full", "brief"])
     assert "digest" notin prompt
     assert "never a memory or identity question" notin prompt
+
+  test "the brief legend names its loop briefing job":
+    # brief has no inventory card, so without its own legend line the
+    # classifier has nothing to echo for the route and briefing
+    # requests fail open to full (live 2026-12-10).
+    let prompt = triagePromptFor(@["quick", "full", "brief"])
+    assert "brief — the morning briefing as a plain loop turn" in prompt
+    assert "calendar, mail needing attention and today's focus" in prompt
+    assert "whether or not the user names it" in prompt
 
   test "memory and identity questions classify as full, not the agent":
     let script = GateScript()
