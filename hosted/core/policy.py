@@ -12,14 +12,18 @@ evals/deterministic/test_dashboard_routes.py pins, plus two prefixes that are
 not routes of their own ("/" and "/api/compare").  Add a route to the dashboard
 and that test names it until somebody classifies it.
 
-Exactly two entries are NOT routes the dashboard serves, and the route
-contract's ALLOWED_EXTRA_ENTRIES names the same two:
+Exactly three entries are NOT routes the dashboard serves, and the route
+contract's ALLOWED_EXTRA_ENTRIES names the same three:
   "/"              the catch-all. It is what makes design section 8's "a path
                    with no entry passes" a line of this table rather than an
                    unwritten default, and decide() relies on it matching
                    everything that survives path hygiene
   "/api/compare"   a prefix, so a compare route added upstream is blocked
                    rather than passed
+  "/api/ws"        a prefix naming the Nim port's WebSocket push channel,
+                   which the Python dashboard does not serve and the gateway
+                   cannot upgrade: blocked rather than passed by the
+                   catch-all into a plain-HTTP forward with no upgrade path
 "/api/memory-arena" is a prefix too, and it is longer than "/api/memory" so it
 wins -- but it is also a live GET route the dashboard serves and A5 pins, so it
 is not one of the extras. "/api/compare/history" is longer than "/api/compare"
@@ -69,6 +73,7 @@ BAD_PATH = "That is not a path this dashboard serves."
 WRONG_METHOD = "That route only takes a POST."
 ARENA_BLOCKED = "The arenas are not available on hosted waku."
 VOICE_BLOCKED = "Voice is not available on hosted waku."
+WS_BLOCKED = "Live state push over WebSockets is not available on hosted waku."
 REVEAL_BLOCKED = "Opening a file in an editor only works on your own machine."
 PLATFORM_FIELDS_REFUSED = ("The hosted free tier's key and endpoint are set by the "
                            "platform. Pick another provider to use your own key.")
@@ -149,6 +154,7 @@ DECISIONS: dict[str, str] = {
     "/api/judgment-arena/stream": BLOCK,
     "/api/voice": BLOCK,
     "/api/reveal": BLOCK,
+    "/api/ws": BLOCK,
 }
 
 BLOCK_MESSAGES: dict[str, str] = {
@@ -166,6 +172,7 @@ BLOCK_MESSAGES: dict[str, str] = {
     "/api/judgment-arena/stream": ARENA_BLOCKED,
     "/api/voice": VOICE_BLOCKED,
     "/api/reveal": REVEAL_BLOCKED,
+    "/api/ws": WS_BLOCKED,
 }
 
 # Substrings no path may contain. The query is split off first, so a percent

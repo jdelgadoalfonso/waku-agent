@@ -39,13 +39,16 @@ def _pinned_routes() -> set[str]:
     return set(module.PINNED_GET) | set(module.PINNED_POST)
 
 
-# The only two policy entries that are not routes of their own. Both are
-# prefixes, and both exist so that a family stays denied by default:
+# The only three policy entries that are not routes of their own. All are
+# prefixes, and all exist so that a family stays denied by default:
 #   "/"              the catch-all, which says out loud what design section 8
 #                    already decides -- a path with no entry passes
 #   "/api/compare"   so a compare route added upstream is blocked rather than
 #                    passed; "/api/compare/history" is longer and passes
-ALLOWED_EXTRA_ENTRIES = {"/", "/api/compare"}
+#   "/api/ws"        the Nim port's WebSocket push channel, which the Python
+#                    dashboard does not serve; blocked rather than passed by
+#                    the catch-all to a gateway with no upgrade path
+ALLOWED_EXTRA_ENTRIES = {"/", "/api/compare", "/api/ws"}
 
 # The whole table, verdict by verdict, from design section 8. Pinning the KEYS
 # alone would let a flip from block to pass on any arena route through the
@@ -89,6 +92,7 @@ EXPECTED = {
     "/api/judgment-arena/stream": "block",
     "/api/voice": "block",
     "/api/reveal": "block",
+    "/api/ws": "block",
 }
 
 
@@ -103,7 +107,7 @@ def test_every_routes_verdict_is_pinned_not_just_its_presence():
                   if policy.DECISIONS.get(route) != EXPECTED.get(route)))
 
 
-def test_the_policy_table_is_exactly_the_pinned_routes_plus_two_prefixes():
+def test_the_policy_table_is_exactly_the_pinned_routes_plus_three_prefixes():
     pinned = _pinned_routes()
     classified = set(policy.DECISIONS)
     assert classified == pinned | ALLOWED_EXTRA_ENTRIES, (

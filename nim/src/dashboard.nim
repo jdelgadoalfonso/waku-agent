@@ -216,17 +216,20 @@ const
     ## GET paths this port serves that the `pinned_get` contract does not
     ## name YET, each one a documented divergence rather than a drift.
     ## `/api/ws` is the one deliberate entry: the port-only
-    ## WebSocket push channel (see the server-loop section). It is
-    ## invisible to the hosted route contract by design; where the
-    ## hosted loop or a proxy does not serve the upgrade, the
-    ## dashboard client falls back to the pinned polling routes.
+    ## WebSocket push channel (see the server-loop section). The
+    ## pinned set scans the Python dashboard only, so it cannot see
+    ## this route; where the hosted loop or a proxy does not serve
+    ## the upgrade, the dashboard client falls back to the pinned
+    ## polling routes.
     ##
     ## `pythonPinnedGet`/`pythonPinnedPost` stay an EXACT mirror of the
     ## contract in `data/dashboard_routes.json` (a test enforces it); this list is what keeps a
     ## served route from being invisible. A route here is a deliberate
     ## gap: it must never hold one the contract already pins, and
-    ## the hosted route-contract eval cannot see it (no policy entry
-    ## exists to check). Two tests pin both halves of that sentence.
+    ## the hosted route-contract eval cannot see it in the pinned
+    ## set either -- `hosted/core/policy.py` blocks it explicitly,
+    ## because the gateway has no WebSocket upgrade path to forward.
+    ## Two tests pin both halves of that sentence.
 
 type
   ChatFn* = proc(message: string): JsonNode {.closure.}
