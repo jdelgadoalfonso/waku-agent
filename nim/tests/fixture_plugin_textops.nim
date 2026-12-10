@@ -48,6 +48,22 @@ proc readEnvelope(raw: cstring): JsonNode =
   host().stringFree(raw)
   return parseJson(text)
 
+proc textOfAnswer(answer: JsonNode): string =
+  ## Every content block carrying text, concatenated. Blocks without
+  ## a "text" key (thinking/reasoning blocks) are skipped: evaluating
+  ## `part{"text"}.kind` on a missing key dereferences a nil JsonNode
+  ## and segfaults the --panics:off plugin build (live 2026-12-10).
+  let value = answer{"value"}
+  if value.isNil or value.kind != JObject:
+    return ""
+  let content = value{"content"}
+  if content.isNil or content.kind != JArray:
+    return ""
+  for part in content:
+    if part.kind == JObject and part.hasKey("text") and
+        part["text"].kind == JString:
+      result.add(part["text"].getStr(""))
+
 proc runNode(name: string, state: JsonNode, handle: uint64): cstring =
   let h = host()
   if h.isNil:
@@ -62,15 +78,33 @@ proc runNode(name: string, state: JsonNode, handle: uint64): cstring =
       return errEnvelope("summarize needs llm: declare needs: [\"llm\"]")
     let prompt = "Summarize in one short sentence: " &
       state{"upper"}.getStr("")
-    let request = %*{"model": "", "max_tokens": 64,
-                     "messages": [%*{"role": "user", "content": prompt}]}
-    let answer = readEnvelope(h.llmComplete(handle, ($request).cstring))
-    if not answer{"ok"}.getBool(false):
-      return errEnvelope(answer{"error"}.getStr("llmComplete failed"))
+    # A reasoning model can spend the whole first cap thinking and
+    # return no text block at all (live 2026-12-10: out == cap, no
+    # text, worker answered nothing). One retry with headroom turns
+    # that into the sentence instead of an empty turn.
     var text = ""
-    for part in answer{"value"}{"content"}:
-      if part{"text"}.kind == JString:
-        text.add(part{"text"}.getStr(""))
+    for cap in [64, 256]:
+      let request = %*{"model": "", "max_tokens": cap,
+                       "messages": [%*{"role": "user", "content": prompt}]}
+      let answer = readEnvelope(h.llmComplete(handle, ($request).cstring))
+      if not answer{"ok"}.getBool(false):
+        return errEnvelope(answer{"error"}.getStr("llmComplete failed"))
+      let value = answer{"value"}
+      let stopReason =
+        if value.isNil or value.kind != JObject or
+            not value.hasKey("stop_reason"):
+          ""
+        else:
+          value["stop_reason"].getStr("")
+      let attempt = textOfAnswer(answer)
+      if attempt.strip().len > 0 and attempt.len > text.len:
+        text = attempt
+      # A cap-truncated attempt (thinking spent the budget, or only a
+      # partial sentence came back) retries with headroom; the best
+      # partial text is kept if every attempt truncates.
+      if attempt.strip().len > 0 and
+          stopReason notin ["max_tokens", "length"]:
+        break
     if text.strip().len == 0:
       return errEnvelope("summarize got no text from the model")
     return okPatch(%*{"summary": text, "reply": text})

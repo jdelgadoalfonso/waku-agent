@@ -303,3 +303,33 @@ suite "T4 textops-shaped worker proof":
     assert stateLong["reply"].getStr() == longText & " [...]"
     removeDir(dir)
     removeDir(home)
+
+  test "summarize retries with more headroom when the model answers thinking-only":
+    # Live bug 2026-12-10: a reasoning model spent the node's whole
+    # max_tokens thinking and returned no text block, so summarize
+    # errored, the router never ran, and the worker answered
+    # "plugin answered nothing" despite a paid-for LLM call. The
+    # node must retry once with a bigger cap instead of giving up.
+    let dir = getTempDir() / "waku-pw-textops-retry"
+    discard buildFixture(dir, "textopsfx.so", "fixture_plugin_textops.nim")
+    var host = nullHostFns()
+    discard loadPlugin(dir / "textopsfx.so", addr host)
+    let scripted = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      if req["max_tokens"].getInt(0) <= 64:
+        %*{"stop_reason": "max_tokens", "usage": {"in": 7, "out": 64},
+           "content": [{"type": "thinking", "thinking": "todavia pensando"}]}
+      else:
+        %*{"stop_reason": "max_tokens", "usage": {"in": 7, "out": 3},
+           "content": [{"type": "text", "text": "corto"}]},
+      stream: nil)
+    let home = getTempDir() / "waku-pw-textops-retry-home"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home / "plugins")
+    copyFile(dir / "textopsfx.so", home / "plugins" / "textopsfx.so")
+    let state = pluginRunHeadless(home, "textopsfx", "hola mundo", "m",
+      "", scripted)
+    assert state["reply"].getStr() == "corto"
+    assert state["usage"]["in"].getInt() == 14
+    removeDir(dir)
+    removeDir(home)
