@@ -9,9 +9,10 @@
 ## `/api/events` without a cursor); a client ping is answered pong;
 ## dirty ticks fire on cadence; a closed or silent client is
 ## reaped; a mismatched Origin is refused 403; a plain GET without
-## upgrade headers is the ordinary 404. The GatewayRig loop refuses
-## upgrades (`allowWs=false`) — covered by omission here: its
-## caller passes false and the client falls back to polling there.
+## upgrade headers is the ordinary 404. `allowWs=false` remains the
+## refusal posture for a caller whose loop never ticks, pinned below
+## as the explicit flag; both shipped loops pass true — the rig's
+## multiplex pass is pinned in test_supervisor_hookup.nim.
 
 import std/[json, nativesockets, net, os, strutils, tables, tempfiles,
   unittest]
@@ -207,7 +208,7 @@ suite "dashboard ws push over loopback":
     listener.close()
     removeDir(root)
 
-  test "the gateway loop posture (allowWs=false) refuses upgrades":
+  test "an explicit allowWs=false refuses upgrades and registers nothing":
     let root = createTempDir("waku-dashws-", "")
     var (srv, listener, port) = wsTestServer(root)
     let client = connectClient(port, upgradeRequest(port))

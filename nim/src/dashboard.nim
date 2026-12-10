@@ -401,8 +401,8 @@ type
     port*: int
     deps*: DashboardDeps
     wsClients*: seq[WsPushClient]
-      ## Push sockets registered by upgrade. Only `defaultServe`
-      ## ticks them; the gateway rig refuses upgrades instead.
+      ## Push sockets registered by upgrade. Both serve loops tick
+      ## them (`defaultServe` and the gateway rig's multiplex pass).
 
 proc readGetRoutes*(): seq[string] =
   ## The served GET API surface (8a reads + the 8b `reveal` side effect +
@@ -2895,9 +2895,9 @@ proc nowMonoMs*(): int64 =
 
 proc wsIsUpgradeAttempt*(headers: Table[string, string]): bool =
   ## True when the request asks for the WebSocket upgrade at all
-  ## (`Upgrade: websocket`), whatever else it carries. The gateway
-  ## loop refuses even attempts; `defaultServe` validates via
-  ## `wsUpgradeKey` before registering anything.
+  ## (`Upgrade: websocket`), whatever else it carries. Callers that
+  ## pass `allowWs = false` refuse even attempts; the serving loops
+  ## validate via `wsUpgradeKey` before registering anything.
   "websocket" in headers.getOrDefault("upgrade", "").toLowerAscii()
 
 proc wsUpgradeKey*(headers: Table[string, string]): string =
@@ -2941,8 +2941,9 @@ proc serveOne*(srv: var DashboardServer, client: Socket,
   ## except a WebSocket upgrade, which returns true with the socket
   ## registered in `srv.wsClients`: ownership passes to the push loop
   ## and the caller must not close it. `allowWs = false` is the
-  ## gateway rig's posture: its loop never ticks push clients, so it
-  ## refuses upgrades and the dashboard client keeps polling there.
+  ## posture for a caller whose loop never ticks push clients: it
+  ## refuses upgrades so the dashboard client keeps polling there.
+  ## Both shipped loops pass true and tick once per pass.
   let parts = client.recvLine().strip().split(' ')
   if parts.len < 2:
     return false
@@ -3074,9 +3075,9 @@ proc wsTick*(srv: var DashboardServer, nowMs: int64) =
   ## events past each client's cursor, fire the dirty tick on its
   ## 5s cadence (the client's cue to refetch `/api/data`), ping on
   ## 30s, and reap whatever closed, garbled, or went silent past
-  ## the 90s pong window. Only `defaultServe` calls this; a loop
-  ## that never ticks (the gateway rig) refuses upgrades instead,
-  ## so no client waits on a push that cannot come.
+  ## the 90s pong window. Called once per pass by both serve loops
+  ## (`defaultServe` and the rig's `multiplexPass`), so a registered
+  ## client never waits on a push that cannot come.
   var i = srv.wsClients.len - 1
   while i >= 0:
     var alive = wsDrainClient(srv.wsClients[i], nowMs)
@@ -4580,23 +4581,26 @@ proc serveWebhookRequest*(rig: GatewayRig, client: Socket) =
 proc browserStep*(listener: Socket): LoopStepFn =
   ## The browser channel: one accepted connection through `serveOne`,
   ## closed exactly like `defaultServe` closes it (including the swallow —
-  ## one bad request must not take the loop down). WebSocket upgrades
-  ## are refused here (`allowWs = false`): this loop never ticks push
-  ## clients, so the dashboard client keeps its polling fallback
-  ## while gateways are supervised.
+  ## one bad request must not take the loop down). A WebSocket upgrade
+  ## is kept, not closed: `serveOne` registers it in `srv.wsClients`
+  ## and returns true, and `multiplexPass` ticks that list once per
+  ## pass, so the live `waku dashboard` loop pushes live state the
+  ## same way `defaultServe` does.
   let take = takeConn(listener)
   result = proc(srv: var DashboardServer): bool {.closure.} =
     let (got, client) = take()
     if not got:
       return false
+    var keep = false
     try:
-      discard serveOne(srv, client, allowWs = false)
+      keep = serveOne(srv, client, allowWs = true)
     except CatchableError:
       discard
-    try:
-      client.close()
-    except CatchableError:
-      discard
+    if not keep:
+      try:
+        client.close()
+      except CatchableError:
+        discard
     return true
 
 proc webhookStep*(rig: GatewayRig): LoopStepFn =
@@ -4676,6 +4680,11 @@ proc multiplexPass*(srv: var DashboardServer, rig: GatewayRig,
     rig.telegramEmptyPolls = 0
   if rig.gatewayTick():
     result = true
+  # The push clients ride the pass like the gateways do: once per
+  # pass, after everything that could have produced a trace event.
+  # A tick with no clients registered is a no-op, and the reply
+  # cadence is bounded by the idle wait between passes.
+  wsTick(srv, nowMonoMs())
 
 proc experimentalOn(env: Table[string, string]): bool =
   ## The experimental switch as the loop reads it. `applySettings` writes

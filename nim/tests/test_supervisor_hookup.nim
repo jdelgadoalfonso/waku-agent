@@ -13,9 +13,10 @@
 ## gateway dial and the webhook bind are all injected seams (recorded
 ## `http` fixtures, a scripted wire, and a bind that fails on demand), the
 ## agent turn is a stub, the "terminal" is a log, and the serve loop is
-## driven through its own step seams. Zero sockets, like every other suite
-## here: the loop's socket halves (`bind`, `takeConn`, `waitForListener`)
-## are the ones `defaultServe` never had a test for either.
+## driven through its own step seams. One pin below is the exception: it
+## binds a real loopback listener to prove the browser channel accepts
+## and ticks a WebSocket push client. The remaining socket halves
+## (`waitForListener`) stay untested, like `defaultServe`'s were.
 ##
 ## The idle backoff suite at the end pins the one place the loop decides how
 ## long to wait: the `wait` seam takes the window as an argument, so a test
@@ -29,10 +30,12 @@
 
 import std/httpclient
 import std/json
+import std/nativesockets
 import std/net
 import std/os
 import std/strutils
 import std/tables
+import std/tempfiles
 import std/unittest
 
 import ../src/dashboard
@@ -40,6 +43,7 @@ import ../src/discord
 import ../src/gateway
 import ../src/integrations
 import ../src/telegram
+import ../src/ws
 
 # ── offline doubles ───────────────────────────────────────────────────
 
@@ -154,6 +158,40 @@ proc testHooks(r: Rig, wire: DiscordWire = nil, dialOk = true,
     now: proc(): float = 1.0,
     webhookHost: "127.0.0.1",
     webhookPort: 0)
+
+proc wsLoopPort(): int =
+  ## A free loopback port for the one test here that binds a real
+  ## listener (the browser channel's socket half).
+  var probe = newSocket()
+  probe.bindAddr(Port(0), "127.0.0.1")
+  result = int(probe.getLocalAddr()[1])
+  probe.close()
+
+proc connectLoopClient(port: int, request: string): Socket =
+  result = newSocket()
+  result.connect("127.0.0.1", Port(port))
+  result.send(request)
+
+proc readLoopFrame(client: Socket): WsFrame =
+  ## One server frame off the loopback socket, waiting briefly for
+  ## the bytes the pass just sent (the dashboard-ws suite's reader).
+  var buffer = ""
+  var timeouts = 0
+  while timeouts < 50:
+    let size = wsFrameSize(buffer)
+    if size >= 0 and buffer.len >= size:
+      return decodeWsFrame(buffer)
+    var chunk = ""
+    try:
+      discard client.recv(chunk, 1, 100)
+      if chunk.len == 0:
+        inc timeouts   # EOF: the peer is gone, so is the frame
+      else:
+        buffer.add(chunk)
+    except TimeoutError:
+      inc timeouts
+  doAssert false, "no complete frame arrived"
+  decodeWsFrame(buffer)
 
 proc bareServer(home: string): DashboardServer =
   ## A server the loop never binds: `multiplexPass` reads nothing from it
@@ -543,6 +581,48 @@ suite "phase 7d2 the one serve loop":
     rig.reconcileHook()()
     var srv = bareServer("/tmp")
     check not multiplexPass(srv, rig, MultiplexSeams())
+
+  test "a multiplex pass registers and ticks a browser ws client":
+    # The live `waku dashboard` loop is this multiplex, not
+    # `defaultServe`: a pass must accept the /api/ws upgrade through
+    # `browserStep` (and keep the socket), answer a later ping from
+    # the same pass machinery, and reap the client on close.
+    let root = createTempDir("waku-wsloop-", "")
+    let r = newRig()
+    let rig = newGatewayRig(testHooks(r))
+    rig.reconcileHook()()
+    let port = wsLoopPort()
+    var srv = DashboardServer(host: "127.0.0.1", port: port,
+      deps: DashboardDeps(home: root, today: "2026-12-10",
+        env: initTable[string, string]()))
+    let listener = bindDashboardListener(srv)
+    let seams = MultiplexSeams(browser: browserStep(listener))
+    let client = connectLoopClient(port,
+      "GET /api/ws HTTP/1.1\r\n" &
+      "Host: 127.0.0.1:" & $port & "\r\n" &
+      "Upgrade: websocket\r\n" &
+      "Connection: Upgrade\r\n" &
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" &
+      "Sec-WebSocket-Version: 13\r\n\r\n")
+    check multiplexPass(srv, rig, seams)
+    check srv.wsClients.len == 1
+    var head = ""
+    while true:
+      let line = client.recvLine()
+      head.add(line & "\n")
+      if line.strip().len == 0:
+        break
+    check head.startsWith("HTTP/1.1 101 Switching Protocols")
+    net.send(client, encodeWsFrame(wsOpPing, "hi", "\x01\x02\x03\x04"))
+    discard multiplexPass(srv, rig, seams)
+    let pong = readLoopFrame(client)
+    check pong.opcode == wsOpPong
+    check pong.payload == "hi"
+    client.close()
+    discard multiplexPass(srv, rig, seams)
+    check srv.wsClients.len == 0
+    listener.close()
+    removeDir(root)
 
   test "the webhook channel is silent while the row is off":
     # A dashboard with whatsapp not configured has no listener bound, and
