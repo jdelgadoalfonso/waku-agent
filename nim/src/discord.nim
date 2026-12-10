@@ -51,6 +51,7 @@ import std/times
 
 import ./gateway
 import ./http
+import ./ws
 
 const discordEnvFields* = ["DISCORD_BOT_TOKEN", "DISCORD_ALLOWED_USER",
   "DISCORD_ALLOWED_CHANNEL", "DISCORD_REQUIRE_MENTION",
@@ -345,99 +346,34 @@ type DiscordFrame* = object
 proc applyDiscordMask*(payload, maskKey: string): string =
   ## XOR the payload with the four-byte key, cycling (RFC 6455 §5.3).
   ## The operation is its own inverse, so this one proc both masks a
-  ## client frame and unmasks a server one.
-  if maskKey.len != 4:
-    raise newException(ValueError, "websocket mask key must be 4 bytes")
-  result = newString(payload.len)
-  for i in 0 ..< payload.len:
-    result[i] = char(ord(payload[i]) xor ord(maskKey[i mod 4]))
+  ## client frame and unmasks a server one. The codec itself lives in
+  ## `ws.nim`, shared with the dashboard push server; this name stays
+  ## as the gateway's spelling of it.
+  applyWsMask(payload, maskKey)
 
 proc encodeDiscordFrame*(opcode: int, payload, maskKey: string,
     fin = true): string =
   ## One frame on the wire. An empty `maskKey` writes it unmasked (the
   ## server's shape, and what the tests build their fixtures with); any
   ## four-byte key masks the payload, which is what a client must do.
-  var head = opcode and 0x0F
-  if fin:
-    head = head or 0x80
-  let length = payload.len
-  var lengthBits = length
-  if length > 65535:
-    lengthBits = 127
-  elif length > 125:
-    lengthBits = 126
-  result = newString(2)
-  result[0] = char(head)
-  result[1] = char(if maskKey.len > 0: lengthBits or 0x80 else: lengthBits)
-  if lengthBits == 126:
-    result.add char((length shr 8) and 0xFF)
-    result.add char(length and 0xFF)
-  elif lengthBits == 127:
-    for i in countdown(7, 0):
-      result.add char((length shr (8 * i)) and 0xFF)
-  if maskKey.len > 0:
-    result.add maskKey
-    result.add applyDiscordMask(payload, maskKey)
-  else:
-    result.add payload
+  ## Delegates to `encodeWsFrame` in `ws.nim`.
+  encodeWsFrame(opcode, payload, maskKey, fin)
 
 proc discordFrameSize*(raw: string): int =
   ## How many bytes the frame at the front of `raw` occupies, or `-1`
   ## while its header (or mask key) is still incomplete. This is the
   ## one number the reader needs: it says whether to keep waiting.
-  if raw.len < 2:
-    return -1
-  let second = ord(raw[1])
-  let masked = (second and 0x80) != 0
-  var length = second and 0x7F
-  var offset = 2
-  if length == 126:
-    if raw.len < 4:
-      return -1
-    length = (ord(raw[2]) shl 8) or ord(raw[3])
-    offset = 4
-  elif length == 127:
-    if raw.len < 10:
-      return -1
-    length = 0
-    for i in 0 .. 7:
-      length = (length shl 8) or ord(raw[2 + i])
-    offset = 10
-  if masked:
-    if raw.len < offset + 4:
-      return -1
-    offset += 4
-  result = offset + length
+  ## Delegates to `wsFrameSize` in `ws.nim`.
+  wsFrameSize(raw)
 
 proc decodeDiscordFrame*(raw: string): DiscordFrame =
   ## The frame at the front of `raw`, unasked. Raises `ValueError` on a
   ## truncated frame: a caller that wants partial input asks
   ## `discordFrameSize` first, exactly like the reader below does.
-  let size = discordFrameSize(raw)
-  if size < 0 or raw.len < size:
-    raise newException(ValueError, "truncated websocket frame")
-  let head = ord(raw[0])
-  result.fin = (head and 0x80) != 0
-  result.opcode = head and 0x0F
-  let second = ord(raw[1])
-  result.masked = (second and 0x80) != 0
-  var length = second and 0x7F
-  var offset = 2
-  if length == 126:
-    length = (ord(raw[2]) shl 8) or ord(raw[3])
-    offset = 4
-  elif length == 127:
-    length = 0
-    for i in 0 .. 7:
-      length = (length shl 8) or ord(raw[2 + i])
-    offset = 10
-  var key = ""
-  if result.masked:
-    key = raw[offset ..< offset + 4]
-    offset += 4
-  result.payload = raw[offset ..< offset + length]
-  if result.masked:
-    result.payload = applyDiscordMask(result.payload, key)
+  ## Delegates to `decodeWsFrame` in `ws.nim`.
+  let frame = decodeWsFrame(raw)
+  DiscordFrame(fin: frame.fin, opcode: frame.opcode,
+    masked: frame.masked, payload: frame.payload)
 
 # ── the injected transport ────────────────────────────────────────────
 
