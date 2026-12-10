@@ -21,7 +21,11 @@ stats from the trace events — plus `turns`/`stats` and the rest of the
 `collect()` blob the tabs read (state.db rows, db introspection, skills,
 tools, settings, providers, eval report, inline trace sections), and OTLP
 span export (`OTEL_EXPORTER_OTLP_ENDPOINT` -> `src/otel.nim`, one POST per
-turn, hand-rolled protobuf, no SDK).
+turn, hand-rolled protobuf, no SDK), plus the WebSocket state-push channel
+(`/api/ws` in `src/dashboard.nim` over `src/ws.nim`: trace events and dirty
+ticks pushed to the browser with a server-side cursor; the 5s/450ms polling
+stays as the fallback wherever the upgrade is refused — the gateway rig
+loop, a proxy, or the hosted Python dashboard, which serves no upgrade).
 
 ## Build and test
 
@@ -334,6 +338,12 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   echo, max_tokens retry rule).
 - `src/sse.nim` reassembles both SSE dialects (OpenAI chunks, Anthropic
   events) into the loop's assembled shape.
+- `src/ws.nim` holds the RFC 6455 primitives both WebSocket speakers
+  share: the frame codec (unmasked server / masked client), a hand-rolled
+  SHA-1 for the `Sec-WebSocket-Accept` digest (`std/sha1` is deprecated;
+  rule 3 forbids the successor package), and the server handshake reply.
+  The Discord gateway client delegates its frame procs to it; the
+  dashboard push server (`/api/ws`) speaks it server-side.
 - `src/loop.nim` is the agent loop (stream-then-fallback, tool execution,
   iteration limits) over a closure client seam.
 - `src/http.nim` transports both wire formats over HTTP(S), streams SSE

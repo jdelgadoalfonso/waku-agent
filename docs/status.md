@@ -6,7 +6,7 @@
 Read this before opening a PR or filing an issue: most of what is already
 known-broken is below, and half of it already has a fix in flight.
 
-**Last updated:** 2026-11-24
+**Last updated:** 2026-12-10
 
 ---
 
@@ -45,7 +45,12 @@ both, so the repo's "Latest" release always matches `pip install waku-agent`.
 
 **The dashboard uses the Waku Memory design system**, and
 `test_design_system.py` keeps it from drifting. See
-[context/design-system.md](context/design-system.md).
+[context/design-system.md](context/design-system.md). Live state reaches
+the browser over a WebSocket push channel (`/api/ws`: trace events and
+dirty ticks, served by the Nim dashboard loop) beside the SSE execution
+streams; where the upgrade is refused — the gateway rig loop, a proxy, or
+the hosted Python dashboard, which serves no upgrade — the client keeps
+the 5s/450ms polling with `X-Waku-Background`.
 
 **Mail is a capability, off until you ask for it.** `WAKU_GMAIL=1` adds
 `gmail_search` and `gmail_read`; `gmail_send` drafts into `~/.waku/outbox/`
@@ -83,15 +88,11 @@ deployment instead; spec 001 designs it, and none of it exists in this repo yet.
 - **No Windows CI.** The Windows bugs so far (#140, #141, both fixed) were
   found by contributors, not by us. Every Windows claim in this repo is
   untested.
-- **The Nim port's live Google calls need a TLS build.** `nim/src/gmail.nim`
-  carries `gmail_search`, `gmail_read` and `gmail_send` behind `WAKU_GMAIL` and
-  `WAKU_GMAIL_SEND`, and `nim/src/google_calendar.nim` answers `list_events`
-  from the signed-in primary calendar. Both read their own `~/.waku/` token
-  file and refresh it without a browser, through `nim/src/google_auth.nim`.
-  That build is `nimble buildTls` (`-d:ssl -d:wakuTls` -> `./waku_tls`): in a
-  default build there is no TLS context, so an `https://` call is refused
-  before any byte goes out — the rule every other live REST call in the port
-  already follows.
+- **The Nim port's live Google calls need a TLS build.** `gmail.nim`
+  (search/read/send behind `WAKU_GMAIL`/`WAKU_GMAIL_SEND`) and
+  `google_calendar.nim` (`list_events`) read their own `~/.waku/` token
+  via `google_auth.nim`. That build is `nimble buildTls`; a default build
+  has no TLS context, so `https://` is refused before any byte goes out.
 
 - **The judge evals are not in CI.** `make gate` runs deterministic evals at
   100% plus a judge threshold, and CI runs only the first half. The judge tier
@@ -101,15 +102,12 @@ deployment instead; spec 001 designs it, and none of it exists in this repo yet.
 
 ## Open questions
 
-1. **Where the memory pillar ends and Waku Memory begins.** This repo's memory
-   is local, single-machine, and yours. Waku Memory is the same memory across
-   several agents, and it is a paid hosted service. Both are true and the
-   README does not yet say either plainly, so a reader has to work out the
-   difference alone. Hosted waku (`hosted/`, spec 001) adds a third case: a
-   tenant's memory lives on the operator's VM, not the person's own machine,
-   but it is still that one tenant's own directory, not Waku Memory. What
-   hosted waku keeps there is not written down yet; a later task in spec 001
-   records it once `hosted/` exists.
+1. **Where the memory pillar ends and Waku Memory begins.** This repo's
+   memory is local and yours; Waku Memory is the same memory across agents,
+   a paid hosted service. The README does not yet say either plainly.
+   Hosted waku adds a third case (tenant memory on the operator's VM, still
+   that tenant's own directory); what it keeps is unwritten until spec 001
+   records it.
 
 ## Not in the repo
 
