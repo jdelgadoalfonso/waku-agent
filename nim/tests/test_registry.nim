@@ -75,7 +75,7 @@ suite "buildRegistry":
     db.close()
     assert toolNames(reg) == @["create_event", "list_events", "save_note",
       "send_message", "search_web", "manage_memory", "update_soul",
-      "create_skill", "self_inventory"]
+      "create_skill", "self_inventory", "run_graph"]
     removeDir(home)
 
   test "opt-ins stay off unless the flag says so":

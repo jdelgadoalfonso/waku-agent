@@ -394,6 +394,11 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   executable graphs and the memory store by name, re-read live on
   every call, so the chat can answer what it has instead of guessing.
   The bundled `self-knowledge` skill (in `skills/`) guides calling it.
+- `src/rungraph.nim` is also new: the `run_graph` tool launches a
+  validated graph by name from chat — `gather` plus loaded plugins,
+  `triage` refused, tool/fetch plugins behind `WAKU_EXPERIMENTAL` —
+  wired live only in the dashboard (`runGather` in-process, plugins
+  via `pluginGraphTurn`); elsewhere it answers unavailable honestly.
 - `src/gmail.nim` ports the Gmail tools: `gmail_search`, `gmail_read` and
   `gmail_send` behind `WAKU_GMAIL` and, for sending, `WAKU_GMAIL_SEND`. It reads
   `.waku/gmail-token.json` (never the calendar's file), refreshes it without a

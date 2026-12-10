@@ -1,6 +1,6 @@
 ---
 name: self-knowledge
-description: Self-knowledge — skills, graphs, grafos, herramientas, memoria, dispones, capacidades, compiled plugins, asistente.
+description: Self-knowledge — skills, graphs, grafos, grafo, herramientas, memoria, dispones, capacidades, compiled plugins, plugin, gather, lanza, ejecuta, run, launch, asistente.
 ---
 
 # Self-knowledge
@@ -20,3 +20,15 @@ your own setup — do not answer from memory or guesswork:
    does not list, and never invent names. If the tool errors or is
    unavailable, say you cannot inspect your own setup right now
    instead of guessing.
+
+Launching graphs: when the user asks you to run, launch or execute a
+named graph, call `run_graph` with the exact name from the inventory
+(run `self_inventory` first if you are not sure of the name; a bare
+plugin name without the `plugin:` prefix is accepted). Pass the
+user's own words — the text being launched on, when they gave one —
+as `message`. Relay its
+result exactly, including any draft path it names. For the builtin
+briefing, `/gather` typed in the dashboard chat is the immediate
+alternative — it runs the same graph without you. `triage` is the
+message router, not a launchable graph: explain that instead of
+launching it.

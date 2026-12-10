@@ -110,7 +110,7 @@ import ./pricing
 import ./providers
 import ./registry
 from ./graph/registry import enabledWorkflows, defaultPlugins, parsePluginList,
-  pluginGraph, registerPluginGraph
+  pluginGraph, pluginGraphNames, registerPluginGraph
 from ./graph/agents import agentKind
 from ./graph/inventory import inventoryEntries, SkillStatus
 import ./graph/hostfns
@@ -120,6 +120,7 @@ import ./graph/skillinstall
 from ./graph/engine import runGraph, describe
 import ./schedule
 import ./search
+import ./rungraph
 import ./selfinventory
 import ./session
 import ./supervisor
@@ -1276,7 +1277,7 @@ proc toolCatalog*(db: DbConn, home: string,
   const flagship = ["create_event", "list_events", "save_note",
     "send_message"]
   const selfmgmt = ["manage_memory", "update_soul", "create_skill",
-    "self_inventory"]
+    "self_inventory", "run_graph"]
   var mcpNames: seq[string] = @[]
   let mcpPath = home / "mcp.json"
   if fileExists(mcpPath):
@@ -1297,7 +1298,8 @@ proc toolCatalog*(db: DbConn, home: string,
     makeSendMessageTool(home), makeUpdateSoulTool(home),
     makeManageMemoryTool(db, sqliteFactStore(db), sqliteEpisodeStore(db)),
     makeCreateSkillTool(home),
-    makeSelfInventoryTool(home, Settings())]
+    makeSelfInventoryTool(home, Settings()),
+    makeRunGraphTool()]
   if env.getOrDefault("WAKU_GMAIL", "") in ["1", "true", "yes"]:
     let sendMail = env.getOrDefault("WAKU_GMAIL_SEND", "") in
       ["1", "true", "yes"]
@@ -3356,12 +3358,47 @@ proc ensureWaku*(box: WakuBox) =
     var liveEnv = initTable[string, string]()
     for k, v in envPairs():
       liveEnv[k] = v
+    # The run_graph seams, read live per call: gather always, plus
+    # every loaded plugin with its tool/fetch verdict. The registry
+    # is built before plugins load (below), so nothing snapshots.
+    let listRunnable: RunnableFn = proc(): seq[RunnableGraph] {.closure.} =
+      result.add((name: "gather", needsTools: false))
+      for pname in pluginGraphNames():
+        let bare = if pname.startsWith(pluginGraphPrefix):
+          pname[pluginGraphPrefix.len .. ^1] else: pname
+        let plugin = findLoadedPlugin(bare)
+        if plugin.isNil:
+          continue
+        result.add((name: pname,
+          needsTools: not pluginWorkerEligible(plugin.nodes)))
+    let runGraph: GraphRunFn = proc(name, message: string): string {.closure.} =
+      if name == "gather":
+        let state = runGather(box.waku)
+        let draft = state.jget("draft_path").getStr()
+        let digest = state.jget("digest").getStr()
+        result = "gather finished." &
+          (if draft.len > 0: " Morning draft filed at " & draft & "."
+           else: " No draft was filed (nothing to propose).") &
+          "\n" & digest[0 ..< min(2000, digest.len)]
+      else:
+        let bare = if name.startsWith(pluginGraphPrefix):
+          name[pluginGraphPrefix.len .. ^1] else: name
+        let plugin = findLoadedPlugin(bare)
+        if plugin.isNil:
+          return "Unknown graph '" & name & "' (not loaded)."
+        let (answered, res) = pluginGraphTurn(plugin)(message, nil, false)
+        if not answered:
+          return "Graph '" & name & "' ran but produced no answer " &
+            "(no reply/result in its final state)."
+        result = if res.reply.len > 0: res.reply
+          else: "(graph ran but returned no reply text)"
     box.waku.tools = buildRegistry(db, s.home, s, liveSearchFetch,
       liveGhRun, livePiSeams(s.home, s.provider, s.model),
       liveAppleSeams(), box.waku.facts, box.waku.episodes,
       mcpRegistryTools(s.home, liveEnv,
         getTime().toUnix(), liveStdioFactory(), liveHttpPostFn()),
-      browseFetch = liveBrowseFetch)
+      browseFetch = liveBrowseFetch, listRunnable = listRunnable,
+      runGraph = runGraph)
     # Step 3: the host table plugins call back into, then every
     # `.waku/plugins/*.so` registered as `plugin:<name>` — the same wiring
     # `buildCliApp` does, so a gateway reusing this box gets it too.

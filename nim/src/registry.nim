@@ -25,6 +25,7 @@ import ./github
 import ./gitlab
 import ./gmail
 import ./run_command
+import ./rungraph
 import ./schedule
 import ./selfinventory
 import ./skills
@@ -76,14 +77,17 @@ proc buildRegistry*(db: DbConn, home: string, settings: Settings,
     googleCalendarFetch: GoogleHttpFn = liveGoogleFetch,
     clock: GoogleClockFn = nil,
     browseFetch: BrowseFetchFn = nil,
-    gitlabGet: GitlabGetFn = liveGitlabGet): ToolRegistry =
+    gitlabGet: GitlabGetFn = liveGitlabGet,
+    listRunnable: RunnableFn = nil, runGraph: GraphRunFn = nil): ToolRegistry =
   ## Port of `build_registry`. Every side effect rides an injected seam
   ## (`searchFetch`, `ghRun`, `pi`, `apple`) plus pre-connected
   ## `mcpTools` — tests record them all, the builders pass the live
   ## adapters. `settings` alone gates the opt-ins (never OR the env at
   ## registry time): the arena passes per-race values. `remember` is
   ## the Waku Memory send (spec 018); nil, as in every Nim build
-  ## today, means save_note answers "not connected" honestly.
+  ## today, means save_note answers "not connected" honestly. The
+  ## `listRunnable`/`runGraph` pair is the same honesty pattern for
+  ## graph launching: nil outside the dashboard answers unavailable.
   result.register(makeCreateEventTool(db, home))
   result.register(makeListEventsTool(db, home, googleCalendarFetch, clock))
   result.register(makeSaveNoteTool(db, remember))
@@ -94,6 +98,8 @@ proc buildRegistry*(db: DbConn, home: string, settings: Settings,
   result.register(makeCreateSkillTool(home))
   result.register(makeSelfInventoryTool(home, settings, mcpTools,
     bundledSkillDirs()))
+  result.register(makeRunGraphTool(listRunnable, runGraph,
+    settings.experimental))
   if settings.experimental:
     result.register(makeFetchTool(searchFetch))
     let bf = if browseFetch.isNil: adaptSearchFetch(searchFetch)

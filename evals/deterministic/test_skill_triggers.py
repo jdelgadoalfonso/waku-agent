@@ -57,6 +57,8 @@ EVERYDAY = [
     "recommend tools to improve my memory",
     "what do you remember from your memory of our last trip",
     "¿qué herramientas tienes disponibles en el garaje?",
+    "lanza una moneda al aire",
+    "run my errands after lunch",
 ]
 
 # Each skill must be the FIRST one loaded for its own messages. With every
@@ -103,6 +105,9 @@ MESSAGES = {
         "what skills and graphs do you have available",
         "¿qué memoria y herramientas tienes?",
         "muéstrame tus capacidades y tus skills instaladas",
+        "lanza el grafo gather",
+        "ejecuta plugin:textops",
+        "run the gather graph please",
     ],
     "waku-memory": [
         "connect waku memory",

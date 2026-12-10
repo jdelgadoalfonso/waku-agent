@@ -615,10 +615,10 @@ suite "phase 8a /api/data status":
       names.add(t["name"].getStr())
     for want in ["create_event", "list_events", "save_note",
         "send_message", "manage_memory", "update_soul", "create_skill",
-        "self_inventory"]:
+        "self_inventory", "run_graph"]:
       assert want in names, want
     for t in tools["catalog"]:
-      if t["name"].getStr() == "self_inventory":
+      if t["name"].getStr() in ["self_inventory", "run_graph"]:
         assert t["source"].getStr() == "self-management"
     removeDir(root)
 
