@@ -465,3 +465,29 @@ suite "gateway selection of plugin graphs (step 3)":
     let (answered, res) = bound("hola", nil, false)
     assert answered
     assert res.reply == "resumen"
+
+suite "plugin graph turn tracing (run_graph seam)":
+
+  test "an extra observer hears every event even when the turn notify is nil":
+    # The run_graph launcher invokes the turn with no observer (the chat
+    # turn's own observer belongs to the loop, not the tool call), so the
+    # tracer rides in as the extra observer: without the fan-out the run
+    # left no graph_start/graph_end in the trace and the Overview panel
+    # never learned a plugin graph had run.
+    let dir = getTempDir() / "waku-plugin-turn-trace"
+    createDir(dir)
+    let rec = Recorder()
+    let table = newHostTable(
+      scriptedClient(Script(items: @[textResp("resumen")])), ToolRegistry())
+    let plugin = loadPlugin(buildFixture(dir, "fixture_graph_plugin.so"),
+                            addr table[])
+    let turn = pluginGraphTurn(plugin, record(rec))
+    let (answered, res) = turn("hola", nil, false)
+    assert answered
+    assert res.reply == "resumen"
+    let started = firstEvent(rec, "graph_start")
+    assert not started.isNil
+    assert started["workflow"].getStr() == "plugin:chainfx"
+    let ended = firstEvent(rec, "graph_end")
+    assert not ended.isNil
+    assert ended["workflow"].getStr() == "plugin:chainfx"

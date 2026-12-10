@@ -127,6 +127,7 @@ import ./supervisor
 import ./skills except FetchFn
 import ./telegram
 import ./tools
+from ./trace import compose, tracerEvent
 import ./triage
 import ./turn_evals
 import ./voiceio
@@ -3213,8 +3214,16 @@ proc graphSelectorFor*(source: string, env: Table[string, string]): string =
     return perSource
   env.getOrDefault("WAKU_GRAPH_WORKFLOWS", "")
 
-proc pluginGraphTurn(plugin: LoadedPlugin): GraphTurn =
+proc pluginGraphTurn*(plugin: LoadedPlugin,
+    extraNotify: Observer = nil): GraphTurn =
   ## One `plugin:<name>` graph as a `Waku.graphTurn`.
+  ##
+  ## `extraNotify` is fanned to every engine event alongside the turn's
+  ## own observer, even when that one is nil — the `run_graph` launcher
+  ## passes the tracer there, so a plugin graph launched from chat lands
+  ## in the trace (and in `/api/data` runs, like gather does) instead of
+  ## running unobserved. Nil keeps today's behaviour for the gateway
+  ## binding, whose turn observer already carries the tracer.
   ##
   ## Each binding gets its own handle (`nextHostHandle`), so two bindings can
   ## never share a live input; the gateway re-binds every turn, and a binding
@@ -3239,7 +3248,7 @@ proc pluginGraphTurn(plugin: LoadedPlugin): GraphTurn =
     var state = %*{"message": userMessage}
     try:
       discard runGraph(buildPluginGraph(plugin, plugin.nodes, handle), state,
-                       notify)
+                       compose(notify, extraNotify))
     finally:
       expireHandle(handle)
     if state.jget("result").kind == JObject:
@@ -3386,7 +3395,8 @@ proc ensureWaku*(box: WakuBox) =
         let plugin = findLoadedPlugin(bare)
         if plugin.isNil:
           return "Unknown graph '" & name & "' (not loaded)."
-        let (answered, res) = pluginGraphTurn(plugin)(message, nil, false)
+        let (answered, res) = pluginGraphTurn(
+          plugin, box.waku.tracer.tracerEvent())(message, nil, false)
         if not answered:
           return "Graph '" & name & "' ran but produced no answer " &
             "(no reply/result in its final state)."
