@@ -46,6 +46,26 @@ proc declaredNimbleVersion(manifest: string): string =
     return text[first + 1 ..< last]
   return ""
 
+proc countVersionLiteral(text, literal: string): int =
+  ## Occurrences of `literal` standing on its own: the neighbouring
+  ## characters, when there are any, are neither a digit nor a dot. A
+  ## plain substring count false-positives on the loopback address
+  ## `127.0.0.1`, which contains the version `0.0.1` by coincidence;
+  ## a quoted or otherwise delimited copy is still counted.
+  if literal.len == 0:
+    return 0
+  var start = 0
+  while true:
+    let hit = text.find(literal, start)
+    if hit < 0:
+      break
+    let leftOk = hit == 0 or text[hit - 1] notin {'0' .. '9', '.'}
+    let after = hit + literal.len
+    let rightOk = after == text.len or text[after] notin {'0' .. '9', '.'}
+    if leftOk and rightOk:
+      inc result
+    start = after
+
 suite "phase 9a-2 version source of truth":
   test "the version is a release number, not a placeholder":
     # `^\d+\.\d+\.\d+$`, the shape `test_version.py` fullmatches. The
@@ -66,10 +86,17 @@ suite "phase 9a-2 version source of truth":
     # reading a comment that asks for discipline.
     let manifest = readPackageFile("waku.nimble")
     let source = readPackageFile("src/waku.nim")
-    assert manifest.count(version) == 1,
-      "waku.nimble holds the number " & $manifest.count(version) & " times"
-    assert source.count(version) == 0,
+    assert countVersionLiteral(manifest, version) == 1,
+      "waku.nimble holds the number " & $countVersionLiteral(manifest, version) & " times"
+    assert countVersionLiteral(source, version) == 0,
       "src/waku.nim holds a second copy of the version number"
+
+  test "the literal counter ignores a loopback address":
+    # The coincidence that made the plain substring count fail: the
+    # loopback host in an advertised URL is not a copy of the version.
+    assert countVersionLiteral("http://127.0.0.1:7777", version) == 0
+    assert countVersionLiteral("10.0.0.1", version) == 0
+    assert countVersionLiteral("version = \"" & version & "\"", version) == 1
 
   test "the manifest a human edits declares a release number":
     # The same shape, read from the file itself rather than through the
