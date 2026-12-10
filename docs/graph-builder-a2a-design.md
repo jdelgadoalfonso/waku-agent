@@ -1,7 +1,8 @@
 # Graph-builder via A2A — system design
 
 Status: IMPLEMENTED. Phase 1 (A2A over stdio) and phase 2 (loopback HTTP
-surface behind `WAKU_A2A_HTTP`, `nim/src/a2a.nim`) are in the tree; §6 keeps
+surface behind `WAKU_A2A_HTTP`, `nim/src/a2a.nim`; optionally over an
+AF_UNIX socket behind `WAKU_A2A_UNIX`) are in the tree; §6 keeps
 the transport record.
 Precedents: `agent-graphs-design.md`, `graph-plugins-design.md`,
 `orchestrator-instances-design.md`, `skill-compiler-design.md`.
@@ -194,8 +195,12 @@ Phase 2 (future): loopback HTTP server on an ephemeral port,
 `/.well-known/agent.json` serving the `graph-builder` card, SSE
 subscription reusing the dashboard/LLM SSE pattern
 (`dashboard.nim:1846-1848`, `http.nim:153-155`). Auth: one-shot token
-per spawn, then mTLS if it ever leaves loopback. Dashboards and
-gateways reuse `reselectGraphTurn` and per-turn reassignment
+per spawn, then mTLS if it ever leaves loopback. Transport option: with
+`WAKU_A2A_UNIX=1` the same HTTP/SSE surface runs over an AF_UNIX socket
+in a per-spawn 0700 private dir (`$XDG_RUNTIME_DIR`, else TMPDIR)
+instead of loopback TCP; the one-shot token still guards it, and
+bind/connect failure falls back to the phase-1 stdio turn exactly like
+TCP today. Dashboards and gateways reuse `reselectGraphTurn` and per-turn reassignment
 (`dashboard.nim:2985-3036,3500-3511,4563-4578`).
 
 ## 7. Evals and docs
