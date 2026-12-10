@@ -432,7 +432,10 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   reader, 5-node graph) plus the `graphTurn` app binder.
 - `src/gather.nim` ports the gather workflow + ops binders (calendar,
   memory with its own connection, toolless synthesis, outbox draft) and
-  `runGather`. GitHub/web stay honestly unavailable until phase 5.
+  `runGather`. Its git scans are real when configured: GitHub via the
+  `gh` runner behind `WAKU_GH_TOOL`, GitLab via the self-hosted-ready
+  transport when a token and project are set — honest unavailable
+  text and zero counts otherwise, which keeps the router `quiet`.
 - `src/memory_live.nim` ports the live layer (`retrieval_gate.py`,
   consolidation, `MEMORY.md` mirror, skill keyword match): the gate judge
   with fail-open, gated facts+episodes retrieval, distill-every-N with the

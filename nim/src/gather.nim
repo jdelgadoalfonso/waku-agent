@@ -1,7 +1,7 @@
 ## Gather — port of `waku/graph/workflows/gather.py` plus the real
 ## callables from `waku/ops/gather.py`.
 ##
-## The morning gather is genuinely a graph: four scans with no dependencies
+## The morning gather is genuinely a graph: five scans with no dependencies
 ## (one wave), one model call, one router, one file a human opens.
 ##
 ## TWO RULES, both load-bearing (ported with the file):
@@ -19,9 +19,11 @@
 ## Binders (the `buildBoundGraph` half): calendar reuses triage's `.ics`
 ## reader, memory opens its OWN short-lived connection per scan (Python's
 ## thread-ownership discipline, kept verbatim), the draft resolves inside
-## the outbox. GitHub stays stubbed as "unavailable" until its tool lands
-## (phase 5); web is wired to a real search (Tavily when keyed, DuckDuckGo
-## otherwise). A gather without live sources goes `quiet`, honestly.
+## the outbox. GitHub and GitLab are wired to their real read paths
+## when configured (the same gates as their chat tools) and honest
+## "unavailable" text otherwise; web is wired to a real search
+## (Tavily when keyed, DuckDuckGo otherwise). A gather without live
+## sources goes `quiet`, honestly.
 
 import std/json
 import std/os
@@ -32,6 +34,8 @@ import db_connector/db_sqlite
 
 import ./app
 import ./db
+import ./github
+import ./gitlab
 import ./graph/engine
 import ./graph/nodes
 import ./loop
@@ -49,6 +53,9 @@ open-source project. Below is everything gathered a moment ago.
 
 OPEN PULL REQUESTS AND ISSUES:
 {gh_text}
+
+MERGE REQUESTS AND ISSUES (GITLAB):
+{gl_text}
 
 WHAT THE WEB SAYS:
 {web_text}
@@ -68,10 +75,12 @@ You are DRAFTING A PROPOSAL for a human to act on. You have not done anything
 and cannot do anything — never write as if you have replied, merged, or sent.
 Be brief. If a section gathered nothing, say so in a few words and move on."""
 
-  scanBranches* = ["scan_github", "scan_web", "scan_calendar", "scan_memory"]
+  scanBranches* = ["scan_github", "scan_gitlab", "scan_web",
+  "scan_calendar", "scan_memory"]
 
 type
   GithubFn* = proc(): JsonNode {.closure.}
+  GlFn* = proc(): JsonNode {.closure.}
   WebFn* = proc(): string {.closure.}
   CalFn* = proc(): JsonNode {.closure.}
   MemFn* = proc(): string {.closure.}
@@ -83,6 +92,7 @@ proc scanKeys*(branch: string): seq[string] =
   ## reviewer checks by eye (the engine's collision raise is the backstop).
   case branch
   of "scan_github": @["gh_text", "gh_open_prs", "gh_open_issues"]
+  of "scan_gitlab": @["gl_text", "gl_mr_open", "gl_issue_open"]
   of "scan_web": @["web_text"]
   of "scan_calendar": @["cal_text", "cal_event_count"]
   of "scan_memory": @["mem_text"]
@@ -108,14 +118,23 @@ proc needsAction*(state: JsonNode): string =
   ## graph never writes.
   if state.jget("gh_open_prs").getInt(0) != 0 or
      state.jget("gh_open_issues").getInt(0) != 0 or
+     state.jget("gl_mr_open").getInt(0) != 0 or
+     state.jget("gl_issue_open").getInt(0) != 0 or
      state.jget("cal_event_count").getInt(0) != 0:
     "propose"
   else:
     "quiet"
 
+proc unavailableGitlab*(): GlFn =
+  ## No GitLab configured: honest text, zero counts.
+  result = proc(): JsonNode =
+    %*{"gl_text": "unavailable (gitlab not configured: set GITLAB_TOKEN " &
+      "and a project in the Connections panel)",
+       "gl_mr_open": 0, "gl_issue_open": 0}
+
 proc buildGatherGraph*(githubFn: GithubFn, webFn: WebFn, calendarFn: CalFn,
                        memoryFn: MemFn, synthFn: SynthFn,
-                       draftFn: DraftFn): Graph =
+                       draftFn: DraftFn, gitlabFn: GlFn = nil): Graph =
   ## Callables injected exactly as triage does it: evals script them,
   ## `gatherTopology` stubs them to draw the shape, `buildBoundGraph`
   ## binds the real ones.
@@ -124,6 +143,11 @@ proc buildGatherGraph*(githubFn: GithubFn, webFn: WebFn, calendarFn: CalFn,
     proc(s: JsonNode, n: Observer): JsonNode =
       safeScan(%*{"gh_text": "", "gh_open_prs": 0, "gh_open_issues": 0},
                githubFn), kind = "tool"))
+  g.addNode(newNode("scan_gitlab",
+    proc(s: JsonNode, n: Observer): JsonNode =
+      safeScan(%*{"gl_text": "", "gl_mr_open": 0, "gl_issue_open": 0},
+               (if gitlabFn.isNil: unavailableGitlab() else: gitlabFn)),
+    kind = "tool"))
   g.addNode(newNode("scan_web",
     proc(s: JsonNode, n: Observer): JsonNode =
       safeScan(%*{"web_text": ""},
@@ -144,7 +168,7 @@ proc buildGatherGraph*(githubFn: GithubFn, webFn: WebFn, calendarFn: CalFn,
       %*{"draft_path": draftFn(s)}, kind = "tool"))
   for scan in scanBranches:  # no deps between scans -> one wave
     g.addEdge(START, scan)
-    g.addEdge(scan, "synthesize")  # synthesize waits for all four
+    g.addEdge(scan, "synthesize")  # synthesize waits for every scan
   # The router lives on synthesize: it IS the barrier, so triage's
   # separate join node would be dead weight here.
   g.addRouter("synthesize", needsAction,
@@ -168,10 +192,75 @@ proc gatherTopology*(): JsonNode =
 # ---- binders: the pure workflow, wired to this machine -------------------
 
 proc unavailableGithub*(): GithubFn =
-  ## Until the GitHub tool lands (phase 5): honest text, zero counts.
+  ## The GitHub tool is not switched on: honest text, zero counts.
   result = proc(): JsonNode =
-    %*{"gh_text": "unavailable (github tool not yet ported)",
+    %*{"gh_text": "unavailable (github scan off: set WAKU_GH_TOOL=1)",
        "gh_open_prs": 0, "gh_open_issues": 0}
+
+proc ghListScan*(run: GhRunner, command, repo: string):
+    tuple[count: int, text: string] =
+  ## One `gh` list command as (count, formatted text): the same argv
+  ## validation and rendering the chat tool uses, plus the row count
+  ## the router reads. Every failure is honest text at count zero.
+  let (ok, argv, refusal) = ghArgv(command, 0, repo, 5)
+  if not ok:
+    return (0, "unavailable (" & refusal & ")")
+  let (ran, text) = run(argv)
+  if not ran:
+    return (0, "unavailable (" & text & ")")
+  var rows: JsonNode
+  try:
+    rows = parseJson(if text.len > 0: text else: "[]")
+  except JsonParsingError:
+    return (0, "unavailable (gh returned something that was not JSON)")
+  if rows.kind != JArray:
+    return (0, "unavailable (gh returned something that was not a list)")
+  (rows.len, ghFormat(rows))
+
+proc githubBinder*(repo: string, run: GhRunner = liveGhRun): GithubFn =
+  ## The real GitHub scan over the `gh` runner the chat tool shares.
+  result = proc(): JsonNode =
+    let (prs, prText) = ghListScan(run, "pr list", repo)
+    let (issues, issueText) = ghListScan(run, "issue list", repo)
+    %*{"gh_text": "Open pull requests:\n" & prText &
+        "\n\nOpen issues:\n" & issueText,
+       "gh_open_prs": prs, "gh_open_issues": issues}
+
+proc glListScan*(get: GitlabGetFn, baseUrl, token, command,
+    project: string): tuple[count: int, text: string] =
+  ## One GitLab list command as (count, formatted text), over the
+  ## same endpoint builder and transport as the chat tool. The token
+  ## rides the request only; it never reaches the returned text.
+  let (ok, path, refusal) = gitlabEndpoint(command, 0, project, 5)
+  if not ok:
+    return (0, "unavailable (" & refusal & ")")
+  let (reached, status, text) = get(normalizeUrl(baseUrl) & path, token)
+  if not reached:
+    return (0, "unavailable (gitlab unreachable: " &
+      text[0 ..< min(200, text.len)] & ")")
+  if status < 200 or status >= 300:
+    return (0, "unavailable (gitlab answered HTTP " & $status & ")")
+  var rows: JsonNode
+  try:
+    rows = parseJson(if text.len > 0: text else: "[]")
+  except JsonParsingError:
+    return (0, "unavailable (GitLab returned something that was not JSON)")
+  if rows.kind != JArray:
+    return (0, "unavailable (GitLab returned something that was not a list)")
+  let kind = if command.startsWith("mr"): "mr" else: "issue"
+  (rows.len, gitlabFormatList(rows, kind))
+
+proc gitlabBinder*(baseUrl, token, project: string,
+    get: GitlabGetFn = liveGitlabGet): GlFn =
+  ## The real GitLab scan for the one configured project — the same
+  ## scope the chat tool reads.
+  result = proc(): JsonNode =
+    let (mrs, mrText) = glListScan(get, baseUrl, token, "mr list", project)
+    let (issues, issueText) = glListScan(get, baseUrl, token,
+      "issue list", project)
+    %*{"gl_text": "Open merge requests:\n" & mrText &
+        "\n\nOpen issues:\n" & issueText,
+       "gl_mr_open": mrs, "gl_issue_open": issues}
 
 proc unavailableWeb*(): WebFn =
   ## Until web search lands (phase 5): honest text.
@@ -222,6 +311,7 @@ proc synthBinder*(client: LlmClient, model: string,
   result = proc(state: JsonNode): string =
     let prompt = formatTemplate(digestPrompt, %*{
       "gh_text": state.jget("gh_text").getStr(),
+      "gl_text": state.jget("gl_text").getStr(),
       "web_text": state.jget("web_text").getStr(),
       "cal_text": state.jget("cal_text").getStr(),
       "mem_text": state.jget("mem_text").getStr()})
@@ -266,9 +356,9 @@ proc buildBoundGraph*(w: Waku, writeDraft = true,
                       usage: ref JsonNode = nil,
                       model = "",
                       memoryText = ""): Graph =
-  ## Exactly one definition of what a gather may touch: reads (github —
-  ## stubbed, web — stubbed, calendar, memory), one toolless synthesis,
-  ## one outbox file. `writeDraft = false` is the headless worker: the
+  ## Exactly one definition of what a gather may touch: reads (github
+  ## and gitlab — real when configured, honest unavailable otherwise —
+  ## web, calendar, memory), one toolless synthesis, one outbox file. `writeDraft = false` is the headless worker: the
   ## outbox belongs to the orchestrator, so the graph returns the digest
   ## and files nothing. A `Waku` with no `db` binds no memory store for
   ## the same reason — the worker never opens `state.db`. `usage` is an
@@ -290,8 +380,18 @@ proc buildBoundGraph*(w: Waku, writeDraft = true,
   else:
     memoryFn = if w.db.isNil: unwiredMemory() else: memoryBinder(home)
   let draftFn: DraftFn = if writeDraft: draftBinder(home) else: noDraft()
+  # The git scans bind exactly when their chat tools would register:
+  # the ghTool flag for GitHub, a configured token for GitLab.
+  let boundGithub: GithubFn = if w.settings.ghTool:
+    githubBinder(w.settings.ghRepo) else: unavailableGithub()
+  let glToken = w.settings.gitlabToken.strip()
+  let boundGitlab: GlFn = if glToken.len > 0:
+    gitlabBinder(w.settings.gitlabUrl, glToken, w.settings.gitlabProject)
+  else:
+    unavailableGitlab()
   buildGatherGraph(
-    githubFn = unavailableGithub(),
+    githubFn = boundGithub,
+    gitlabFn = boundGitlab,
     webFn = webBinder(),
     calendarFn = calendarBinder(home),
     memoryFn = memoryFn,
@@ -335,7 +435,7 @@ proc runGather*(w: var Waku, observer: Observer = nil,
 proc gatherGraphTurn*(w: Waku): GraphTurn =
   ## Gather as a `Waku.graphTurn` seam: one message triggers the morning
   ## briefing. `userMessage` and `stream` are ignored — the digest prompt
-  ## is a fixed shape over the four scans. Returns `(false, _)` when no
+  ## is a fixed shape over the five scans. Returns `(false, _)` when no
   ## digest was produced, so `respond` fails open to the plain loop.
   result = proc(userMessage: string, notify: Observer,
                 stream: bool): tuple[answered: bool, res: LoopResult] =

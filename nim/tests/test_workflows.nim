@@ -293,10 +293,18 @@ suite "phase 4d gather workflow":
                           "cal_event_count": 0}) == "propose"
     assert needsAction(%*{"gh_open_prs": 0, "gh_open_issues": 0,
                           "cal_event_count": 2}) == "propose"
+    assert needsAction(%*{"gh_open_prs": 0, "gh_open_issues": 0,
+                          "cal_event_count": 0,
+                          "gl_mr_open": 1}) == "propose"
+    assert needsAction(%*{"gh_open_prs": 0, "gh_open_issues": 0,
+                          "cal_event_count": 0,
+                          "gl_issue_open": 2}) == "propose"
 
   test "every scan owns its key prefix":
     assert scanKeys("scan_github") ==
       @["gh_text", "gh_open_prs", "gh_open_issues"]
+    assert scanKeys("scan_gitlab") ==
+      @["gl_text", "gl_mr_open", "gl_issue_open"]
     assert scanKeys("scan_web") == @["web_text"]
     assert scanKeys("scan_calendar") == @["cal_text", "cal_event_count"]
     assert scanKeys("scan_memory") == @["mem_text"]
@@ -337,9 +345,9 @@ suite "phase 4d gather workflow":
     discard runGraph(g, state)
     assert state["draft_path"].getStr() == "/tmp/x.md"
 
-  test "topology has six nodes and no agent among them":
+  test "topology has seven nodes and no agent among them":
     let d = gatherTopology()
-    assert d["nodes"].len == 6
+    assert d["nodes"].len == 7
     for n in d["nodes"]:
       assert n["kind"].getStr() != "agent"  # rule 1: propose, never act
 
