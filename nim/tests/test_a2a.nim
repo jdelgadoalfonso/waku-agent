@@ -440,3 +440,124 @@ suite "a2a T6 server deadline":
       check not r.ran
       check r.status.startsWith("HTTP/1.1 400")
       check r.ms < 13000
+
+when defined(posix):
+  ## Unix-socket pins (S1, S5, S6): the same framing and `handleNext`
+  ## over AF_UNIX, a minted 0700 private dir, and cleanup on exit.
+  ## Paths come from the mint proc itself, under `$XDG_RUNTIME_DIR`
+  ## or the temp dir, and every pin removes what it minted.
+
+  type
+    UnixStub = object
+      path: string
+      token: string
+
+  proc serveUnixStub(cfg: UnixStub) {.thread.} =
+    ## One streaming request over a Unix listener, then exit. Unlike
+    ## `serveA2aUnix` this stub leaves the socket file behind: the
+    ## test's `removeMintedA2aSocket` defer is what cleans up.
+    var srv: A2aServer
+    try:
+      srv = newA2aServerUnix(cfg.path)
+    except OSError, ValueError:
+      return
+    defer: srv.listen.close()
+    var lastTask: JsonNode = nil
+    let turn: A2aTurnFn = stubTurn
+    discard handleNext(srv, cfg.token, graphBuilderCard("http://stub"), turn,
+      lastTask, 15000)
+
+  proc serveA2aUnixStub(cfg: UnixStub) {.thread.} =
+    ## The real `serveA2aUnix` loop: serves one turn, then its defer
+    ## unlinks the socket file on the way out.
+    let turn: A2aTurnFn = stubTurn
+    discard serveA2aUnix(cfg.path, cfg.token, graphBuilderCard("http://stub"),
+      turn, 15000)
+
+  proc socketPathExists(path: string): bool =
+    ## Existence for a socket file: `fileExists` is false for one
+    ## (it is not a regular file), so this is `getFileInfo`
+    ## succeeding on a special `pcFile`.
+    try:
+      let info = getFileInfo(path)
+      info.kind == pcFile and info.isSpecial
+    except OSError:
+      false
+
+  suite "a2a unix socket":
+    test "env consts name the unix gate and the socket path":
+      check a2aUnixEnv == "WAKU_A2A_UNIX"
+      check a2aSockEnv == "WAKU_A2A_SOCK"
+
+    test "a unix server binds at the minted path with no port":
+      let path = mintA2aSocketPath()
+      defer: removeMintedA2aSocket(path)
+      let srv = newA2aServerUnix(path)
+      defer: srv.listen.close()
+      check srv.sockPath == path
+      check srv.port == 0
+      check socketPathExists(path)
+
+    test "exchange over unix reads the SSE answer as child lines":
+      let path = mintA2aSocketPath()
+      defer: removeMintedA2aSocket(path)
+      var thread: Thread[UnixStub]
+      createThread(thread, serveUnixStub, UnixStub(path: path, token: "tok"))
+      let answer = a2aExchangeUnix(path, "tok",
+        a2aRequestBody("{\"turn_id\":\"t9\"}"), 15000)
+      joinThread(thread)
+      check answer.ok
+      check answer.lines.len == 2
+      check answer.lines[0]["type"].getStr() == "event"
+      check answer.lines[1]["type"].getStr() == "done"
+      check answer.lines[1]["payload"]["turn_id"].getStr() == "t9"
+
+    test "exchange over unix fails soft on a wrong token":
+      let path = mintA2aSocketPath()
+      defer: removeMintedA2aSocket(path)
+      var thread: Thread[UnixStub]
+      createThread(thread, serveUnixStub, UnixStub(path: path, token: "tok"))
+      let answer = a2aExchangeUnix(path, "guess",
+        a2aRequestBody("{\"turn_id\":\"t9\"}"), 15000)
+      joinThread(thread)
+      check not answer.ok
+      check answer.lines.len == 0
+
+    test "minted paths live in a fresh 0700 dir and cleanup removes both":
+      let first = mintA2aSocketPath()
+      let second = mintA2aSocketPath()
+      defer: removeMintedA2aSocket(first)
+      defer: removeMintedA2aSocket(second)
+      check first != second
+      check first.len < 100
+      check dirExists(parentDir(first))
+      check getFilePermissions(parentDir(first)) ==
+        {fpUserRead, fpUserWrite, fpUserExec}
+      writeFile(first, "")
+      removeMintedA2aSocket(first)
+      check not fileExists(first)
+      check not dirExists(parentDir(first))
+      # A second cleanup of what is already gone must not raise.
+      removeMintedA2aSocket(first)
+
+    test "exchange to a missing socket fails soft within the deadline":
+      let path = mintA2aSocketPath()
+      removeMintedA2aSocket(path)
+      let t0 = getMonoTime()
+      let answer = a2aExchangeUnix(path, "tok", "{}", 300)
+      let ms = (getMonoTime() - t0).inMilliseconds
+      check not answer.ok
+      check answer.err == "a2a connect failed"
+      check ms < 5000
+
+    test "serveA2aUnix unlinks its socket file on the way out":
+      let path = mintA2aSocketPath()
+      defer: removeMintedA2aSocket(path)
+      var thread: Thread[UnixStub]
+      createThread(thread, serveA2aUnixStub,
+        UnixStub(path: path, token: "tok"))
+      let answer = a2aExchangeUnix(path, "tok",
+        a2aRequestBody("{\"turn_id\":\"t7\"}"), 15000)
+      joinThread(thread)
+      check answer.ok
+      check not socketPathExists(path)

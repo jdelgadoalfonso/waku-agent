@@ -20,6 +20,9 @@
 import std/[json, monotimes, nativesockets, net, os, strutils,
   sysrand, times]
 
+when defined(posix):
+  import std/posix
+
 import ./delegation
 import ./wire
 
@@ -36,6 +39,12 @@ const
     ## The ephemeral loopback port the parent reserved for this spawn.
   a2aTokenEnv* = "WAKU_A2A_TOKEN"
     ## The one-shot bearer token the parent minted for this spawn.
+  a2aUnixEnv* = "WAKU_A2A_UNIX"
+    ## Gate for the Unix-socket transport, on top of `a2aHttpEnv`.
+    ## Off keeps loopback TCP byte for byte.
+  a2aSockEnv* = "WAKU_A2A_SOCK"
+    ## The minted AF_UNIX path the parent hands the child in its env:
+    ## a filesystem path in a private dir, never an abstract socket.
   a2aDeadlineEnv* = "WAKU_A2A_DEADLINE_MS"
     ## How long the child serves before giving up, always under the
     ## parent's own deadline so the parent still owns the kill.
@@ -60,6 +69,9 @@ type
   A2aServer* = object
     listen*: Socket
     port*: int
+    sockPath*: string
+      ## The AF_UNIX path when bound over a Unix socket; `""` on the
+      ## loopback TCP path, which keeps working unchanged.
   A2aExchangeFn* = proc(port: int, token, body: string, timeoutMs: int):
       tuple[ok: bool, lines: seq[JsonNode], err: string] {.closure.}
     ## One A2A request/response over loopback HTTP: tests inject a
@@ -135,17 +147,66 @@ proc graphBuilderCard*(url: string): JsonNode =
       "description": "Draft a skill graph manifest and validate it " &
         "without compiling."}]}
 
+proc randomHex(byteCount: int): string =
+  ## `byteCount` OS-random bytes as lowercase hex: the one entropy
+  ## spelling the token and the socket-directory suffix share.
+  const hexDigits = "0123456789abcdef"
+  let raw = urandom(byteCount)
+  result = newStringOfCap(raw.len * 2)
+  for b in raw:
+    result.add(hexDigits[int(b) shr 4])
+    result.add(hexDigits[int(b) and 0x0f])
+
 proc mintA2aToken*(): string =
   ## 32 random bytes as lowercase hex: unguessable on loopback, minted
   ## per spawn, never stored and never logged. Raises `OSError` when
   ## the OS entropy source is unavailable, and the caller then keeps
   ## the stdio path instead of running with a weak token.
-  const hexDigits = "0123456789abcdef"
-  let raw = urandom(32)
-  result = newStringOfCap(raw.len * 2)
-  for b in raw:
-    result.add(hexDigits[int(b) shr 4])
-    result.add(hexDigits[int(b) and 0x0f])
+  randomHex(32)
+
+proc mintA2aSocketPath*(): string =
+  ## A fresh `<base>/waku-a2a-<rand>/s.sock`: `base` is
+  ## `$XDG_RUNTIME_DIR` when set, else the temp dir. The private dir
+  ## is created mode 0700 (the `mkdir` mode is umask-masked, so a
+  ## `chmod` pins it) and the random suffix is OS entropy, so a
+  ## collision retries instead of sharing a directory. Raises
+  ## `OSError` on failure: the supervisor then fails open to stdio.
+  when defined(posix):
+    let runtime = getEnv("XDG_RUNTIME_DIR")
+    let root = if runtime.len > 0: runtime else: getTempDir()
+    for _ in 0 ..< 100:
+      let dir = root / ("waku-a2a-" & randomHex(8))
+      if posix.mkdir(dir.cstring, 0o700) == 0:
+        if posix.chmod(dir.cstring, 0o700) != 0:
+          let err = osLastError()
+          try: removeDir(dir)
+          except OSError: discard
+          raiseOSError(err)
+        return dir / "s.sock"
+      let err = osLastError()
+      if err != OSErrorCode(EEXIST):
+        raiseOSError(err)
+    raise newException(OSError,
+      "a2a: could not mint a private socket directory under " & root)
+  else:
+    raise newException(OSError,
+      "a2a unix sockets are unavailable on this platform")
+
+proc removeMintedA2aSocket*(path: string) =
+  ## Best-effort cleanup of a minted socket: the socket file, then
+  ## its private dir if it is empty now. Never raises: cleanup runs
+  ## on every exit path, including the ones that already failed.
+  try:
+    removeFile(path)
+  except CatchableError:
+    discard
+  let dir = parentDir(path)
+  if dir.len == 0:
+    return
+  try:
+    removeDir(dir)
+  except CatchableError:
+    discard
 
 proc tokenEqual*(a, b: string): bool =
   ## Constant-time compare, the `hmac.compare_digest` port this repo
@@ -177,6 +238,37 @@ proc newA2aServer*(host = "127.0.0.1", port = 0): A2aServer =
   result.listen.bindAddr(Port(port), host)
   result.listen.listen()
   result.port = int(result.listen.getLocalAddr()[1])
+
+proc newUnixStreamSocket(): Socket =
+  ## `socket(AF_UNIX, SOCK_STREAM, 0)` as a `net.Socket`. The raw
+  ## call is needed: every `newSocket` overload either defaults the
+  ## protocol to IPPROTO_TCP, which the kernel refuses on AF_UNIX
+  ## (EPROTONOSUPPORT), or range-checks a cint protocol against the
+  ## TCP `Protocol` enum, which has no 0. The fd overload then wraps
+  ## it with the AF_UNIX domain `accept` inherits.
+  when defined(posix):
+    let fd = posix.socket(posix.AF_UNIX, posix.SOCK_STREAM, 0)
+    if cast[cint](fd) < 0:
+      raiseOSError(osLastError())
+    newSocket(fd, cast[Domain](posix.AF_UNIX))
+  else:
+    raise newException(OSError,
+      "a2a unix sockets are unavailable on this platform")
+
+proc newA2aServerUnix*(path: string): A2aServer =
+  ## Bind and listen on the AF_UNIX socket at `path`, the stream the
+  ## same `handleNext` then serves. Raises `OSError` like
+  ## `newA2aServer` (and `ValueError` when `path` outgrows the
+  ## `sockaddr_un` limit): the caller fails open.
+  when defined(posix):
+    result.listen = newUnixStreamSocket()
+    result.listen.bindUnix(path)
+    result.listen.listen()
+    result.sockPath = path
+    result.port = 0
+  else:
+    raise newException(OSError,
+      "a2a unix sockets are unavailable on this platform")
 
 proc a2aSseFrame*(kind: string, ev: JsonNode): string =
   ## One SSE frame: `data: {"kind": kind, ...ev}\n\n`, the dashboard's
@@ -418,6 +510,21 @@ proc handleNext*(srv: A2aServer, token: string, card: JsonNode,
     except OSError: discard
     return (served: true, terminal: false)
 
+proc serveA2aBound(srv: A2aServer, token: string, card: JsonNode,
+    turn: A2aTurnFn, deadlineMs: int): tuple[bound, terminal: bool] =
+  ## Serve on an already-bound listener until one turn-bearing
+  ## request is answered or the deadline expires. Shared by the TCP
+  ## and Unix entrypoints so neither loop can drift from the other.
+  var lastTask: JsonNode = nil
+  let deadline = getMonoTime() + initDuration(milliseconds = deadlineMs)
+  while true:
+    let left = (deadline - getMonoTime()).inMilliseconds.int
+    if left <= 0:
+      return (bound: true, terminal: false)
+    let step = handleNext(srv, token, card, turn, lastTask, left)
+    if step.terminal:
+      return (bound: true, terminal: true)
+
 proc serveA2a*(port: int, token: string, card: JsonNode, turn: A2aTurnFn,
     deadlineMs = a2aDefaultDeadlineMs): tuple[bound, terminal: bool] =
   ## Bind and serve until one turn-bearing request is answered or the
@@ -430,15 +537,30 @@ proc serveA2a*(port: int, token: string, card: JsonNode, turn: A2aTurnFn,
   except OSError:
     return (bound: false, terminal: false)
   defer: srv.listen.close()
-  var lastTask: JsonNode = nil
-  let deadline = getMonoTime() + initDuration(milliseconds = deadlineMs)
-  while true:
-    let left = (deadline - getMonoTime()).inMilliseconds.int
-    if left <= 0:
-      return (bound: true, terminal: false)
-    let step = handleNext(srv, token, card, turn, lastTask, left)
-    if step.terminal:
-      return (bound: true, terminal: true)
+  serveA2aBound(srv, token, card, turn, deadlineMs)
+
+proc serveA2aUnix*(path: string, token: string, card: JsonNode,
+    turn: A2aTurnFn,
+    deadlineMs = a2aDefaultDeadlineMs): tuple[bound, terminal: bool] =
+  ## Bind `path` and serve like `serveA2a`, then unlink the socket
+  ## file on the way out: `bindUnix` never removes a stale file, so
+  ## the child is the one that never leaves its socket behind.
+  ## `bound: false` means the bind failed (or this build has no Unix
+  ## sockets): the caller keeps its phase-1 stdio path.
+  when defined(posix):
+    var srv: A2aServer
+    try:
+      srv = newA2aServerUnix(path)
+    except OSError, ValueError:
+      return (bound: false, terminal: false)
+    defer:
+      try: srv.listen.close()
+      except OSError: discard
+      try: removeFile(path)
+      except OSError: discard
+    serveA2aBound(srv, token, card, turn, deadlineMs)
+  else:
+    (bound: false, terminal: false)
 
 proc a2aRequestBody*(parcelText: string): string =
   ## The JSON-RPC `message/stream` request the parent posts: the same
@@ -519,31 +641,15 @@ proc readLineUntil*(client: Socket, deadline: MonoTime):
       return (ok: false, capped: false, line: "")
     buf.add(chunk)
 
-proc a2aExchange*(port: int, token, body: string, timeoutMs: int):
+proc a2aExchangeConnected(client: Socket, token, body: string,
+    deadline: MonoTime):
     tuple[ok: bool, lines: seq[JsonNode], err: string] =
-  ## POST one JSON-RPC request and read the SSE answer as child lines.
-  ## `ok` only when a terminal child line (`done`/`error`) arrived: every
-  ## failure is soft, so the caller falls back or fails open.
-  let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
-  var client: Socket
-  var connected = false
-  while not connected and getMonoTime() < deadline:
-    try:
-      client = newSocket()
-      client.connect("127.0.0.1", Port(port))
-      connected = true
-    except OSError:
-      # Socket creation included: fd exhaustion must cost deadline
-      # retries, never reach the caller as a raise.
-      # A socket that was never created (nil on the first attempt)
-      # has nothing to close.
-      if not client.isNil:
-        try: client.close()
-        except OSError: discard
-      sleep(50)
-  if not connected:
-    return (ok: false, lines: @[], err: "a2a connect failed")
-  defer: client.close()
+  ## The post-connect half of one exchange: POST the request and
+  ## read the SSE answer as child lines, bounded by `deadline`.
+  ## `ok` only when a terminal child line (`done`/`error`) arrived:
+  ## every failure is soft, so the caller falls back or fails open.
+  ## The caller owns `client` (its close) and the deadline; TCP and
+  ## Unix share this half so the framing cannot drift between them.
   let request = "POST " & a2aRpcPath & " HTTP/1.1\r\nHost: 127.0.0.1\r\n" &
     "Authorization: Bearer " & token & "\r\nAccept: text/event-stream" &
     "\r\nContent-Type: application/json\r\nContent-Length: " & $body.len &
@@ -586,3 +692,65 @@ proc a2aExchange*(port: int, token, body: string, timeoutMs: int):
     return (ok: false, lines: lines,
       err: "a2a stream ended without a terminal line")
   (ok: true, lines: lines, err: "")
+
+proc a2aExchange*(port: int, token, body: string, timeoutMs: int):
+    tuple[ok: bool, lines: seq[JsonNode], err: string] =
+  ## POST one JSON-RPC request over loopback TCP and read the SSE
+  ## answer as child lines; see `a2aExchangeConnected` for the exchange
+  ## itself. The connect retries until `timeoutMs` because the child
+  ## may still be binding when the parent first tries.
+  let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+  var client: Socket
+  var connected = false
+  while not connected and getMonoTime() < deadline:
+    try:
+      client = newSocket()
+      client.connect("127.0.0.1", Port(port))
+      connected = true
+    except OSError:
+      # Socket creation included: fd exhaustion must cost deadline
+      # retries, never reach the caller as a raise.
+      # A socket that was never created (nil on the first attempt)
+      # has nothing to close.
+      if not client.isNil:
+        try: client.close()
+        except OSError: discard
+      sleep(50)
+  if not connected:
+    return (ok: false, lines: @[], err: "a2a connect failed")
+  defer: client.close()
+  a2aExchangeConnected(client, token, body, deadline)
+
+proc a2aExchangeUnix*(path, token, body: string, timeoutMs: int):
+    tuple[ok: bool, lines: seq[JsonNode], err: string] =
+  ## POST one JSON-RPC request over the AF_UNIX socket at `path`;
+  ## the connect-retry mirror of `a2aExchange` (a path past the
+  ## `sockaddr_un` limit, a missing socket file and a taken socket
+  ## all cost deadline retries, never a raise), then the same
+  ## post-connect exchange. On a build without Unix sockets it is a
+  ## soft `ok: false`, like a connect that never succeeded.
+  when defined(posix):
+    let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    var client: Socket
+    var connected = false
+    while not connected and getMonoTime() < deadline:
+      try:
+        client = newUnixStreamSocket()
+        client.connectUnix(path)
+        connected = true
+      except OSError, ValueError:
+        # Socket creation included, and `ValueError` is the library
+        # refusing an over-long path: both must cost deadline
+        # retries, never reach the caller as a raise. A socket that
+        # was never created (nil on the first attempt) has nothing
+        # to close.
+        if not client.isNil:
+          try: client.close()
+          except OSError: discard
+        sleep(50)
+    if not connected:
+      return (ok: false, lines: @[], err: "a2a connect failed")
+    defer: client.close()
+    a2aExchangeConnected(client, token, body, deadline)
+  else:
+    (ok: false, lines: @[], err: "a2a connect failed")
