@@ -46,6 +46,9 @@ const
     ## Most headers read before the request is refused.
   a2aMaxBodyBytes* = 262144
     ## Largest accepted body, far above any parcel: a cap, not a budget.
+  a2aClientMaxLineBytes* = 262144
+    ## Longest line (status, header or SSE frame) the client reads,
+    ## same scale as the largest request body: a cap, not a budget.
 
 type
   A2aEmit* = proc(kind: string, ev: JsonNode) {.closure.}
@@ -239,12 +242,14 @@ proc sendSseHead(client: Socket) =
   client.send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" &
     "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
 
-proc readHttpRequest(client: Socket, deadline: MonoTime):
-    tuple[ok: bool, req: A2aHttpRequest] =
-  ## One HTTP/1.1 request bounded by `deadline`: capped lines, capped
-  ## header count, and a capped body read byte-wise. Over a cap, past
-  ## the deadline, or malformed is not a request — answered before any
-  ## bearer check, so a stalling peer cannot pin the server past it.
+proc readHttpHead(client: Socket, deadline: MonoTime):
+    tuple[ok: bool, req: A2aHttpRequest, contentLen: int] =
+  ## The request line and headers, bounded by `deadline`: capped lines
+  ## and a capped header count. The head alone decides the card route,
+  ## the RPC route and the bearer check in `handleNext`; the body is
+  ## read afterwards, only for an authenticated RPC request, so an
+  ## unauthenticated peer cannot make the server buffer up to the body
+  ## cap before being refused.
   let start = readLineBounded(client, deadline)
   if not start.ok:
     return
@@ -253,7 +258,6 @@ proc readHttpRequest(client: Socket, deadline: MonoTime):
     return
   result.req.meth = parts[0].toUpperAscii()
   result.req.path = parts[1]
-  var contentLen = 0
   var headers = 0
   while true:
     let got = readLineBounded(client, deadline)
@@ -273,13 +277,19 @@ proc readHttpRequest(client: Socket, deadline: MonoTime):
     of "authorization":
       result.req.auth = value
     of "content-length":
-      try: contentLen = parseInt(value)
-      except ValueError: contentLen = 0
+      try: result.contentLen = parseInt(value)
+      except ValueError: result.contentLen = 0
     else:
       discard
+  result.ok = true
+
+proc readHttpBody(client: Socket, deadline: MonoTime, contentLen: int):
+    tuple[ok: bool, body: string] =
+  ## The declared body, capped and deadline-bound like the head. An
+  ## out-of-range `Content-Length` is refused before a byte is read.
   if contentLen < 0 or contentLen > a2aMaxBodyBytes:
     return
-  while result.req.body.len < contentLen:
+  while result.body.len < contentLen:
     let left = (deadline - getMonoTime()).inMilliseconds.int
     if left <= 0:
       return
@@ -290,7 +300,7 @@ proc readHttpRequest(client: Socket, deadline: MonoTime):
       return
     if chunk.len == 0:
       return
-    result.req.body.add(chunk)
+    result.body.add(chunk)
   result.ok = true
 
 proc handleNext*(srv: A2aServer, token: string, card: JsonNode,
@@ -310,12 +320,12 @@ proc handleNext*(srv: A2aServer, token: string, card: JsonNode,
     return (served: false, terminal: false)
   defer: client.close()
   let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
-  let read = readHttpRequest(client, deadline)
-  if not read.ok:
+  let head = readHttpHead(client, deadline)
+  if not head.ok:
     try: sendHttp(client, "400 Bad Request", "application/json", "{}")
     except OSError: discard
     return (served: true, terminal: false)
-  let req = read.req
+  let req = head.req
   if req.meth == "GET" and req.path == a2aCardPath:
     try: sendHttp(client, "200 OK", "application/json", $card)
     except OSError: discard
@@ -328,9 +338,14 @@ proc handleNext*(srv: A2aServer, token: string, card: JsonNode,
     try: sendHttp(client, "401 Unauthorized", "application/json", "{}")
     except OSError: discard
     return (served: true, terminal: false)
+  let bodyRead = readHttpBody(client, deadline, head.contentLen)
+  if not bodyRead.ok:
+    try: sendHttp(client, "400 Bad Request", "application/json", "{}")
+    except OSError: discard
+    return (served: true, terminal: false)
   var request: JsonNode
   try:
-    request = parseJson(req.body)
+    request = parseJson(bodyRead.body)
   except JsonParsingError:
     request = nil
   if request.isNil or request.kind != JObject:
@@ -467,34 +482,41 @@ proc sendBounded*(client: Socket, data: string, deadline: MonoTime): bool =
   true
 
 proc readLineUntil*(client: Socket, deadline: MonoTime):
-    tuple[ok: bool, line: string] =
-  ## One line bounded by the exchange deadline: wait readable in slices
-  ## and consume only what arrived, so a peer that stalls mid-line or
-  ## goes silent costs the deadline instead of a hang. A clean EOF ends
-  ## the wait at once instead of spinning on empty reads. Bytes are
-  ## consumed one at a time: Nim's buffered `recv(size)` waits for the
-  ## full `size`, so a chunked read would hang on a short line the peer
-  ## keeps open.
+    tuple[ok, capped: bool, line: string] =
+  ## One line bounded by the exchange deadline and by
+  ## `a2aClientMaxLineBytes`: wait readable in slices and consume only
+  ## what arrived, so a peer that stalls mid-line or goes silent costs
+  ## the deadline instead of a hang, and a peer that floods without a
+  ## newline is refused at the cap instead of growing `buf` until the
+  ## deadline. `capped` distinguishes the two; every caller fails soft
+  ## either way. A clean EOF ends the wait at once instead of spinning
+  ## on empty reads. Bytes are consumed one at a time: Nim's buffered
+  ## `recv(size)` waits for the full `size`, so a chunked read would
+  ## hang on a short line the peer keeps open.
   var buf = ""
   while true:
     let nl = buf.find('\n')
     if nl >= 0:
+      if nl > a2aClientMaxLineBytes:
+        return (ok: false, capped: true, line: "")
       var line = buf[0 ..< nl]
       if line.endsWith("\r"):
         line = line[0 .. ^2]
-      return (ok: true, line: line)
+      return (ok: true, capped: false, line: line)
+    if buf.len > a2aClientMaxLineBytes:
+      return (ok: false, capped: true, line: "")
     let left = (deadline - getMonoTime()).inMilliseconds.int
     if left <= 0 or not readyRead(client, left):
-      return (ok: false, line: "")
+      return (ok: false, capped: false, line: "")
     var chunk = ""
     try:
       # One byte: the buffered socket serves it from its internal
       # buffer without waiting for more, and EOF still reads as empty.
       chunk = client.recv(1)
     except OSError:
-      return (ok: false, line: "")
+      return (ok: false, capped: false, line: "")
     if chunk.len == 0:
-      return (ok: false, line: "")
+      return (ok: false, capped: false, line: "")
     buf.add(chunk)
 
 proc a2aExchange*(port: int, token, body: string, timeoutMs: int):
@@ -506,12 +528,18 @@ proc a2aExchange*(port: int, token, body: string, timeoutMs: int):
   var client: Socket
   var connected = false
   while not connected and getMonoTime() < deadline:
-    client = newSocket()
     try:
+      client = newSocket()
       client.connect("127.0.0.1", Port(port))
       connected = true
     except OSError:
-      client.close()
+      # Socket creation included: fd exhaustion must cost deadline
+      # retries, never reach the caller as a raise.
+      # A socket that was never created (nil on the first attempt)
+      # has nothing to close.
+      if not client.isNil:
+        try: client.close()
+        except OSError: discard
       sleep(50)
   if not connected:
     return (ok: false, lines: @[], err: "a2a connect failed")
@@ -523,17 +551,24 @@ proc a2aExchange*(port: int, token, body: string, timeoutMs: int):
   if not sendBounded(client, request, deadline):
     return (ok: false, lines: @[], err: "a2a send failed: deadline " &
       "exceeded or socket closed")
+  const capErr = "a2a line exceeded the client cap"
   let head = readLineUntil(client, deadline)
+  if head.capped:
+    return (ok: false, lines: @[], err: capErr)
   if not head.ok or not head.line.startsWith("HTTP/1.1 200"):
     return (ok: false, lines: @[], err: "a2a status: " & head.line)
   while true:
     let header = readLineUntil(client, deadline)
+    if header.capped:
+      return (ok: false, lines: @[], err: capErr)
     if not header.ok or header.line.strip().len == 0:
       break
   var lines: seq[JsonNode] = @[]
   var terminal = false
   while not terminal:
     let got = readLineUntil(client, deadline)
+    if got.capped:
+      return (ok: false, lines: lines, err: capErr)
     if not got.ok:
       break
     let line = got.line.strip()

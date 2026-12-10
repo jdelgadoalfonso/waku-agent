@@ -172,7 +172,14 @@ proc makeA2aWorkerRunner*(exchange: A2aExchangeFn = nil,
     let totalSec = max(1, timeoutSec)
     let startedAt = getMonoTime()
     writeWorkerInput(started.p, stdinText)
-    let answer = ex(port, token, a2aRequestBody(stdinText), totalSec * 1000)
+    var answer: tuple[ok: bool, lines: seq[JsonNode], err: string]
+    try:
+      answer = ex(port, token, a2aRequestBody(stdinText), totalSec * 1000)
+    except OSError:
+      # A socket that cannot even be created (fd exhaustion) must land
+      # on the same stdio fallback as a refused exchange, never raise
+      # out of the runner. The err text is fixed: nothing peer-chosen.
+      answer = (ok: false, lines: @[], err: "a2a socket failed")
     if answer.ok:
       # The child exits right after answering; a short grace covers it.
       discard waitWorker(started.p, 5)
@@ -188,8 +195,14 @@ proc makeA2aWorkerRunner*(exchange: A2aExchangeFn = nil,
     let waited = waitWorker(started.p, max(1, totalSec - elapsed))
     let output = readWorkerOutput(started.p)
     if output.stdout.strip().len > 0:
+      # Fixed marker only: `answer.err` may carry peer-chosen text and
+      # is never echoed onto the child's stderr.
+      var errText = output.stderr
+      if errText.len > 0 and not errText.endsWith("\n"):
+        errText.add("\n")
+      errText.add("a2a fallback to stdio\n")
       return (res: ProcResult(timedOut: waited.timedOut, code: waited.code,
-        stdout: output.stdout, stderr: output.stderr), pid: started.pid)
+        stdout: output.stdout, stderr: errText), pid: started.pid)
     (res: ProcResult(timedOut: waited.timedOut, code: waited.code,
       stdout: output.stdout, stderr: "a2a exchange failed: " & answer.err),
       pid: started.pid)

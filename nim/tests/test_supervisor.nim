@@ -187,3 +187,37 @@ suite "a2a T6 parent runner":
     check answer.res.code == 0
     check answer.res.stdout.len == 0
     check "a2a exchange failed" in answer.res.stderr
+
+  test "an exchange that raises OSError still reads the child stdio answer":
+    putEnv(a2aHttpEnv, "1")
+    defer: delEnv(a2aHttpEnv)
+    let exchange: A2aExchangeFn = proc(port: int, token, body: string,
+        timeoutMs: int): tuple[ok: bool, lines: seq[JsonNode],
+        err: string] =
+      raise newException(OSError, "socket gone")
+    let runner = makeA2aWorkerRunner(exchange = exchange,
+      reservePort = proc(): int = 45681,
+      mintToken = proc(): string = "tok")
+    let answer = runner(@["sh", "-c",
+      "cat >/dev/null; printf '{\"type\":\"done\",\"payload\":{\"reply\":\"stdio\"}}\n'",
+      "graph-builder:demo"], "{}", 5)
+    check answer.res.code == 0
+    check "stdio" in answer.res.stdout
+
+  test "a failed exchange that reads stdio marks the fallback on stderr":
+    putEnv(a2aHttpEnv, "1")
+    defer: delEnv(a2aHttpEnv)
+    let exchange: A2aExchangeFn = proc(port: int, token, body: string,
+        timeoutMs: int): tuple[ok: bool, lines: seq[JsonNode],
+        err: string] =
+      (ok: false, lines: @[], err: "peer-junk-xyz")
+    let runner = makeA2aWorkerRunner(exchange = exchange,
+      reservePort = proc(): int = 45682,
+      mintToken = proc(): string = "tok")
+    let answer = runner(@["sh", "-c",
+      "cat >/dev/null; printf '{\"type\":\"done\",\"payload\":{\"reply\":\"stdio\"}}\n'",
+      "graph-builder:demo"], "{}", 5)
+    check answer.res.code == 0
+    check "stdio" in answer.res.stdout
+    check "a2a fallback to stdio" in answer.res.stderr
+    check "peer-junk-xyz" notin answer.res.stderr

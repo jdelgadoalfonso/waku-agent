@@ -4,7 +4,8 @@
 ## blocking client (`a2aExchange`) runs against a stub served by a helper
 ## thread, the dashboard/http test precedent. No external network.
 
-import std/[json, monotimes, nativesockets, net, strutils, times, unittest]
+import std/[json, monotimes, nativesockets, net, os, strutils, times,
+  unittest]
 
 import ../src/a2a
 import ../src/delegation
@@ -202,6 +203,33 @@ proc serveExchangeStub(cfg: ExchangeStub) {.thread.} =
   discard handleNext(srv, cfg.token, graphBuilderCard("http://stub"), turn,
     lastTask, 15000)
 
+proc floodStub(cfg: ExchangeStub) {.thread.} =
+  ## Peer that floods bytes with no newline until the client goes away:
+  ## the endpoint of the client-cap pin in the deadline suite.
+  var srv = newSocket()
+  try:
+    srv.setSockOpt(OptReuseAddr, true)
+    srv.bindAddr(Port(cfg.port), "127.0.0.1")
+    srv.listen()
+  except OSError:
+    return
+  defer: srv.close()
+  var peer: Socket
+  try:
+    srv.accept(peer)
+  except OSError:
+    return
+  defer: peer.close()
+  let blob = "A".repeat(8192)
+  try:
+    while true:
+      let sent = send(peer.getFd(), unsafeAddr blob[0], blob.len.cint,
+        0.cint)
+      if sent <= 0:
+        break
+  except OSError:
+    discard
+
 suite "a2a T6 client exchange":
   test "exchange reads the SSE answer as child lines":
     const stubPort = 18089
@@ -272,6 +300,29 @@ suite "a2a T6 client deadline":
     client.close()
     peer.close()
     server.close()
+
+  test "a peer flooding without a newline is capped, well before the deadline":
+    const stubPort = 18094
+    var thread: Thread[ExchangeStub]
+    createThread(thread, floodStub, ExchangeStub(port: stubPort, token: ""))
+    var client = newSocket()
+    var connected = false
+    for i in 1 .. 200:
+      try:
+        client.connect("127.0.0.1", Port(stubPort))
+        connected = true
+        break
+      except OSError:
+        sleep(50)
+    doAssert connected
+    let t0 = getMonoTime()
+    let dl = t0 + initDuration(milliseconds = 20000)
+    let answer = readLineUntil(client, dl)
+    let ms = (getMonoTime() - t0).inMilliseconds
+    check not answer.ok
+    check ms < 12000
+    client.close()
+    joinThread(thread)
 
   test "a clean EOF ends the wait at once":
     var server = newSocket()
@@ -362,12 +413,25 @@ suite "a2a T6 server deadline":
     check r.ms >= 300
     check r.ms < 3000
 
+  test "an unauthenticated chunk is refused on the head, before its body":
+    # The declared body is never sent: only the head decides. On the old
+    # path the server waited out the deadline reading it, then answered
+    # 400; the bearer check now precedes any body read.
+    let r = driveBlob("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n" &
+      "Content-Length: 262144\r\n\r\n", 6000)
+    check r.served
+    check not r.terminal
+    check not r.ran
+    check r.status.startsWith("HTTP/1.1 401")
+    check r.ms < 3000
+
   test "oversized inputs are refused bounded":
     var flood = "POST / HTTP/1.1\r\n"
     for i in 1 .. 100:
       flood.add("X-Filler-" & $i & ": abcdef\r\n")
     flood.add("\r\n")
     for blob in ["POST / HTTP/1.1\r\nHost: x\r\n" &
+        "Authorization: Bearer secret\r\n" &
         "Content-Length: 99999999\r\n\r\n",
         flood, "A".repeat(a2aMaxLineBytes + 1024)]:
       let r = driveBlob(blob, 10000)
