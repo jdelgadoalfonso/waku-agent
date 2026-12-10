@@ -19,6 +19,7 @@ import std/unittest
 
 import db_connector/db_sqlite
 
+import ../src/a2a
 import ../src/cli
 import ../src/client
 import ../src/config
@@ -552,3 +553,76 @@ suite "slice 9 headless worker":
     assert not fileExists(home / "state.db")
     restoreEnv(saved)
     removeDir(home)
+
+proc a2aSocketExists(path: string): bool =
+  ## Existence for a socket file: `fileExists` is false for one (it is
+  ## not a regular file), so this is `getFileInfo` on a special file.
+  try:
+    let info = getFileInfo(path)
+    info.kind == pcFile and info.isSpecial
+  except OSError:
+    false
+
+suite "T2 graph-builder a2a entrypoint":
+  # `serveGraphBuilderA2a` is exported for these pins. The gate and
+  # bind paths below never invoke its turn closure (no client
+  # connects), so a zero `Waku` suffices and no model is called. The
+  # two successful binds run to the 1000 ms deadline the entrypoint
+  # accepts as its minimum; that second is the cost of the pin.
+
+  test "a unix socket with no port still binds and serves":
+    let saved = scrubEnv([a2aPortEnv, a2aTokenEnv, a2aDeadlineEnv,
+      a2aSockEnv])
+    let path = mintA2aSocketPath()
+    defer: removeMintedA2aSocket(path)
+    putEnv(a2aSockEnv, path)
+    putEnv(a2aTokenEnv, "tok")
+    putEnv(a2aDeadlineEnv, "1000")
+    var w: Waku
+    let served = serveGraphBuilderA2a(w, "graph-builder:test-skill")
+    check served.bound
+    check not served.terminal
+    # `serveA2aUnix` unlinked its socket file on the way out.
+    check not a2aSocketExists(path)
+    restoreEnv(saved)
+
+  test "an empty token refuses unix before anything is served":
+    let saved = scrubEnv([a2aPortEnv, a2aTokenEnv, a2aDeadlineEnv,
+      a2aSockEnv])
+    let path = mintA2aSocketPath()
+    defer: removeMintedA2aSocket(path)
+    putEnv(a2aSockEnv, path)
+    putEnv(a2aDeadlineEnv, "1000")
+    var w: Waku
+    let served = serveGraphBuilderA2a(w, "graph-builder:test-skill")
+    check not served.bound
+    check not served.terminal
+    check not a2aSocketExists(path)
+    restoreEnv(saved)
+
+  test "a unix bind failure falls back even with a usable port":
+    let saved = scrubEnv([a2aPortEnv, a2aTokenEnv, a2aDeadlineEnv,
+      a2aSockEnv])
+    let home = freshHome("waku-cli-a2a-unix-bindfail")
+    putEnv(a2aSockEnv, home / "missing" / "s.sock")
+    putEnv(a2aTokenEnv, "tok")
+    putEnv(a2aPortEnv, $reserveLoopbackPort())
+    putEnv(a2aDeadlineEnv, "1000")
+    var w: Waku
+    let served = serveGraphBuilderA2a(w, "graph-builder:test-skill")
+    check not served.bound
+    check not served.terminal
+    restoreEnv(saved)
+    removeDir(home)
+
+  test "tcp still binds when no socket path is set":
+    let saved = scrubEnv([a2aPortEnv, a2aTokenEnv, a2aDeadlineEnv,
+      a2aSockEnv])
+    putEnv(a2aPortEnv, $reserveLoopbackPort())
+    putEnv(a2aTokenEnv, "tok")
+    putEnv(a2aDeadlineEnv, "1000")
+    var w: Waku
+    let served = serveGraphBuilderA2a(w, "graph-builder:test-skill")
+    check served.bound
+    check not served.terminal
+    restoreEnv(saved)

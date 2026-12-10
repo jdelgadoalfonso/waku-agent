@@ -790,12 +790,16 @@ proc graphBuilderValidate(graph: JsonNode): JsonNode =
   except CatchableError as exc:
     %*{"ok": false, "errors": [exc.msg]}
 
-proc serveGraphBuilderA2a(w: Waku, expectedAgent: string): tuple[bound, terminal: bool] =
+proc serveGraphBuilderA2a*(w: Waku, expectedAgent: string): tuple[bound, terminal: bool] =
   ## T6: the phase-2 HTTP surface for the graph-builder clone. The
   ## parent reserved the loopback port and minted the one-shot token;
   ## this binds them, serves the card and one token-guarded JSON-RPC
   ## endpoint, and streams the turn as SSE. A bind failure answers
   ## `bound: false` so the caller keeps the phase-1 stdio path.
+  ## When `WAKU_A2A_SOCK` names a socket path the same surface binds
+  ## that AF_UNIX path instead of the loopback port; the token gate
+  ## is common to both transports and a Unix bind failure answers
+  ## `bound: false` exactly like a TCP one.
   ##
   ## T7: `expectedAgent` is the `--agent` this binary was spawned with.
   ## A parcel for another slug is refused before any model call, so a
@@ -806,7 +810,8 @@ proc serveGraphBuilderA2a(w: Waku, expectedAgent: string): tuple[bound, terminal
   except ValueError:
     port = 0
   let token = getEnv(a2aTokenEnv)
-  if port <= 0 or token.len == 0:
+  let sockPath = getEnv(a2aSockEnv)
+  if token.len == 0 or (sockPath.len == 0 and port <= 0):
     return (bound: false, terminal: false)
   var deadlineMs = a2aDefaultDeadlineMs
   try:
@@ -815,7 +820,8 @@ proc serveGraphBuilderA2a(w: Waku, expectedAgent: string): tuple[bound, terminal
       deadlineMs = asked
   except ValueError:
     discard
-  let card = graphBuilderCard("http://127.0.0.1:" & $port)
+  let card = graphBuilderCard(if sockPath.len > 0: "unix://" & sockPath
+                              else: "http://127.0.0.1:" & $port)
   let turn: A2aTurnFn = proc(task: JsonNode,
       emit: A2aEmit): JsonNode {.closure.} =
     ## One A2A turn is the same worker turn: the request's parcel is the
@@ -843,7 +849,10 @@ proc serveGraphBuilderA2a(w: Waku, expectedAgent: string): tuple[bound, terminal
     for line in lines:
       emit(line.jget("type").getStr(), line)
     a2aTaskFromLines(task.jget("turn_id").getStr(), lines)
-  serveA2a(port, token, card, turn, deadlineMs)
+  if sockPath.len > 0:
+    serveA2aUnix(sockPath, token, card, turn, deadlineMs)
+  else:
+    serveA2a(port, token, card, turn, deadlineMs)
 
 proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
   ## `waku --role worker --agent <name>`: the child half of the
