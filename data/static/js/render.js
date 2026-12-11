@@ -434,6 +434,26 @@ const historicalCard = m => uiCard(`
   ${msgCopy(m.reply)}
   <div class="r">${renderMarkdown(m.reply)}</div>`, {cls: "reply"});
 
+// The DOM anchor a #chat/<session>/<turn_id> deep link scrolls to
+// (main.js): derived from the turn id sanitized to the id alphabet —
+// turn ids are t_<hex> in practice, but the raw id never lands in an
+// attribute unexamined. Empty when nothing usable remains, and then
+// the card draws unwrapped, exactly as a card with no id does today.
+function chatTurnAnchorId(turnId){
+  const clean = String(turnId || "").replace(/[^A-Za-z0-9_-]/g, "");
+  return clean ? "chat-turn-" + clean : "";
+}
+// One completed card, wrapped in its anchor when the item carries a
+// turn_id — keyed the same way waterfallLink keys the forward door
+// (top-level turn_id, receipt fallback). Pending/streaming and
+// historical cards are never wrapped: a wanted turn still running has
+// no completed card (and no turn_id) yet, so a deep link to it simply
+// has nothing to scroll to.
+const wrapCompletedTurn = (m, html) => {
+  const id = chatTurnAnchorId(m.turn_id || (m.receipt || {}).turn_id || "");
+  return id ? `<div id="${id}">${html}</div>` : html;
+};
+
 function renderChatLog(){
   if (!CHAT.length)
     return `<div class="empty" style="padding:calc(var(--spacing) * 1.5) calc(var(--spacing) * 0.5)">${
@@ -444,7 +464,7 @@ function renderChatLog(){
       ? `<div class="bubble">${esc(m.text)}</div>`
       : m.pending ? streamingCard(m)
       : m.historical ? historicalCard(m)
-      : chatTurnCard(m)).join("");
+      : wrapCompletedTurn(m, chatTurnCard(m))).join("");
 }
 
 function syncChatLogs(){

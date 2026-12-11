@@ -230,9 +230,16 @@ function obsTurnHead(t, key){
       + uiButton("show", {level: "tertiary", size: "sm", onclick: `obsJump('${key}',${e.phase === "loop" ? e.loop : 0},${e.step},true)`}))).join("");
   const graph = t.graph ? `graph ${esc(t.graph.workflow)}: ${t.graph.path.map(esc).join(" &rarr; ")}${t.graph.ms != null ? " · " + secs(t.graph.ms) : ""} · ` : "";
   const where = t.turn_id ? `turn <code>${esc(t.turn_id)}</code> · ` : "older trace: no turn id or tool durations; times are measured between lines · ";
+  // The return door (main.js parses #chat/<session>/<turn_id>): both
+  // halves must be present — a session without a turn cannot name one
+  // card — and the embed surface has no chat route to open. Old traces
+  // (session_id null) draw nothing: an honest absence.
+  const chatLink = (t.session_id && t.turn_id && !document.body.classList.contains("embed"))
+    ? uiLink("View in chat", "#chat/" + encodeURIComponent(t.session_id) + "/" + encodeURIComponent(t.turn_id))
+    : "";
   const tools = t.loops ? `<span class="wf-tools">${uiButton("Open all", {level: "tertiary", size: "sm", onclick: `obsAllLoops('${key}',${t.loops},true)`})}${
     uiButton("Close all", {level: "tertiary", size: "sm", onclick: `obsAllLoops('${key}',${t.loops},false)`})}</span>` : "";
-  return story + obsTurnBadges(t, key) + errors + `<div class="wf-meta"><span class="meta">${graph}${where}${obsWhen(t.ts)}</span>${tools}</div>`;
+  return story + obsTurnBadges(t, key) + errors + `<div class="wf-meta"><span class="meta">${graph}${where}${obsWhen(t.ts)}${chatLink ? " · " + chatLink : ""}</span>${tools}</div>`;
 }
 // ---------- Per agent (lot 3 T3.4): one row per worker the trace names,
 // from the payload's `agents` — turns it ran, what its own events cost, and

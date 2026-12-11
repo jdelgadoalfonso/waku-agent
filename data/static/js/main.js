@@ -21,6 +21,49 @@ const TITLES = {chat:"Chat & watch",
                 "compare/memory":"Memory race — one brain, five places to put facts",
                 settings:"Behaviour — how a turn runs",
                 database:"Database — everything Waku stores (state.db)"};
+// --- the chat deep route: #chat/<session>/<turn_id> ----------------------
+// The waterfall head's "View in chat" link lands here (observe.js).
+// render() reads only view/sub from the hash and drops the rest — the
+// obsHashTurn precedent — so the two extra segments are read from the
+// raw hash here, in the dashboard's own bootstrap: embed.js stands in
+// for this file there, so the route is inert on the embed surface by
+// construction. Opening is SWITCH mode (openConversation, like the
+// Gateway inbox — spec Log L4): the dashboard agent moves to that
+// thread, then the one card scrolls into centre. Consumed exactly
+// once per session+turn: chatWantDone/chatWantRunning keep the 5s
+// poll's renders from re-switching or re-scrolling while the hash
+// still names the turn; a different id is a new jump, and plain
+// navigation without #chat clears the stash (and the done key, so
+// returning to the same link jumps again). A thread that never lands
+// (an unknown session switches to an empty one server-side) simply
+// has no card to scroll to.
+let chatWant = null, chatWantDone = "", chatWantRunning = "";
+function chatHashWant(){
+  const seg = (location.hash || "").slice(1).split("/");
+  if (seg[0] !== "chat" || !seg[1] || !seg[2]) return null;
+  const dec = s => { try { return decodeURIComponent(s); } catch(e){ return s; } };
+  const session = dec(seg[1]), turn = dec(seg[2]);
+  if (!session || !turn) return null;
+  return {session, turn, key: JSON.stringify([session, turn])};
+}
+async function consumeChatWant(){
+  const want = chatHashWant();
+  if (!want){ chatWant = null; chatWantDone = ""; chatWantRunning = ""; return; }
+  chatWant = want;
+  if (chatWantDone === want.key || chatWantRunning === want.key) return;
+  chatWantRunning = want.key;
+  chatWantDone = want.key;
+  try { await openConversation(want.session); }
+  catch(e){ /* the thread never landed; there is no card to scroll to */ }
+  finally { if (chatWantRunning === want.key) chatWantRunning = ""; }
+  const id = chatTurnAnchorId(want.turn);
+  if (!id) return;
+  setTimeout(() => {
+    if ((chatHashWant() || {}).key !== want.key) return;
+    const el = document.getElementById(id);
+    if (el) el.scrollIntoView({block: "center"});
+  }, 0);
+}
 function render(){
   if (!D) return;
   let [hashView, subRaw] = (location.hash||"#overview").slice(1).split("/");
@@ -54,6 +97,7 @@ function render(){
     return;
   }
   document.body.classList.remove("first-run");
+  consumeChatWant();   // a #chat/<session>/<turn_id> deep link, once (above)
   const view = VIEWS[v] ? v : "overview";
   const subChanged = sub !== activeSub || view !== activeView;
   // Two nav rows can share a view, so a row that names a sub only lights up
