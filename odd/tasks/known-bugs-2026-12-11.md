@@ -121,3 +121,49 @@ Ordered by proposed fix sequence; prioritise with the user first.
   bodies beyond the old 1000-rune excerpt.
 - Committed in slices 1e59152 (producers) and c5e2a39 (judge) with
   the content block; independent verification PASS.
+
+## UX residuals batch (B8-B12) — fix plan chosen 2026-12-11
+
+- B8: LoopResult gains turnId (set in respond from the meta snapshot,
+  receipt-independent); donePayload precedence gains it before the
+  receipt fallback. Live card always links; reopen unchanged.
+- B9: observability plain navigation (no hash segment 3) also clears
+  OBS.wantDone, mirroring main.js chatWantDone clearing.
+- B10: consumeChatWant verifies the session exists in the dock's
+  conversation list before switching; unknown session shows a
+  one-line notice and does not move the agent.
+- B11: buildTurn total = receipt total + counted delegated usd
+  (agent/cost spans after precedence zeroing) when a receipt exists.
+- B12: gather scan_web ok=false for the "No results" answer form as
+  well as the failure prefix; failure excerpts stay absent.
+
+## Fixed in this pass (UX residuals B8-B12)
+
+- B8 fixed: LoopResult.turnId stamped in respond from the tracer
+  snapshot (same value as meta.turn_id) and donePayload precedence
+  gains it between live tracer and receipt — the live card links
+  even when buildReceipt raises.
+- B9 fixed (two layers): VIEWS.observability plain-nav clearing plus
+  main.js clearObsWantIfPlain() on every render whose hash does not
+  name an observability turn — a verifier catch: cross-page plain
+  navigation previously left wantDone set and suppressed re-jumps.
+- B10 fixed: consumeChatWant verifies the session against the dock
+  menu's D.sessions via pure chatSessionKnown() before switching;
+  unknown sessions leave the agent put and show a one-line notice
+  (chatNotice, consumed once at the top of the chat log).
+- B11 fixed: buildTurn receipt total = receipt total_usd + counted
+  delegated usd (agent/cost spans after precedence zeroing).
+- B12 fixed: scan_web ok=false for both search.nim no-results forms
+  ("No results found", "No results —") as well as the failure prefix;
+  failures still carry no excerpt.
+- Evidence: RED→GREEN pins per item; first verifier round FAILed
+  only V2/B9 cross-page retention — fixed in main.js and re-verified
+  PASS; full make nim-test exit 0 (2420 OK); binary rebuilt.
+  Pending: user's restart visual pass and commit on explicit request
+  (proposed slices: turnId backend, receipt total, scan_web ok,
+  deep-link guards, docs).
+
+- Committed at the user's request ('commitea') in four slices:
+  3273c49 (B8 turnId), 2afebd1 (B11 receipt total), 93b7a37 (B12
+  scan_web ok), 940a178 (B9+B10 deep-link guards), then this docs
+  commit. Tree clean; no push. Remaining open: B7 only.
