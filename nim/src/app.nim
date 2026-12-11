@@ -49,7 +49,9 @@ import std/times
 
 import db_connector/db_sqlite
 
+import ./aggregate
 import ./brain
+import ./observe
 import ./config
 import ./episodes
 import ./factstore
@@ -364,6 +366,19 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
   # (this extends the capture, it does not replace it). `copy` because the
   # observer chain keeps handing the same nodes around.
   var turnEvents: seq[tuple[kind: string, ev: JsonNode]] = @[]
+  # The delegations this turn made, kept raw for `doneAgents` at meta
+  # time: the card a reopened thread draws needs the same agents the
+  # live stream showed, and `doneAgents` is the one builder both use.
+  var delegations: seq[JsonNode] = @[]
+  var completions: seq[JsonNode] = @[]
+  var agentCosts: seq[JsonNode] = @[]
+  var failedAgents: seq[string] = @[]
+  # Pricing snapshot for agent costs: a `var Waku` cannot be captured by
+  # the closure below, and the raw child cost carries tokens, not
+  # dollars — the live stream prices it in the dashboard observer, the
+  # meta prices it here, both through `llmCost`.
+  let turnProvider = w.settings.provider
+  let turnModel = w.settings.model
   proc capture(kind: string, ev: JsonNode) =
     if kind == "llm" or kind == "tool" or kind == "consolidation" or
         kind == "report":
@@ -376,6 +391,26 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
                                    "reason": ev.jget("reason")}
     elif kind == "triage":
       captured["triage_reason"] = ev.jget("reason")
+    elif kind == "delegation":
+      delegations.add(copy(ev))
+    elif kind == "worker_done":
+      completions.add(copy(ev))
+    elif kind == "worker_error":
+      completions.add(copy(ev))
+      failedAgents.add(ev.jget("agent").getStr())
+    elif kind == "delegation_error":
+      failedAgents.add(ev.jget("agent").getStr())
+    elif kind == "cost":
+      let agentName = ev.jget("agent").getStr()
+      if agentName.len > 0:
+        var priced = copy(ev)
+        var costModel = ev.jget("model").getStr()
+        if costModel.len == 0:
+          costModel = turnModel
+        let usage = if ev.jget("usage").kind == JObject:
+          ev.jget("usage") else: ev
+        priced["cost_usd"] = %llmCost(turnProvider, costModel, usage)
+        agentCosts.add(priced)
     elif kind == "graph_end":
       captured["graph_path"] = copy(ev.jget("path"))
   let notify = compose(observer, w.tracer.tracerEvent(), capture)
@@ -447,10 +482,13 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
     "graph": (if captured.hasKey("graph_route"):
       %*{"workflow": "triage",
          "route": (if quick: %"quick" else: %"full"),
+         "target": captured.jget("graph_route").jget("target"),
          "reason": (if captured.hasKey("triage_reason"):
                         captured["triage_reason"] else: %""),
          "path": captured.jget("graph_path")}
     else: newJNull()),
+    "agents": doneAgents(delegations, completions, agentCosts,
+                         failedAgents),
     "iterations": res.iterations,
     "latency_ms": int((getMonoTime() - t0).inMilliseconds),
     "tools": metaTools,

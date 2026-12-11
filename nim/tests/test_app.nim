@@ -321,6 +321,56 @@ suite "phase 4c graph door":
     db.close()
     removeDir(home)
 
+  test "a delegated turn persists its target and agents in meta":
+    # The reopened thread must draw the same card it saw live: the raw
+    # route target next to quick/full, and one agents row per delegation
+    # (agent/route/reason/path/cost, completion cost winning over cost).
+    let home = freshHome("waku-app-delegated")
+    let db = connectDb(home)
+    let script = Script(items: @[textResp("unused")])
+    var w = newWaku(testSettings(home, graphWorkflows = true),
+                    scriptedClient(script), db,
+      graphTurn = proc(msg: string, n: Observer,
+                       s: bool): tuple[answered: bool,
+                                       res: LoopResult] =
+        n("route", %*{"target": "delegate_agent", "reason": "brief"})
+        n("triage", %*{"route": "brief",
+                        "reason": "morning briefing request"})
+        n("delegation", %*{"workflow": "brief", "router": "triage",
+                            "target": "brief", "trace_id": "tr1",
+                            "turn_id": "t1",
+                            "reason": "morning briefing request"})
+        n("worker_done", %*{"agent": "brief", "turn_id": "t1",
+                             "path": ["brief", "reply"],
+                             "cost_usd": 0.5})
+        n("cost", %*{"agent": "brief", "turn_id": "t1",
+                      "cost_usd": 0.25})
+        # A second delegation whose only dollar trail is the raw token
+        # cost: the meta must price it (llmCost) like the live stream.
+        n("delegation", %*{"workflow": "gather", "router": "triage",
+                            "target": "gather", "trace_id": "tr1",
+                            "turn_id": "t1",
+                            "reason": "scan overnight sources"})
+        n("cost", %*{"agent": "gather", "turn_id": "t1",
+                      "usage": {"in": 1000000, "out": 0}})
+        (true, LoopResult(reply: "brief!", toolCalls: @[], iterations: 1)))
+    assert w.respond("hi").reply == "brief!"
+    assert script.seen.len == 0
+    let meta = chatMeta(db)
+    assert meta["graph"]["route"].getStr() == "full"
+    assert meta["graph"]["target"].getStr() == "delegate_agent"
+    assert meta["graph"]["reason"].getStr() == "morning briefing request"
+    assert meta["agents"].len == 2
+    assert meta["agents"][0]["agent"].getStr() == "brief"
+    assert meta["agents"][0]["route"].getStr() == "brief"
+    assert meta["agents"][0]["reason"].getStr() == "morning briefing request"
+    assert meta["agents"][0]["path"][1].getStr() == "reply"
+    assert meta["agents"][0]["cost"].getFloat() == 0.5
+    assert meta["agents"][1]["agent"].getStr() == "gather"
+    assert meta["agents"][1]["cost"].getFloat() > 0.0
+    db.close()
+    removeDir(home)
+
   test "a graph failure falls open to the plain loop":
     let home = freshHome("waku-app-failopen")
     let db = connectDb(home)

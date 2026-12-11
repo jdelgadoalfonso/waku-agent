@@ -70,6 +70,25 @@ suite "phase 3d run_loop":
     assert res.reply == "Voy a revisar tu calendario.\n\n" &
       "Aquí tienes tu briefing, Jose."
 
+  test "leaked begin/end tool-call dialect never reaches the reply":
+    # Live 2026-12-11: the same no-tools brief worker, another dialect —
+    # angle-tag pairs without slashes (section/call/argument begin/end)
+    # around a raw `list_events:0` call. The envelope names end in
+    # `_begin`, so the exact-name strip cannot see them; the pair pass
+    # removes the whole section, outermost first.
+    let leaked = "Voy a revisar tu calendario de esta semana.\n" &
+      "<tool_calls_section_begin>\n<tool_call_begin>\nlist_events:0\n" &
+      "<tool_call_argument_begin>\ntime_min:2026-12-07T00:00:00Z\n" &
+      "<tool_call_argument_end>\ntime_max:2026-12-13T23:59:59Z\n" &
+      "<tool_call_argument_end>\n<tool_call_end>\n" &
+      "<tool_calls_section_end>\nAquí tienes tu briefing, Jose."
+    let script = Script(items: @[textResp(leaked)])
+    var messages = @[%*{"role": "user", "content": "brief me"}]
+    let res = runLoop(scriptedClient(script), "m", "sys", messages,
+                      echoRegistry())
+    assert res.reply == "Voy a revisar tu calendario de esta semana.\n\n" &
+      "Aquí tienes tu briefing, Jose."
+
   test "tool turn executes and feeds results back":
     let script = Script(items: @[toolResp("t1", "echo", %*{"text": "x"}), textResp("done")])
     var messages = @[%*{"role": "user", "content": "go"}]

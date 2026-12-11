@@ -58,7 +58,31 @@ proc stripLeakedToolMarkup*(s: string): string =
   ## nested invoke/parameter children vanish with their parent; then
   ## orphan openers and closers. Only the envelope tags are touched:
   ## ordinary XML in an answer survives.
+  ##
+  ## Second dialect (live 2026-12-11, same worker): angle-tag pairs
+  ## without slashes — `<tool_calls_section_begin>` …
+  ## `<tool_call_argument_end>` — whose names end in `_begin`, so the
+  ## exact-name pass below cannot see them. Those pairs go first,
+  ## outermost (section, call, argument) to innermost, before the
+  ## slash-tagged envelopes.
   result = s
+  for base in ["tool_calls_section", "tool_call", "tool_call_argument"]:
+    while true:
+      let openIdx = findTagOpen(result, base & "_begin")
+      if openIdx < 0:
+        break
+      let closeTag = "<" & base & "_end>"
+      let closeIdx = result.find(closeTag, openIdx)
+      if closeIdx >= 0:
+        result = result[0 ..< openIdx] &
+          result[closeIdx + closeTag.len .. ^1]
+      else:
+        let gt = result.find(">", openIdx)
+        if gt < 0:
+          break
+        let suffix = if gt + 1 < result.len: result[gt + 1 .. ^1] else: ""
+        result = result[0 ..< openIdx] & suffix
+    result = result.replace("<" & base & "_end>", "")
   for tag in ["atem:function_calls", "tool_calls", "tool_call", "invoke",
       "parameter"]:
     while true:
