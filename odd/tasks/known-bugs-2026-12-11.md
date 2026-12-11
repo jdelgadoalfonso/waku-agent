@@ -167,3 +167,44 @@ Ordered by proposed fix sequence; prioritise with the user first.
   3273c49 (B8 turnId), 2afebd1 (B11 receipt total), 93b7a37 (B12
   scan_web ok), 940a178 (B9+B10 deep-link guards), then this docs
   commit. Tree clean; no push. Remaining open: B7 only.
+
+## Fixed in this pass (B7 — idle recompute, 2026-12-11)
+
+- B7 fixed: trace events are cached per file keyed by (size, write
+  stamp) in `observability.cachedTraceEvents` (append-only
+  producers make size exact); `dashboard.readTraceEvents` delegates
+  to it, so one `/api/data` poll parses each changed file once
+  instead of three times, and idle polls only stat. `ledgerRows`
+  caches its parse the same way (one entry; a payload parsed
+  `usage.jsonl` five-plus times). `buildTurns` output is cached
+  keyed by home + provider/model/servers + the trace stamp —
+  rebuilding every turn's steps/checks was ~1.5s of the ~2s warm
+  observability payload on the live home. Test seams:
+  `clearTraceCache`/`clearLedgerCache`, counters `traceParseCount`,
+  `ledgerParseCount`, `buildTurnsCount`.
+- Evidence: RED→GREEN pins (test_observability read-events cache
+  and built-turns reuse; test_dashboard repeated-poll parse count).
+  Independent verifier PASS V1-V5 after two FAIL→fix rounds on the
+  stamp race: the trace stamp is sampled before reading events and
+  re-checked at store time, so a mid-poll gateway append can no
+  longer bind stale built turns to the new stamp. Full
+  `make nim-test` exit 0 (2423 OK); binary rebuilt.
+  Bench on a copy of the live home (18 trace files, 2384 events):
+  cold readEvents 42ms → warm 0.2ms/call; observability payload
+  warm 1.94s/call → 0.16s/call; statusPayload warm 57ms/poll with
+  zero trace parses after the first poll.
+- Residuals (declared, non-blocking): `turnSection` still rebuilds
+  its turn dicts per poll (~38ms of the 57ms on the live home);
+  summary/spend derivation is ~100ms of a warm payload;
+  `events_since` (the WS-down 450ms path) still parses today's
+  file per poll; a skill-file edit or newly learned price rides
+  stale in built turns until the next trace write (display facts).
+- Live-verified at the user's restart (~9 min monitor): idle CPU
+  ceiling 0.5% (the 5s polls only), RSS pinned ~57MB — pre-fix was
+  9-17% bursts every 15-45s with RSS oscillating 37-57MB; one
+  13.5% sample at a turn completion (single rebuild after cache
+  invalidation), then flat again.
+- Committed at the user's request ('commitea'): ee6bb80 (B7
+  caches), e4b2e16 (parallel `nimble test` compiles, same session's
+  side fix: ~10 min -> 3m38s, 2423 OK), then this docs commit.
+  No push. Remaining open: none from this list.
