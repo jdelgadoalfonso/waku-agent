@@ -57,6 +57,7 @@ import ./experimental
 import ./gather
 import ./gateway
 import ./github
+import ./gmail
 import ./graph/hostfns
 import ./graph/inventory
 import ./graph/plugins
@@ -83,6 +84,7 @@ import ./wire
 import ./worker_brief
 import ./worker_gather
 import ./worker_graph_builder
+import ./workertools
 import ./workers
 
 proc declaredVersion(manifest: string): string {.noSideEffect.} =
@@ -876,7 +878,10 @@ proc gatherWorkerState*(w: var Waku, model, memoryText: string): JsonNode =
   if toolEvents.len > 0:
     result["tool_events"] = %toolEvents
 
-proc briefWorkerState*(w: var Waku, model, memoryText: string): JsonNode =
+proc briefWorkerState*(w: var Waku, model, memoryText: string,
+    searchFetch: SearchFetchFn = liveSearchFetch,
+    gmailFetch: GmailHttpFn = liveGmailFetch,
+    gmailNow: GmailClockFn = liveGmailNow): JsonNode =
   ## One brief worker turn as state (T3): the loop run of
   ## `runBriefHeadless` (`brief.nim`) under a collecting observer, so
   ## the loop's own llm usage sums into `state["usage"]` — only when
@@ -889,12 +894,24 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string): JsonNode =
   ## This mirrors `runBriefHeadless`'s setup (model override, memory
   ## snapshot) with the observer added; keep the two in step. The CLI
   ## brief files its reply to the outbox, this one books its spend.
+  ##
+  ## worker-live-tools T3: the worker binds the read-only subset
+  ## (`buildWorkerTools`, gmail gated on this app's `settings.gmail`)
+  ## as its tools before responding — here only: `buildWorkerApp`
+  ## still builds no registry, the gather path is untouched (the
+  ## plugin path binds the same subset in its own worker scope),
+  ## and the CLI brief keeps the full registry via `buildCliApp`.
+  ## The subset holds no db or store tool, so the single-writer rule
+  ## holds; a gmail token refresh may rewrite the worker home's
+  ## token file, the risk the user accepted in Log L5.
   if model.len > 0:
     w.settings.model = model
   if memoryText.strip().len > 0:
     let snapshot = memoryText
     w.session.retrieve = proc(msg: string, notify: Observer): string =
       snapshot
+  w.tools = buildWorkerTools(w.settings.home, w.settings.gmail,
+    searchFetch, gmailFetch, gmailNow)
   var totalIn, totalOut = 0
   var sawLlm = false
   var toolEvents: seq[JsonNode] = @[]
@@ -991,7 +1008,7 @@ proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
                           else: w.settings.model
       pluginRun = pluginTaskRunner(w.settings.home,
         role.agent[pluginGraphPrefix.len .. ^1], taskLine,
-        overrideModel, memoryText, w.client)
+        overrideModel, memoryText, w.client, w.settings.gmail)
     if isGraphBuilder:
       # The same-binary graph-builder: one model draft, then the
       # dry-run validator/generator over it. Both closures stay here so

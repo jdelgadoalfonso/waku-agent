@@ -23,13 +23,15 @@ import std/os
 import std/strutils
 
 import ./delegation
+import ./gmail
 import ./graph/engine
 import ./graph/hostfns
 import ./graph/plugins
 import ./loop
-import ./tools
+import ./search
 import ./wire
 import ./worker_gather
+import ./workertools
 
 type
   PluginFailed* = object of CatchableError
@@ -125,7 +127,11 @@ proc runPluginWorker*(agent: string, task: JsonNode,
     %*{"reply": reply, "draft_path": draft}))
 
 proc pluginRunHeadless*(home, pluginName, message, model,
-    memoryText: string, client: LlmClient): JsonNode =
+    memoryText: string, client: LlmClient,
+    gmailEnabled: bool = false,
+    searchFetch: SearchFetchFn = liveSearchFetch,
+    gmailFetch: GmailHttpFn = liveGmailFetch,
+    gmailNow: GmailClockFn = liveGmailNow): JsonNode =
   ## One headless plugin turn (T2): load the plugin from the worker
   ## home, refuse ineligible manifests, run the manifest graph with a
   ## local host scope, and answer the final state. Raises on load
@@ -135,17 +141,31 @@ proc pluginRunHeadless*(home, pluginName, message, model,
   ## The local scope serves `llm` with the worker's own client (the
   ## task's effective model is the scope default), reads the run's
   ## own snapshot for `stateKeys`, and answers `plugin_log` on the
-  ## run observer. `tool` and `fetch` are refused twice: the
-  ## eligibility gate keeps such manifests out, and `allowed` would
-  ## deny an undeclared call at runtime anyway.
+  ## run observer.
+  ##
+  ## worker-live-tools T3: `tool`/`fetch` manifests are eligible
+  ## (Log L5) and the scope binds the read-only worker subset
+  ## (`buildWorkerTools`: search/fetch, plus the gmail read pair
+  ## when `gmailEnabled` — the caller's `settings.gmail`, threaded
+  ## by `pluginTaskRunner` from the entrypoint that loaded
+  ## settings; the default false is the safe gate for callers that
+  ## load none). The per-node `allowed` check in hostfns still
+  ## refuses a call the node did not declare, and the subset —
+  ## never the parent's full registry — is what an eligible call
+  ## executes against. The in-process graph path (`run_graph`)
+  ## keeps its full registry; this binds only the worker scope.
   ##
   ## T3: the collect also records the engine's `node_end` steps
   ## (sanitized {node, ms, error}) and any `tool` event (sanitized
   ## {tool, duration_ms, ok}) into the returned state — and onto a
   ## `PluginFailed` when the run raises after recording some, so the
-  ## pure runner can emit them ahead of the error line.
+  ## pure runner can emit them ahead of the error line. Since the
+  ## widening, hostfns itself emits those tool events (timed, from
+  ## the executed call) on this same observer.
   let path = pluginDir(home) / pluginName & ".so"
-  let table = newHostTable(client, ToolRegistry(), model)
+  let table = newHostTable(client,
+    buildWorkerTools(home, gmailEnabled, searchFetch, gmailFetch,
+      gmailNow), model)
   let plugin = loadPlugin(path, addr table[])
   if not pluginWorkerEligible(plugin.nodes):
     raise newException(CatchableError,
@@ -172,8 +192,8 @@ proc pluginRunHeadless*(home, pluginName, message, model,
       # `keys` and `workflow` never enter the state.
       steps.add(sanitizeNodeStep(ev))
     elif kind == "tool":
-      # No eligible manifest emits tool events today (the gate refuses
-      # tool needs); recorded sanitized if one ever passes through.
+      # hostfns emits one sanitized event per executed tool/fetch
+      # call (T3 widening); recorded sanitized like every event.
       toolEvents.add(sanitizeToolEvent(ev))
   try:
     discard runGraph(buildPluginGraph(plugin, plugin.nodes, handle),
@@ -213,14 +233,23 @@ proc pluginRunHeadless*(home, pluginName, message, model,
     result["logs"] = %logs
 
 proc pluginTaskRunner*(home, pluginName, taskLine, model,
-    memoryText: string, client: LlmClient): PluginFn =
+    memoryText: string, client: LlmClient,
+    gmailEnabled: bool = false,
+    searchFetch: SearchFetchFn = liveSearchFetch,
+    gmailFetch: GmailHttpFn = liveGmailFetch,
+    gmailNow: GmailClockFn = liveGmailNow): PluginFn =
   ## The `runWorkerCmd` closure as a testable unit: it parses the raw
   ## stdin line, reads the user text from the wire `task` field (not a
   ## `message` key — the triage state key with the same smell), and runs
   ## the plugin headless. An unreadable line raises here, and the caller
   ## maps it to one `error` child line like any failing run.
+  ## `gmailEnabled` and the fetch seams ride through to the headless
+  ## run unchanged (`runWorkerCmd` passes its loaded
+  ## `settings.gmail`; the defaults keep other callers' behaviour
+  ## bounded to search/fetch with the live adapters).
   let line = taskLine
   result = proc(): JsonNode {.closure.} =
     let task = parseJson(line.strip())
     pluginRunHeadless(home, pluginName, taskMessage(task), model,
-      memoryText, client)
+      memoryText, client, gmailEnabled, searchFetch, gmailFetch,
+      gmailNow)

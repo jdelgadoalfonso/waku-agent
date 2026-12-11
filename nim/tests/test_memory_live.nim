@@ -671,9 +671,11 @@ suite "S15 a compiled skill answers the turn":
     assert lines[0]["reason"].getStr() == turn.reason
     removeDir(home)
 
-  test "an ineligible manifest falls back, and the turn survives it":
-    # A real `.so` whose manifest needs a parent-side tool: the worker
-    # gate refuses it and `pluginRunHeadless` raises. S15b's other half.
+  test "a tool-needs manifest now runs and falls back honestly":
+    # A real `.so` whose manifest needs a tool: worker-live-tools T3
+    # widened eligibility, so it runs in the worker and its own
+    # ok:false answer falls back. S15b's other half (was: refused at
+    # the gate before running anything).
     let home = freshHome("waku-s15-ineligible")
     install(home, "toolhungry", "fixture_plugin_toolneeds.nim")
     writeSkill(home, "toolhungry", "fetch data needing tools", "Fetch it.")
@@ -682,7 +684,7 @@ suite "S15 a compiled skill answers the turn":
       notify = proc(kind: string, ev: JsonNode) {.closure.} =
         lines.add(ev))
     assert not turn.answered
-    assert "not eligible" in turn.reason, turn.reason
+    assert "answered nothing" in turn.reason, turn.reason
     assert lines.len == 1
     assert lines[0]["skill"].getStr() == "toolhungry"
     assert lines[0]["mode"].getStr() == "text"
@@ -867,10 +869,9 @@ suite "S16 a compiled skill's run is metered":
     assert prows[0]["in"].getInt() == 6
     removeDir(home)
 
-  test "an ineligible skill books nothing":
-    # The real `.so` gate: `pluginRunHeadless` refuses a manifest that
-    # needs a parent-side tool before running anything, so no model was
-    # called and no row may appear.
+  test "a tool-needs skill that answers nothing books nothing":
+    # The real `.so` now runs in the worker (T3 widening); its node
+    # calls no llm and answers nothing, so no spend may be booked.
     let home = freshHome("waku-s16-ineligible")
     install(home, "toolhungry", "fixture_plugin_toolneeds.nim")
     writeSkill(home, "toolhungry", "fetch data needing tools", "Fetch it.")
@@ -879,9 +880,9 @@ suite "S16 a compiled skill's run is metered":
     let turn = skillWorkerTurn(home, @[], "fetch data", "", "m",
       deadClient(), notify = t.tracerEvent())
     assert not turn.answered
-    assert "not eligible" in turn.reason, turn.reason
+    assert "answered nothing" in turn.reason, turn.reason
     t.endTurn("", 0)
-    assert ledgerRows(home).len == 0, "an ineligible skill never ran"
+    assert ledgerRows(home).len == 0, "a skill that answered nothing booked nothing"
     var skillRows: seq[JsonNode] = @[]
     for line in lines(t.path):
       let row = parseJson(line)

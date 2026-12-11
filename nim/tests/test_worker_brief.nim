@@ -6,10 +6,12 @@
 
 import std/json
 import std/os
+import std/strutils
 import std/unittest
 
 import ../src/app
 import ../src/delegation
+import ../src/tools
 import ../src/waku
 import ../src/wire
 import ../src/worker_brief
@@ -100,10 +102,11 @@ type
     items: seq[JsonNode]
     pos: int
 
-proc briefTestWaku(home: string, script: BriefScript): Waku =
+proc briefTestWaku(home: string, script: BriefScript,
+    gmail = false): Waku =
   let settings = Settings(provider: "openai", apiKey: "", model: "m",
     home: home, smallModel: "mini", maxIterations: 10, maxTokens: 8192,
-    historyTurns: 12, consolidateEvery: 0)
+    historyTurns: 12, consolidateEvery: 0, gmail: gmail)
   proc create(req: JsonNode): JsonNode {.closure.} =
     result = script.items[script.pos]
     inc script.pos
@@ -164,4 +167,102 @@ suite "T3 brief entrypoint state":
     assert state["usage"]["model"].getStr() == "m"
     assert state["usage"]["in"].getInt() == 2
     assert state.jget("tool_events").kind != JArray
+    removeDir(home)
+
+## worker-live-tools T3: the brief worker binds the read-only subset
+## (search_web + fetch_url, plus the gmail read pair when enabled)
+## before responding, so its loop calls run live and land as
+## sanitized tool events — the producer the T3 visibility slice
+## left as an honest empty registry.
+
+proc briefStubFetch(url, meth, body, agent: string): tuple[ok: bool,
+    text: string] =
+  (true, """{"results": [{"title": "StubTitle", "content": "stub snippet",
+    "url": "https://t.example"}]}""")
+
+suite "T3 brief live subset":
+
+  test "search_web runs live: stub answer reaches the turn, event sanitized":
+    let home = getTempDir() / "waku-brief-live"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    var calls = 0
+    var toolText = ""
+    proc create(req: JsonNode): JsonNode {.closure.} =
+      inc calls
+      if calls == 1:
+        result = %*{"stop_reason": "tool_use", "usage": {"in": 3, "out": 7},
+          "content": [{"type": "tool_use", "id": "t1", "name": "search_web",
+                       "input": {"query": "nim"}}]}
+      else:
+        for m in req["messages"]:
+          let content = m.jget("content")
+          if content.kind == JArray:
+            for b in content:
+              if b.jget("type").getStr() == "tool_result":
+                toolText = b.jget("content").getStr()
+        result = %*{"stop_reason": "end_turn", "usage": {"in": 2, "out": 5},
+          "content": [{"type": "text", "text": "briefed"}]}
+    let settings = Settings(provider: "openai", apiKey: "", model: "m",
+      home: home, smallModel: "mini", maxIterations: 10, maxTokens: 8192,
+      historyTurns: 12, consolidateEvery: 0)
+    var w = newWaku(settings, LlmClient(create: create, stream: nil))
+    w.tracer.silent = true
+    putEnv("TAVILY_API_KEY", "test-key")
+    let state = briefWorkerState(w, "", "", briefStubFetch)
+    delEnv("TAVILY_API_KEY")
+    # The stub fetch's answer flowed back into the loop as the
+    # tool result of the second model call.
+    assert "StubTitle" in toolText
+    assert state["reply"].getStr() == "briefed"
+    assert state["tool_events"].len == 1
+    let ev = state["tool_events"][0]
+    assert ev.len == 3
+    assert ev["tool"].getStr() == "search_web"
+    assert ev["duration_ms"].kind == JInt
+    assert ev["ok"].getBool() == true
+    assert not ev.hasKey("args")
+    assert not ev.hasKey("output")
+    # The bound subset, sourced from this app's settings (gmail off).
+    assert w.tools.hasTool("search_web")
+    assert w.tools.hasTool("fetch_url")
+    assert not w.tools.hasTool("gmail_search")
+    assert not w.tools.hasTool("create_event")
+    removeDir(home)
+
+  test "gmail_search is an honest unknown tool when gmail is off":
+    let home = getTempDir() / "waku-brief-live-nogmail"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    let script = BriefScript(items: @[
+      %*{"stop_reason": "tool_use", "usage": {"in": 3, "out": 7},
+         "content": [{"type": "tool_use", "id": "t1", "name": "gmail_search",
+                      "input": {"query": "nim"}}]},
+      %*{"stop_reason": "end_turn", "usage": {"in": 2, "out": 5},
+         "content": [{"type": "text", "text": "week ahead"}]}])
+    var w = briefTestWaku(home, script)
+    let state = briefWorkerState(w, "", "", briefStubFetch)
+    assert state["reply"].getStr() == "week ahead"
+    assert state["tool_events"].len == 1
+    let ev = state["tool_events"][0]
+    assert ev["tool"].getStr() == "gmail_search"
+    assert ev["ok"].getBool() == false
+    assert not w.tools.hasTool("gmail_search")
+    removeDir(home)
+
+  test "gmail on binds the read pair and never gmail_send":
+    let home = getTempDir() / "waku-brief-live-gmail"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    let script = BriefScript(items: @[
+      %*{"stop_reason": "end_turn", "usage": {"in": 2, "out": 5},
+         "content": [{"type": "text", "text": "week ahead"}]}])
+    var w = briefTestWaku(home, script, gmail = true)
+    discard briefWorkerState(w, "", "", briefStubFetch)
+    assert w.tools.hasTool("gmail_search")
+    assert w.tools.hasTool("gmail_read")
+    assert not w.tools.hasTool("gmail_send")
     removeDir(home)

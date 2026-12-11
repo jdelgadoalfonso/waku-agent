@@ -491,3 +491,18 @@ suite "plugin graph turn tracing (run_graph seam)":
     let ended = firstEvent(rec, "graph_end")
     assert not ended.isNil
     assert ended["workflow"].getStr() == "plugin:chainfx"
+
+suite "pluginNeedsTools is manifest-direct, not eligibility":
+  # worker-live-tools T3 widened pluginWorkerEligible to true for every
+  # manifest (the subset registry is the delegation boundary). The
+  # run_graph experimental gate reads pluginNeedsTools instead, so a
+  # tool/fetch manifest still fences in-process launch behind the
+  # opt-in even though it is delegable now.
+  test "tool/fetch declarations need tools, llm-only does not":
+    assert pluginNeedsTools(@[PluginNodeDecl(name: "s", kind: "tool",
+      needs: @["fetch"])])
+    assert pluginNeedsTools(@[PluginNodeDecl(name: "s", kind: "fn",
+      needs: @["llm", "tool"])])
+    assert not pluginNeedsTools(@[PluginNodeDecl(name: "s", kind: "llm",
+      needs: @["llm", "stateKeys", "log"])])
+    assert not pluginNeedsTools(@[])

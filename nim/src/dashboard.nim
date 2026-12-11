@@ -3428,8 +3428,13 @@ proc ensureWaku*(box: WakuBox) =
         let plugin = findLoadedPlugin(bare)
         if plugin.isNil:
           continue
+        # needsTools is the run_graph experimental gate's input, read
+        # straight off the manifest (pluginNeedsTools) — NOT the
+        # delegation eligibility verdict, which T3 widened to the
+        # subset-registry boundary; deriving it from eligibility
+        # would silently drop the gate (see plugins.nim).
         result.add((name: pname,
-          needsTools: not pluginWorkerEligible(plugin.nodes)))
+          needsTools: pluginNeedsTools(plugin.nodes)))
     let runGraph: GraphRunFn = proc(name, message: string): string {.closure.} =
       if name == "gather":
         let state = runGather(box.waku)

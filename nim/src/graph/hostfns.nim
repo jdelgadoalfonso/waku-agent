@@ -57,9 +57,11 @@ import std/httpclient
 import std/json
 import std/strutils
 import std/tables
+import std/times
 
 import ../http
 import ../loop
+import ../observe
 import ../tools
 import ../wire
 
@@ -164,6 +166,22 @@ proc noLiveCall(handle: uint64): cstring =
 proc capabilityDenied(handle: uint64, capability: string): cstring =
   envelopeErr("node did not declare needs: " & $capability &
     " for handle " & $handle)
+
+proc notifyToolEvent(notify: Observer, tool: string, started: float,
+                    ok: bool) =
+  ## One sanitized `tool` event on the live call's observer — the
+  ## same channel `llmComplete` reports through (`call.notify`, the
+  ## per-node-call observer `pluginNode` publishes): exactly
+  ## `{tool, duration_ms, ok}`, timed with the loop's duration
+  ## formula, never args or output. Callers notify only after an
+  ## execution actually ran (a capability denial or a malformed
+  ## payload emits nothing, like gather's refusals in T2), and a
+  ## nil observer — a router's call carries none — emits nothing.
+  if notify.isNil:
+    return
+  notify("tool", %*{"tool": tool,
+    "duration_ms": max(0, int((epochTime() - started) * 1000)),
+    "ok": ok})
 
 proc allowed(handle: uint64, capability: string): bool =
   ## The node-level `needs` check, bounded by the three names the host
@@ -273,7 +291,9 @@ proc hostToolCall(handle: uint64, name, argsJson: cstring): cstring
   ## failure as text (`"Error: unknown tool 'x'"`). That text rides `value`
   ## with `ok:true`: a tool that failed is an observation the plugin may
   ## reason about, not a broken host call. Only a malformed payload is
-  ## `ok:false`.
+  ## `ok:false`. The executed call is timed and reported as a sanitized
+  ## `tool` event (T3); an unknown name therefore still answers as today,
+  ## with an ok=false event beside it.
   {.cast(gcsafe).}:
     try:
       if not liveCall(handle):
@@ -291,7 +311,17 @@ proc hostToolCall(handle: uint64, name, argsJson: cstring): cstring
           return envelopeErr("toolCall args are not JSON: " & exc.msg)
         if args.kind != JObject:
           return envelopeErr("toolCall args must be a JSON object")
-      return envelopeOk(%activeScope.tools.execute($name, args))
+      let notify = activeScope.live[handle].notify
+      let toolName = $name
+      let started = epochTime()
+      let output = activeScope.tools.execute(toolName, args)
+      # `ok` is derived from the output exactly like
+      # `sanitizeToolEvent` derives it downstream: `outcome`'s
+      # error-shape reading (an "Error: unknown tool 'x'" answer
+      # therefore reads false) — computed here so the event itself
+      # never carries the output.
+      notifyToolEvent(notify, toolName, started, outcome(output).ok)
+      return envelopeOk(%output)
     except CatchableError as exc:
       return envelopeErr(errorText(exc))
 
@@ -398,15 +428,30 @@ proc hostFetch(handle: uint64, requestJson: cstring): cstring
       if headerObj.kind == JObject:
         for key, value in pairs(headerObj):
           headers.add(key, value.getStr())
+      # Timed and reported like a tool call (T3), under the
+      # capability's own name: a plugin fetch is not the `fetch_url`
+      # tool (it carries method/headers/body and answers a status),
+      # so the event says `fetch`. A transport failure is an
+      # executed call that failed: ok=false, then the same
+      # envelopeErr as today. `ok` follows `outcome`'s status rule
+      # (a JSON status of 400+ failed) on the answered status.
+      let notify = activeScope.live[handle].notify
+      let started = epochTime()
       let client = newTlsHttpClient(timeout = fetchTimeoutMs)
       try:
-        let resp = client.request(url, httpVerb,
-                                 req.jget("body").getStr(""), headers)
-        var outHeaders = newJObject()
-        for key, value in resp.headers:
-          outHeaders[key] = %value
-        return envelopeOk(%*{"status": fetchedStatus(resp.status),
-                             "headers": outHeaders, "body": resp.body})
+        try:
+          let resp = client.request(url, httpVerb,
+                                   req.jget("body").getStr(""), headers)
+          var outHeaders = newJObject()
+          for key, value in resp.headers:
+            outHeaders[key] = %value
+          let status = fetchedStatus(resp.status)
+          notifyToolEvent(notify, "fetch", started, status < 400)
+          return envelopeOk(%*{"status": status,
+                               "headers": outHeaders, "body": resp.body})
+        except CatchableError as exc:
+          notifyToolEvent(notify, "fetch", started, false)
+          return envelopeErr(errorText(exc))
       finally:
         client.close()
     except CatchableError as exc:

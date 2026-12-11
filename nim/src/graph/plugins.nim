@@ -181,16 +181,41 @@ proc routeList(def: JsonNode, pluginName: string,
     result.add((label: label.getStr(), dst: dst.getStr()))
 
 proc pluginWorkerEligible*(nodes: seq[PluginNodeDecl]): bool =
-  ## Whether a manifest may run as a worker process (T2): no node may
-  ## need `tool` or `fetch` — the only needs that execute parent-side
-  ## effects. `llm` is served by the worker's own client, `stateKeys`
-  ## reads the run's own input snapshot, `log` becomes a traced message
-  ## line, and unknown names already enable nothing (`allowed` only
-  ## gates llm/tool/fetch), so there is nothing else to forbid.
-  for decl in nodes:
-    if "tool" in decl.needs or "fetch" in decl.needs:
-      return false
+  ## Whether a manifest may run as a worker process. T2 refused any
+  ## node declaring `tool` or `fetch` needs, because the worker scope
+  ## bound an empty registry and those calls would have executed
+  ## nothing — or, with a parent registry, parent-side effects.
+  ##
+  ## worker-live-tools T3 (a user decision, Log L5) widens this:
+  ## `tool`/`fetch` needs are eligible, and the boundary is now the
+  ## runtime subset registry the worker binds (`workertools.nim`:
+  ## search/fetch plus the gmail read pair when enabled — no tool
+  ## that writes runtime data is ever in it), still gated per node
+  ## by `allowed` in `graph/hostfns.nim`, so an undeclared call is
+  ## refused at runtime exactly as before. Every other need keeps
+  ## its T2 semantics: `llm` is served by the worker's own client,
+  ## `stateKeys` reads the run's own input snapshot, `log` becomes
+  ## a traced message line, and unknown names enable nothing
+  ## (`allowed` only gates llm/tool/fetch), so nothing else is
+  ## refused. The gate stays as one proc both routes call (parent
+  ## `pluginWorkerNames`, in-worker refusal), so re-tightening it
+  ## later is one place.
   true
+
+proc pluginNeedsTools*(nodes: seq[PluginNodeDecl]): bool =
+  ## Whether any node declares `tool` or `fetch` needs, read straight
+  ## off the manifest. This is the run_graph experimental gate's
+  ## input (`rungraph.nim`): in-process launch needs the opt-in
+  ## because the host scope there binds the FULL registry. It is
+  ## deliberately NOT derived from `pluginWorkerEligible` — since
+  ## T3 widened eligibility to the subset-registry boundary,
+  ## deriving it from eligibility would silently drop the gate
+  ## for exactly the manifests it exists to fence.
+  for node in nodes:
+    for need in node.needs:
+      if need == "tool" or need == "fetch":
+        return true
+  false
 
 proc manifestDecls*(manifest: JsonNode, label: string): seq[PluginNodeDecl] =
   ## A manifest's node declarations, validated structurally — the same

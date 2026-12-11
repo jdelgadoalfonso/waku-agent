@@ -58,11 +58,14 @@ suite "slice C runnable inventory":
       true)]
     assert runnableAgents(entries) == newSeq[string]()
 
-  test "a loaded plugin with tool or fetch needs is dropped":
+  test "a loaded plugin with tool or fetch needs is kept":
+    # worker-live-tools T3 widened eligibility (user decision): tool/
+    # fetch manifests are delegable, bounded at runtime by the subset
+    # registry the worker binds — not dropped at routing any more.
     loadFakePlugin("slicecneeds", @[decl("search", "tool", @["fetch"])])
     let entries = @[entry("plugin:slicecneeds", "plugin", "plugin-so",
       true)]
-    assert runnableAgents(entries) == newSeq[string]()
+    assert runnableAgents(entries) == @["plugin:slicecneeds"]
 
   test "an uninstalled entry is dropped even when the gates would pass":
     loadFakePlugin("slicecuninstalled")
@@ -181,10 +184,10 @@ suite "slice C binder shape":
     assert spawned == 0
 
   test "nothing runnable means no seam, so the loop answers":
-    loadFakePlugin("slicecnone", @[decl("search", "tool", @["tool"])])
+    # No needs-based exclusion remains after the T3 widening, so the
+    # nothing-runnable case is an unloaded plugin plus the router.
     let entries = @[
       entry("triage", "graph", "builtin", true),
-      entry("plugin:slicecnone", "plugin", "plugin-so", true),
       entry("plugin:slicecnever", "plugin", "plugin-so", true)]
     assert runnableAgents(entries) == newSeq[string]()
     let noSpawn: WorkerRunner = proc(argv: seq[string], stdinText: string,

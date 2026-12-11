@@ -26,16 +26,20 @@ suite "T2 plugin eligibility":
     assert pluginWorkerEligible(@[decl("upper", "tool", @[])])
     assert pluginWorkerEligible(@[decl("summarize", "llm", @["llm"])])
 
-  test "tool or fetch anywhere is ineligible":
-    assert not pluginWorkerEligible(@[decl("search", "tool",
+  test "tool or fetch needs are eligible since T3 widening":
+    # Pin moved (worker-live-tools T3, a user decision in Log L5):
+    # eligibility used to refuse tool/fetch needs; it now admits
+    # them and the worker's read-only subset registry is the real
+    # boundary (plus the per-node `allowed` gate in hostfns).
+    assert pluginWorkerEligible(@[decl("search", "tool",
       @["fetch"])])
-    assert not pluginWorkerEligible(@[decl("upper", "tool", @[]),
+    assert pluginWorkerEligible(@[decl("upper", "tool", @[]),
       decl("run", "tool", @["tool"])])
 
-  test "a router declaring tool needs is ineligible":
+  test "a router declaring tool needs is eligible since T3":
     var router = decl("pick", "router", @["tool"])
     router.routes = @[(label: "a", dst: "END")]
-    assert not pluginWorkerEligible(@[router])
+    assert pluginWorkerEligible(@[router])
 
   test "unknown need names enable nothing and stay eligible":
     # `allowed` only gates llm/tool/fetch: a typo enables nothing, so
@@ -284,7 +288,12 @@ suite "T2 headless plugin run":
     removeDir(dir)
     removeDir(home)
 
-  test "an ineligible manifest is refused before running anything":
+  test "a tool-needing manifest now runs headless (T3 widening)":
+    # Pin moved (worker-live-tools T3): this fixture was refused at
+    # the eligibility gate before running anything. Tool/fetch
+    # needs are eligible now, so the manifest runs; the fixture's
+    # node answers ok:false by construction, which surfaces as a
+    # sanitized node_end step error ahead of the empty-reply error.
     let dir = getTempDir() / "waku-pw-toolneeds"
     discard buildFixture(dir, "toolhungry.so", "fixture_plugin_toolneeds.nim")
     let home = getTempDir() / "waku-pw-toolhome"
@@ -297,9 +306,16 @@ suite "T2 headless plugin run":
       proc(): JsonNode =
         pluginRunHeadless(home, "toolhungry", "fetch this", "m", "",
           deadClient()))
-    assert lines.len == 1
-    assert lines[0]["type"].getStr() == "error"
-    assert "eligible" in lines[0]["payload"]["message"].getStr()
+    assert lines.len == 2
+    assert lines[0]["type"].getStr() == "event"
+    assert lines[0]["payload"]["kind"].getStr() == "node_end"
+    assert lines[0]["payload"]["node"].getStr() ==
+      "plugin:toolhungry/fetchit"
+    # errorText prefixes the exception type; the fixture's own
+    # refusal sentence rides inside it.
+    assert "must never run" in lines[0]["payload"]["error"].getStr()
+    assert lines[1]["type"].getStr() == "error"
+    assert "answered nothing" in lines[1]["payload"]["message"].getStr()
     removeDir(dir)
     removeDir(home)
 

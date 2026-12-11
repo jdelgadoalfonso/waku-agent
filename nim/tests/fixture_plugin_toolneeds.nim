@@ -1,5 +1,6 @@
-## Ineligible worker fixture: one node needing a parent-side tool.
-## The worker must refuse it before running anything.
+## Tool-needs worker fixture: one node needing a parent-side tool.
+## Since worker-live-tools T3 the worker runs it (subset registry
+## bound); its own ok:false answer is what callers observe.
 
 import std/json
 

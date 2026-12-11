@@ -18,6 +18,7 @@ import ../src/factstore
 import ../src/experimental
 import ../src/registry
 import ../src/tools
+import ../src/workertools
 
 proc freshHome(name: string): string =
   result = getTempDir() / name
@@ -207,6 +208,46 @@ suite "buildRegistry":
     let reg = buildRegistry(db, home, baseSettings(home), stubFetch,
       stubGh, stubPi(), stubApple(), sqliteFactStore(db), sqliteEpisodeStore(db))
     db.close()
+    let text = reg.execute("search_web", %*{"query": "nim"})
+    delEnv("TAVILY_API_KEY")
+    assert "via Tavily" in text
+    assert "1. T" in text
+    removeDir(home)
+
+  test "worker subset is exactly search+fetch with gmail off":
+    # worker-live-tools T3: one shared builder for the brief and
+    # plugin worker scopes. fetch_url rides unconditionally here,
+    # unlike buildRegistry where experimental gates it.
+    let home = freshHome("waku-reg-worker-off")
+    let reg = buildWorkerTools(home, false, stubFetch)
+    assert toolNames(reg) == @["search_web", "fetch_url"]
+    removeDir(home)
+
+  test "worker subset adds the gmail read pair, never gmail_send":
+    let home = freshHome("waku-reg-worker-on")
+    let reg = buildWorkerTools(home, true, stubFetch)
+    assert toolNames(reg) == @["search_web", "fetch_url", "gmail_search",
+      "gmail_read"]
+    removeDir(home)
+
+  test "worker subset is disjoint from every write-capable tool":
+    let home = freshHome("waku-reg-worker-disjoint")
+    let writeCapable = @["create_event", "list_events", "save_note",
+      "send_message", "manage_memory", "update_soul", "create_skill",
+      "self_inventory", "run_graph", "browse_navigate", "run_command",
+      "schedule_task", "gmail_send", "github_read", "gitlab_write",
+      "delete_event", "update_event", "memory_remember", "memory_forget"]
+    for enabled in [false, true]:
+      let reg = buildWorkerTools(home, enabled, stubFetch)
+      for name in toolNames(reg):
+        assert name notin writeCapable
+        assert not name.startsWith("mcp")
+    removeDir(home)
+
+  test "worker subset search runs through the shared tool":
+    putEnv("TAVILY_API_KEY", "test-key")
+    let home = freshHome("waku-reg-worker-exec")
+    let reg = buildWorkerTools(home, false, stubFetch)
     let text = reg.execute("search_web", %*{"query": "nim"})
     delEnv("TAVILY_API_KEY")
     assert "via Tavily" in text
