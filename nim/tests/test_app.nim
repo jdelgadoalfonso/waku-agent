@@ -551,6 +551,31 @@ suite "spec 011 turn receipt":
     db.close()
     removeDir(home)
 
+  test "a respond turn stamps its session on turn_start, joining chat_log":
+    # waterfall-chat-reverse T2: `respond` passes the session id it
+    # tags chat_log rows with (via addExchange) to the tracer's turn
+    # marker, so the trace turn and the chat rows join on it. The
+    # harness names the id directly: it is `w.session.sessionId`.
+    let home = freshHome("waku-app-sessionid")
+    let db = connectDb(home)
+    let script = Script(items: @[textResp("hello there")])
+    var w = newWaku(testSettings(home), scriptedClient(script), db)
+    w.session.sessionId = "s-20261005-120000"
+    let sid = w.session.sessionId
+    let res = w.respond("hi")
+    assert res.reply == "hello there"
+    let lines = traceLines(home)
+    assert lines[0]["type"].getStr() == "turn_start"
+    assert lines[0].hasKey("session_id")
+    assert lines[0]["session_id"].getStr() == sid
+    assert lines[0]["session_id"].getStr() == w.session.sessionId
+    let rows = db.getAllRows(sql"SELECT session_id FROM chat_log ORDER BY id")
+    assert rows.len > 0
+    for row in rows:
+      assert row[0] == sid, "the chat rows carry the same session id"
+    db.close()
+    removeDir(home)
+
 suite "spec 009 brain reads first":
   test "a research turn searches before the loop and keeps the Used":
     let home = freshHome("waku-app-brainread")

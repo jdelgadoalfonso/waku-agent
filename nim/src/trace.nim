@@ -205,16 +205,23 @@ proc event*(t: Tracer, kind: string, ev: JsonNode) =
   # and never `type`/`ts`. `outp` is exactly that payload.
   t.otel.event(kind, outp)
 
-proc turn*(t: Tracer, userMessage: string) =
+proc turn*(t: Tracer, userMessage: string, sessionId = "") =
   ## One run opens with a `turn_start` marker (the root span in Python),
   ## carrying the fresh `turn_id` every row of the turn shares. A silent
   ## tracer (a worker's) returns first and mints nothing — like `event`
-  ## above, one writer per turn stays one writer.
+  ## above, one writer per turn stays one writer. `sessionId` is a
+  ## snapshot, not a tracer field: when non-empty it stamps this
+  ## marker only, joining the turn to the chat thread that produced
+  ## it (waterfall-chat-reverse T2); when empty the record is exactly
+  ## the old shape, and a later session switch can never stale-stamp
+  ## a turn opened under the old session.
   if t.silent:
     return
   t.turnId = mintTurnId()
-  t.writeRecord("turn_start",
-    %*{"turn_id": t.turnId, "user_message": userMessage})
+  var rec = %*{"turn_id": t.turnId, "user_message": userMessage}
+  if sessionId.len > 0:
+    rec["session_id"] = %sessionId
+  t.writeRecord("turn_start", rec)
   # After the row, like Python: `_write` runs before `start_as_current_span`.
   t.otel.turn(userMessage)
 

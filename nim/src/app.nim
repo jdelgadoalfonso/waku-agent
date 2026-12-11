@@ -422,7 +422,7 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
       captured["graph_path"] = copy(ev.jget("path"))
   let notify = compose(observer, w.tracer.tracerEvent(), capture)
   let t0 = getMonoTime()
-  w.tracer.turn(userMessage)
+  w.tracer.turn(userMessage, w.session.sessionId)
 
   # The graph front door is optional and can NEVER make Waku worse:
   # seam unset → exactly the old code path; set → the graph decides

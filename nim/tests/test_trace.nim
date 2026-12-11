@@ -57,6 +57,61 @@ suite "turn ids":
     assert lines[2]["reply"].getStr() == "yo"
     removeDir(home)
 
+  test "turn with a session id stamps it on turn_start only":
+    # waterfall-chat-reverse T2: the session id rides the turn_start
+    # marker (the one record groupTurns reads turn fields from), so a
+    # waterfall turn can link back to the chat thread that made it.
+    # It is a snapshot parameter, never a tracer field, so a later
+    # session switch cannot stale-stamp a following turn.
+    let home = freshHome("waku-trace-sessionid")
+    var t = newTracer(home, "openrouter", "m")
+    t.turn("hi", "s-20261005-120000")
+    t.event("llm", %*{"usage": {"in": 3, "out": 1}})
+    t.endTurn("yo", 1)
+    let lines = readLines(t.path)
+    assert lines.len == 3
+    assert lines[0]["type"].getStr() == "turn_start"
+    assert lines[0]["session_id"].getStr() == "s-20261005-120000"
+    assert not lines[1].hasKey("session_id"),
+      "the id stamps the marker only, never every event"
+    assert not lines[2].hasKey("session_id")
+    removeDir(home)
+
+  test "turn without a session id is byte-identical in shape to before":
+    let home = freshHome("waku-trace-nosessionid")
+    var t = newTracer(home, "openrouter", "m")
+    t.turn("hi")
+    t.endTurn("yo", 1)
+    let lines = readLines(t.path)
+    assert lines.len == 2
+    var keys: seq[string] = @[]
+    for key in lines[0].keys:
+      keys.add(key)
+    assert keys == @["type", "turn_id", "user_message", "ts"],
+      "no session_id key at all when none was given"
+    assert not lines[0].hasKey("session_id")
+    removeDir(home)
+
+  test "an explicit empty session id stamps nothing":
+    let home = freshHome("waku-trace-emptysessionid")
+    var t = newTracer(home, "openrouter", "m")
+    t.turn("hi", "")
+    t.endTurn("yo", 1)
+    let lines = readLines(t.path)
+    assert lines.len == 2
+    assert not lines[0].hasKey("session_id")
+    removeDir(home)
+
+  test "a silent tracer with a session id still writes nothing":
+    let home = freshHome("waku-trace-sessionid-silent")
+    var t = newTracer(home, "openrouter", "m")
+    t.silent = true
+    t.turn("hi", "s-20261005-120000")
+    assert t.turnId == ""
+    t.endTurn("yo", 1)
+    assert not fileExists(t.path)
+    removeDir(home)
+
 suite "metered ledger rows":
   test "loop rows default kind and carry the turn":
     let home = freshHome("waku-trace-looprow")
