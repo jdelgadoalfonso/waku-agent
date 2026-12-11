@@ -35,14 +35,45 @@ requires "https://github.com/jdelgadoalfonso/mimalloc_nim.git#main"
 #   run that tested nothing.
 # - Sorted, so the suite that reports a failure first is the same one on every
 #   machine — `listFiles` returns whatever the filesystem hands back.
-# - The first failure stops the loop, so a suite that failed and a suite that
+# - The first failure stops the run, so a suite that failed and a suite that
 #   never ran cannot both look like a pass.
 #
-# Each suite compiles and runs with `nim/` as the working directory, because
-# pins read the checkout relative to it (`tests/test_cli.nim` walks up to
-# `data/providers.toml`). `nim c -r` inherits this task's directory, so the
-# pins see the same tree they see when a human types the command.
-import std/algorithm # `sort` below. Top level: a task body cannot import.
+# Compilation is the slow part (measured: ~90% of the wall time; the biggest
+# suite, `test_dashboard`, compiles for ~23s and runs for ~5s), so the task
+# works in two phases. `--parallelBuild:on` does not help (measured) and is
+# not used.
+#
+# 1. Compile every suite with `nim c` (no `-r`), in parallel, at most
+#    one batch of `jobs` (= the processor count, capped at the suite
+#    count) at a time, every compile sharing the one default nimcache.
+#    Each compile's output goes to a per-suite temp file, so a dozen
+#    compilers never interleave on the terminal, and one short line
+#    reports each suite as its batch job is waited on. (Batches, not a
+#    rolling pool: nimble tasks run as NimScript, and `std/osproc`
+#    cannot be imported there — its module needs system procs the
+#    NimScript subset lacks, measured as `undeclared identifier:
+#    'alloc0'` on Nim 2.4.3 / nimble 0.28.1 — so the pool is shell
+#    background jobs, and `wait` collects each job's exit status into a
+#    temp failures file.) A cold shared nimcache races at link time —
+#    concurrent writers of the same cache objects (measured: 4 of 8
+#    parallel compiles failed cold, 8 of 8 clean warm) — so a phase-1
+#    failure does not abort the task: those suites are recompiled one by
+#    one in the retry step, with the compiler's output shown. A suite
+#    that still will not compile is named and the task quits before
+#    anything has run.
+# 2. Run the compiled binaries, sequentially, in the sorted order above,
+#    stopping at the first failure — the old `nim c -r` loop's semantics,
+#    unchanged. `nim c tests/test_x.nim` writes `tests/test_x`, so phase 2
+#    executes `./tests/test_x`.
+#
+# Every suite compiles and runs with `nim/` as the working directory,
+# because pins read the checkout relative to it (`tests/test_cli.nim` walks
+# up to `data/providers.toml`). `nim c -r` inherited this task's directory,
+# and both phases do too, so the pins see the same tree they see when a
+# human types the command.
+import std/algorithm # `sort` below.
+import std/strutils # `join`, `parseInt` and `splitLines` below.
+# Top level: a task body cannot import.
 
 task test, "Compiles and runs every tests/test_*.nim suite (offline, no key)":
   var suites: seq[string] = @[]
@@ -50,11 +81,83 @@ task test, "Compiles and runs every tests/test_*.nim suite (offline, no key)":
     if suite.startsWith("test") and suite.endsWith(".nim"):
       suites.add(suite)
   suites.sort()
-  for suite in suites:
-    echo "Compiling and running ", suite
-    exec "nim c -r --hints:off " & suite
   if suites.len == 0:
     quit("no suites in tests/ — name them tests/test_*.nim")
+
+  # Phase 1: compile everything, in parallel batches, each compile's
+  # output captured in its own temp file instead of interleaving on the
+  # terminal. `std/osproc` cannot be imported from a nimble task (see
+  # the header comment), so the pool is one shell command per batch:
+  # background jobs `p0`, `p1`, ... whose exit statuses `wait` collects,
+  # appending failures to a temp file the task reads back afterwards.
+  var jobs = min(4, suites.len)
+  try:
+    let n = parseInt(gorge("nproc").strip())
+    if n > 0:
+      jobs = min(n, suites.len)
+  except Exception:
+    try:
+      let n = parseInt(gorge("sysctl -n hw.ncpu").strip())
+      if n > 0:
+        jobs = min(n, suites.len)
+    except Exception:
+      discard
+  echo "Phase 1: compiling ", suites.len, " suites in parallel (jobs=",
+    jobs, ") ..."
+  let tmpDir = getEnv("TMPDIR", "/tmp")
+  let tmpBase = if tmpDir.endsWith("/"): tmpDir else: tmpDir & "/"
+  let failFile = tmpBase & "waku-test-failed.txt"
+  if fileExists(failFile):
+    rmFile(failFile)
+  var logs: seq[string] = @[]
+  for i in 0 ..< suites.len:
+    logs.add(tmpBase & "waku-test-compile-" & $i & ".log")
+  var idx = 0
+  while idx < suites.len:
+    let batchEnd = min(idx + jobs, suites.len)
+    var cmd = ""
+    for s in idx ..< batchEnd:
+      cmd &= "nim c --hints:off " & suites[s] & " >\"" & logs[s] &
+        "\" 2>&1 & p" & $(s - idx) & "=$!; "
+    for s in idx ..< batchEnd:
+      let progress = "(" & $(s + 1) & "/" & $suites.len & ")"
+      cmd &= "if wait $p" & $(s - idx) & "; then echo \"Compiled " &
+        suites[s] & " " & progress & "\"; rm -f \"" & logs[s] &
+        "\"; else echo \"Compile failed, will retry: " & suites[s] &
+        " " & progress & "\"; echo \"" & suites[s] & "\" >> \"" &
+        failFile & "\"; fi; "
+    exec cmd
+    idx = batchEnd
+  var failed: seq[string] = @[]
+  if fileExists(failFile):
+    for line in gorge("cat \"" & failFile & "\"").splitLines():
+      if line.len > 0:
+        failed.add(line)
+    rmFile(failFile)
+
+  # The cold-nimcache races from phase 1, if any, get a sequential retry
+  # with the compiler's output on the terminal. A suite that still fails
+  # is broken, not racy: name it and stop before running anything.
+  var stillFailed: seq[string] = @[]
+  for suite in failed:
+    echo "Retrying sequentially: ", suite
+    try:
+      exec "nim c --hints:off " & suite
+    except OSError:
+      stillFailed.add(suite)
+  for log in logs:
+    if fileExists(log):
+      rmFile(log)
+  if stillFailed.len > 0:
+    quit("compilation failed for: " & stillFailed.join(", "))
+
+  # Phase 2: run, sequentially in sorted order, stopping at the first
+  # failure, as the old `nim c -r` loop did (`exec` raises on a nonzero
+  # exit, which is what stops the loop). The slice strips the `.nim`:
+  # `nim c tests/test_x.nim` writes `tests/test_x`.
+  for suite in suites:
+    echo "Running ", suite
+    exec "./" & suite[0 ..< suite.len - 4]
 
 # The live-TLS build, and the ONE place its switches are typed.
 #
