@@ -318,12 +318,20 @@ proc makeLiveSkillGraphDraft*(deps: ArenaDeps,
     # A fresh tracer per call: a draft belongs to no turn (its `turn_id` is
     # empty in both rows), and one press of "Propose a graph" is one line.
     let notify = tracerEvent(newTracer(deps.home, provider, model))
+    # Reasoning off for the draft only: the model must emit manifest
+    # text, and a reasoning model can burn the whole output budget
+    # thinking (live smoke: out=8192, stop_reason=max_tokens, empty
+    # content). OpenRouter normalizes `reasoning.enabled` across
+    # providers; the OpenAI-wire payload builder forwards it, and
+    # other wires never see it (Anthropic thinking is off by default).
     let resp = meteredClient(client, "skill_graph", model, notify).create(
       %*{"model": model, "max_tokens": skillGraphDraftMaxTokens,
+         "reasoning": %*{"enabled": false},
          "messages": @[%*{"role": "user", "content": prompt}]})
     let usage = resp.jget("usage")
     %*{"text": textOf(resp.jget("content")),
-      "in": usage.jget("in"), "out": usage.jget("out")}
+      "in": usage.jget("in"), "out": usage.jget("out"),
+      "stop_reason": resp.jget("stop_reason")}
 
 const
   adjudicatePrompt* = """A user asked an assistant a question the assistant was never told the answer to.

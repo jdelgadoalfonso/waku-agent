@@ -63,13 +63,21 @@ suite "skill install":
     let home = freshHome("headless")
     let res = installCompiledSkill(manifest(), home, home / "build")
     assert res.ok, "install failed: " & res.error
+    var seenReq: JsonNode
     let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      seenReq = req
       %*{"stop_reason": "end_turn", "usage": {"in": 4, "out": 2},
          "content": [{"type": "text", "text": "resumen"}]},
       stream: nil)
     let state = pluginRunHeadless(home, "skillsum", "texto largo", "m", "",
       client)
     assert state["reply"].getStr() == "resumen"
+    # Generated llm calls carry reasoning off: a reasoning model can
+    # burn the node's whole budget thinking and emit no text. The
+    # 4096 ceiling is headroom for long step output (a full plan),
+    # not a target: non-reasoning calls stop at their natural end.
+    assert seenReq["reasoning"]["enabled"].getBool() == false
+    assert seenReq["max_tokens"].getInt() == 4096
     assert state["usage"]["in"].getInt() == 4
     removeDir(home)
 

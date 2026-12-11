@@ -87,7 +87,17 @@ proc genLlmNode(n: SkillNode, isLast: bool): string =
   for key in n.inKeys:
     result.add("    prompt = prompt.replace(\"{{" & key & "}}\", state{" &
       escapeNimString(key) & "}.getStr(\"\"))\n")
-  result.add("    let request = %*{\"model\": \"\", \"max_tokens\": 1024,\n")
+  # Reasoning off in every generated llm call: a reasoning model can
+  # spend the whole output budget thinking and emit no text at all
+  # (live: plan-prep got no text from the model), and a compiled step
+  # node needs the manifest text, not a chain of thought. Raising the
+  # cap alone did not save the draft (8192 burned twice); the cap
+  # raise to 4096 here is headroom for legitimately long step output
+  # (a multi-section plan), free when the model stops at its natural
+  # end. The host forwards `reasoning` on the OpenAI wire; other
+  # wires ignore it.
+  result.add("    let request = %*{\"model\": \"\", \"max_tokens\": 4096,\n")
+  result.add("                     \"reasoning\": {\"enabled\": false},\n")
   result.add("                     \"messages\": [%*{\"role\": \"user\", \"content\": prompt}]}\n")
   result.add("    let answer = readEnvelope(h.llmComplete(handle, ($request).cstring))\n")
   result.add("    if not answer{\"ok\"}.getBool(false):\n")
@@ -156,6 +166,7 @@ proc genRouterNode(n: SkillNode): string =
     result.add("    choosePrompt.add(" & escapeNimString(key & ": ") & " & state{" &
       escapeNimString(key) & "}.getStr(\"\") & \"\\n\")\n")
   result.add("    let chooseReq = %*{\"model\": \"\", \"max_tokens\": 32,\n")
+  result.add("                       \"reasoning\": {\"enabled\": false},\n")
   result.add("                       \"messages\": [%*{\"role\": \"user\", \"content\": choosePrompt}]}\n")
   result.add("    let chooseAns = readEnvelope(h.llmComplete(handle, ($chooseReq).cstring))\n")
   result.add("    if not chooseAns{\"ok\"}.getBool(false):\n")

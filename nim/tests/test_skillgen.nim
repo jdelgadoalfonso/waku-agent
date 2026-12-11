@@ -151,6 +151,10 @@ suite "skill Nim generator":
     assert routerStart >= 0
     let routerSection = source[routerStart .. ^1]
     assert routerSection.contains("llmComplete")
+    # The fallback ask carries reasoning off too: at 32 tokens a
+    # reasoning model spends the budget thinking and emits no label
+    # (live: unknown route label '').
+    assert routerSection.contains("\"reasoning\": {\"enabled\": false}")
     # And it must reject a label outside the declared set
     assert routerSection.contains("unknown route label")
     # The old placeholder heuristic is gone

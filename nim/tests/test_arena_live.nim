@@ -291,6 +291,9 @@ suite "live skill graph draft":
     # number: a reasoning model burns tokens before it emits the manifest,
     # and 2000 was exhausted by reasoning alone with an empty answer.
     assert seen[0]["max_tokens"].getInt() == 8192
+    # Reasoning off for the draft: a reasoning model can spend the
+    # whole budget thinking and emit no manifest text at all.
+    assert seen[0]["reasoning"]["enabled"].getBool() == false
     assert seen[0]["messages"].len == 1
     assert seen[0]["messages"][0]["role"].getStr() == "user"
     assert seen[0]["messages"][0]["content"].getStr() ==

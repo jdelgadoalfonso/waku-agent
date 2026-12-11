@@ -174,6 +174,11 @@ proc openAiPayload(req: JsonNode, stream: bool): JsonNode =
   var kwargs = toOpenAi(req["model"].getStr(), req["messages"],
     req["max_tokens"].getInt(), req.jget("system").getStr(),
     req.jget("tools"))
+  # Caller-asked reasoning control (the skill-graph draft turns it
+  # off so a reasoning model emits text instead of thinking to the
+  # cap) forwards untouched; absent, the payload is byte-identical.
+  if req.hasKey("reasoning"):
+    kwargs["reasoning"] = req["reasoning"]
   if stream:
     kwargs["stream"] = %true
     kwargs["stream_options"] = %*{"include_usage": true}
