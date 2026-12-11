@@ -163,6 +163,7 @@ function render(){
   document.getElementById("n-tools").textContent = (D.calendar.length + D.outbox.length) || "";
   document.getElementById("n-db").textContent = (D.db && D.db.all_tables.length) || "";
   document.getElementById("n-obs").textContent = D.stats.tool_errors || "";
+  if (typeof paintAllSkillGraphUi === "function") paintAllSkillGraphUi();
 }
 let lastFetch = Date.now();
 let lastCompareLoad = 0;   // throttle the Compare scoreboard self-heal to ~5s

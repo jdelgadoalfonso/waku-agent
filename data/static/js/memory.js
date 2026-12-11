@@ -45,16 +45,49 @@ async function saveSkill(i){
 // propose reads <home>/skills/<slug>/SKILL.md, so a bundled skill would
 // only ever answer with the route's honest refusal.
 var skillGraphDrafts = {};
+// Authoring state survives the 5s poll re-render: paintSkillGraphUi
+// repaints msg/box/button from here after every render, so a propose
+// or approve call that outlasts a poll still lands its result on the
+// fresh nodes instead of dropping it with the replaced ones.
+var skillGraphUi = {};
+function skillGraphDraftHtml(i, graph){
+  return uiCard(`<pre style="font-family:var(--face-mono);font-size:var(--text-xs);color:var(--text-muted);white-space:pre-wrap;max-height:320px;overflow:auto;margin:0">${esc(graph)}</pre>
+    <div style="margin-top:var(--space-2)">${uiButton("Approve & install", {level: "primary", onclick: `approveSkillGraph(${i})`, attrs: `id="skgraph-ok-${i}"`})}</div>`);
+}
+function skillGraphBoxInit(i){
+  const st = skillGraphUi[i];
+  return (st && st.draft) ? skillGraphDraftHtml(i, st.draft) : "";
+}
+function paintSkillGraphUi(i){
+  const st = skillGraphUi[i];
+  const msg = document.getElementById("skgraph-msg-"+i);
+  const box = document.getElementById("skgraph-"+i);
+  const btn = document.getElementById("skgraph-btn-"+i);
+  if (btn) btn.disabled = !!(st && st.pending);
+  if (msg){
+    if (st && st.pending) pendingStart(msg, st.pending, st.t0);
+    else { pendingStop(msg); msg.textContent = (st && st.msg) || ""; }
+  }
+  // paintedDraft guard: never rewrite the box over the correction
+  // editor skillGraphFix appended for the same draft.
+  if (box && st && st.draft !== st.paintedDraft){
+    st.paintedDraft = st.draft;
+    box.innerHTML = st.draft ? skillGraphDraftHtml(i, st.draft) : "";
+  }
+}
+function paintAllSkillGraphUi(){
+  for (const k in skillGraphUi) paintSkillGraphUi(k);
+}
 // Pending-state ticker for long authoring calls (S21): a single await
 // has no intermediate events, so the honest feedback is liveness plus
 // elapsed seconds — never invented progress. The caret is the existing
 // pulse from compare.js; the seconds appear only if the call actually
 // outlasts one of them, so fast calls never flash. The ticker dies on
 // every exit path, and results never land on a span a refresh replaced.
-function pendingStart(msg, base){
+function pendingStart(msg, base, startedAt){
   pendingStop(msg);
   msg.innerHTML = esc(base) + ' <span class="caret"></span>';
-  const t0 = Date.now();
+  const t0 = startedAt || Date.now();
   msg._ticker = setInterval(() => {
     const s = Math.round((Date.now() - t0) / 1000);
     msg.innerHTML = esc(base) + " (" + s + "s) <span class=\"caret\"></span>";
@@ -69,25 +102,23 @@ function skillSlugFromPath(p){
   return "";
 }
 async function proposeSkillGraph(i){
-  const msg = document.getElementById("skgraph-msg-"+i);
-  const box = document.getElementById("skgraph-"+i);
-  const btn = document.getElementById("skgraph-btn-"+i);
   const ta = document.getElementById("sk-"+i);
   const slug = ta ? skillSlugFromPath(ta.dataset.path) : "";
-  if (msg) pendingStart(msg, "Asking the model to draft a graph…");
-  if (btn) btn.disabled = true;
+  const st = skillGraphUi[i] || (skillGraphUi[i] = {});
+  st.pending = "Asking the model to draft a graph…";
+  st.t0 = Date.now();
+  st.msg = "";
+  paintSkillGraphUi(i);
   let r;
   try {
     r = await postJSON("/api/memory", {action:"skill_graph_propose", skill: slug});
   } catch(e) { r = {error: String((e && e.message) || e)}; }
-  if (btn) btn.disabled = false;
-  if (msg) pendingStop(msg);
-  if (!msg || !box || !msg.isConnected) return;
-  if (r.error){ msg.textContent = "Error: "+r.error; return; }
+  st.pending = null;
+  if (r.error){ st.msg = "Error: "+r.error; st.draft = null; paintSkillGraphUi(i); return; }
   skillGraphDrafts[i] = r.graph;
-  msg.textContent = "Draft ready — review it, then approve to compile and install.";
-  box.innerHTML = uiCard(`<pre style="font-family:var(--face-mono);font-size:var(--text-xs);color:var(--text-muted);white-space:pre-wrap;max-height:320px;overflow:auto;margin:0">${esc(r.graph)}</pre>
-    <div style="margin-top:var(--space-2)">${uiButton("Approve & install", {level: "primary", onclick: `approveSkillGraph(${i})`, attrs: `id="skgraph-ok-${i}"`})}</div>`);
+  st.draft = r.graph;
+  st.msg = "Draft ready — review it, then approve to compile and install.";
+  paintSkillGraphUi(i);
 }
 // A tasks mismatch is the one approve failure the human can repair inline:
 // the draft is already in hand, so the fix is an editor, not another model
@@ -244,34 +275,32 @@ function copyFrontmatterTasks(i){
   if (note) note.innerHTML = skillGraphFixNoteText(i, ta.value);
 }
 async function approveSkillGraph(i){
-  const msg = document.getElementById("skgraph-msg-"+i);
-  const btn = document.getElementById("skgraph-ok-"+i);
-  const fixBtn = document.getElementById("skgraph-fix-ok-"+i);
   // Once the correction editor exists, approve reads it: "Approve corrected"
   // re-runs this same path with the human's JSON instead of the draft.
   const edit = document.getElementById("skgraph-edit-"+i);
   const graph = edit ? edit.value : skillGraphDrafts[i];
-  if (!graph){ if (msg) msg.textContent = "Nothing to approve — propose a graph first."; return; }
-  if (msg) pendingStart(msg, "Compiling and installing…");
-  if (btn) btn.disabled = true;
-  if (fixBtn) fixBtn.disabled = true;
+  const st = skillGraphUi[i] || (skillGraphUi[i] = {});
+  if (!graph){ st.msg = "Nothing to approve — propose a graph first."; paintSkillGraphUi(i); return; }
+  st.pending = "Compiling and installing…";
+  st.t0 = Date.now();
+  paintSkillGraphUi(i);
   let r;
   try {
     r = await postJSON("/api/memory", {action:"skill_graph_approve", graph});
   } catch(e) { r = {error: String((e && e.message) || e)}; }
-  if (msg) pendingStop(msg);
-  if (!msg || !msg.isConnected) return;
+  st.pending = null;
   if (r.error){
-    msg.textContent = "Error: "+r.error;
-    if (btn) btn.disabled = false;
-    if (fixBtn) fixBtn.disabled = false;
+    st.msg = "Error: "+r.error;
+    paintSkillGraphUi(i);
     skillGraphFix(i, graph, r.error);
     return;
   }
   delete skillGraphDrafts[i];
+  st.draft = null;
   const fix = document.getElementById("skgraph-fix-"+i);
   if (fix) fix.remove();
-  msg.textContent = "Installed at "+r.plugin_path+" (compiled: "+r.compiled+", replaced: "+r.replaced+").";
+  st.msg = "Installed at "+r.plugin_path+" (compiled: "+r.compiled+", replaced: "+r.replaced+").";
+  paintSkillGraphUi(i);
 }
 async function forkSkill(i){
   const msg = document.getElementById("skfork-msg-"+i);

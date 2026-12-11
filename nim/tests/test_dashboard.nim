@@ -1518,6 +1518,19 @@ suite "phase 8b POST /api/memory":
     assert forkBundledSkill(home, @[], "tidy").error.len > 0
     removeDir(root)
 
+  test "forkBundledSkill copies a community-layout bundled skill":
+    let root = freshDir("waku-dash-forkcommunity")
+    let bundled = root / "bundled"
+    createDir(bundled / "community" / "interview-prep")
+    let text = "---\nname: interview-prep\ndescription: prep\n---\n# Prep\n"
+    writeFile(bundled / "community" / "interview-prep" / "SKILL.md", text)
+    let home = root / "home"
+    let res = forkBundledSkill(home, @[bundled], "interview-prep")
+    assert res.ok, "community fork failed: " & res.error
+    assert res.path == "skills" / "interview-prep" / "SKILL.md"
+    assert readFile(home / res.path) == text.strip() & "\n"
+    removeDir(root)
+
   test "approving a refused graph registers nothing for the chart":
     let root = freshDir("waku-dash-hotrefuse")
     createDir(root / "static")
@@ -2872,6 +2885,45 @@ suite "T7a the graph draft and its prompt":
     assert pluginFiles(root) == @["<no plugins folder>"]
     assert not dirExists(root / "skills-compiled")
     assert not dirExists(root / "skills-build")
+    removeDir(root)
+
+  test "propose accepts a fenced draft with prose around the JSON":
+    let root = skillHome("waku-dash-graphpropose-fenced")
+    var d = testDeps(root, root / "static")
+    let fenced = "Here is the graph:\n```json\n" & tidyDraft & "\n```\nDone."
+    d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
+      %*{"text": fenced, "in": 900, "out": 220}
+    let node = parseJson(handlePost(d, "/api/memory",
+      """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    # The wrapper is stripped; the object itself is verbatim.
+    assert node["graph"].getStr() == tidyDraft
+    removeDir(root)
+
+  test "propose extracts the first balanced object past trailing prose braces":
+    let root = skillHome("waku-dash-graphpropose-trailing")
+    var d = testDeps(root, root / "static")
+    let messy = "```json\n" & tidyDraft &
+      "\n```\nNote: {this trailing brace is not the graph}"
+    d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
+      %*{"text": messy, "in": 900, "out": 220}
+    let node = parseJson(handlePost(d, "/api/memory",
+      """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node["graph"].getStr() == tidyDraft
+    removeDir(root)
+
+  test "propose names the stop reason when the model answers empty":
+    let root = skillHome("waku-dash-graphpropose-empty")
+    var d = testDeps(root, root / "static")
+    d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
+      %*{"text": "", "in": 909, "out": 8192, "stop_reason": "max_tokens"}
+    let node = parseJson(handlePost(d, "/api/memory",
+      """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
+    assert not node["ok"].getBool()
+    assert "without a graph" in node["error"].getStr()
+    assert "max_tokens" in node["error"].getStr()
+    assert "8192" in node["error"].getStr()
     removeDir(root)
 
   test "propose carries the validator's refusal verbatim":

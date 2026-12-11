@@ -2082,6 +2082,42 @@ proc skillGraphSlugError(slug: string): string =
     return "a skill slug is one folder name under skills/, not a path: '" &
       slug & "'"
 
+proc firstJsonObject*(text: string): string =
+  ## The first balanced {...} span in `text`, string- and
+  ## escape-aware, or the whole text when there is no opening brace
+  ## (the caller's parse then fails honestly). Models wrap drafts
+  ## in fences and prose despite instructions, and prose after the
+  ## object may itself carry braces; a first-to-last slice would
+  ## swallow them and die at EOF before the real end.
+  let openAt = text.find('{')
+  if openAt < 0:
+    return text
+  var depth = 0
+  var inString = false
+  var escaped = false
+  for i in openAt ..< text.len:
+    let c = text[i]
+    if inString:
+      if escaped:
+        escaped = false
+      elif c == '\\':
+        escaped = true
+      elif c == '"':
+        inString = false
+      continue
+    case c
+    of '"':
+      inString = true
+    of '{':
+      inc depth
+    of '}':
+      dec depth
+      if depth == 0:
+        return text[openAt .. i]
+    else:
+      discard
+  text[openAt .. ^1]
+
 proc skillGraphPropose*(d: DashboardDeps, payload: JsonNode): JsonNode =
   ## S14a: draft a skill graph from `<home>/skills/<slug>/SKILL.md`.
   ## The model writes the graph and `validateSkillGraph` — the same
@@ -2115,20 +2151,33 @@ proc skillGraphPropose*(d: DashboardDeps, payload: JsonNode): JsonNode =
       errorText(exc)}
   let draft = jsonStr(answer.jget("text"))
   if draft.strip().len == 0:
-    return %*{"ok": false, "error": "the model answered without a graph"}
+    let stop = jsonStr(answer.jget("stop_reason"))
+    let why = if stop.len > 0:
+      " (stop_reason=" & stop & ", out=" & $answer.jget("out").getInt() &
+        ")"
+    else:
+      ""
+    return %*{"ok": false, "error": "the model answered without a graph" &
+      why}
   var graph: JsonNode
+  # Models wrap the JSON in fences or prose despite instructions
+  # (live free-model drafts did): extract the first balanced
+  # {...} span (string-aware, so prose braces after the object do
+  # not poison the parse).
+  let objectText = firstJsonObject(draft)
   try:
-    graph = parseJson(draft)
+    graph = parseJson(objectText)
   except JsonParsingError as exc:
     return %*{"ok": false, "error": "the draft is not JSON: " & exc.msg}
   try:
     discard validateSkillGraph(graph)
   except SkillGraphError as exc:
     return %*{"ok": false, "error": exc.msg}
-  # The draft travels back EXACTLY as the model wrote it (the raw text,
-  # not a re-serialized node): the human reviews that text, and `approve`
-  # compiles that text.
-  %*{"ok": true, "skill": slug, "graph": draft}
+  # The object travels back as extracted — a verbatim slice of what
+  # the model wrote, never re-serialized: the human reviews that
+  # text, and `approve` compiles that text (its strict parse would
+  # die on the fence/prose wrapper the extraction removed).
+  %*{"ok": true, "skill": slug, "graph": objectText}
 
 proc skillGraphInstallFailure(message: string): JsonNode =
   ## The approve failure shape: the same keys a success carries, so the
@@ -2303,9 +2352,15 @@ proc forkBundledSkill*(home: string, bundled: seq[string],
     return ForkSkillResult(error: why)
   var src = ""
   for dir in bundled:
-    let cand = absolutePath(dir) / slug / "SKILL.md"
-    if fileExists(cand):
-      src = cand
+    # Both shipped layouts: <dir>/<slug> and the community shelf
+    # <dir>/community/<slug> — the listing walk finds the nested
+    # form, so the fork must too or community skills cannot fork.
+    for cand in [absolutePath(dir) / slug / "SKILL.md",
+                 absolutePath(dir) / "community" / slug / "SKILL.md"]:
+      if fileExists(cand):
+        src = cand
+        break
+    if src.len > 0:
       break
   if src.len == 0:
     return ForkSkillResult(
