@@ -73,7 +73,6 @@ import ./schedule
 import ./search
 import ./skills
 import ./style
-import ./supervisor
 import ./telegram
 import ./triage
 import ./voice
