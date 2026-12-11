@@ -49,3 +49,10 @@ def test_stream_folds_delegation_events_into_pending_agents():
 
 def test_reopened_thread_passes_the_persisted_agents():
     assert "agents:m.meta.agents" in RENDER
+
+
+def test_reopened_thread_passes_the_persisted_node_timings():
+    # histItem folds meta.nodes (visit order, last visit per node wins)
+    # into the {name: {status, ms}} map nodesRow already draws live.
+    assert "m.meta.nodes" in RENDER
+    assert 'nodes[n.node] = {status: n.error ? "error" : "done", ms: n.ms}' in RENDER

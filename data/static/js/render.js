@@ -72,12 +72,21 @@ const stripToolNote = t => (t || "").replace(/\s*\[tools used: [\s\S]*$/, "").tr
 function histItem(m){
   if (m.role === "user") return {role:"user", text:m.content};
   const reply = stripToolNote(m.content);
-  if (m.meta) return {role:"waku", reply, gate:m.meta.gate, slot:m.meta.slot,
-                      graph:m.meta.graph, agents:m.meta.agents,
-                      report:m.meta.report, used:m.meta.used,
-                      tools:m.meta.tools, iterations:m.meta.iterations,
-                      latency_ms:m.meta.latency_ms, model:m.meta.model,
-                      receipt:m.meta.receipt};
+  if (m.meta){
+    // meta.nodes persists node_end timings in visit order; fold them into
+    // the {name: {status, ms}} map nodesRow draws, last visit per node
+    // winning — the same overwrite the live stream does on pending.nodes.
+    // Older meta without nodes folds to {} and draws no chips.
+    const nodes = {};
+    for (const n of (m.meta.nodes || []))
+      if (n && n.node) nodes[n.node] = {status: n.error ? "error" : "done", ms: n.ms};
+    return {role:"waku", reply, gate:m.meta.gate, slot:m.meta.slot,
+            graph:m.meta.graph, agents:m.meta.agents, nodes,
+            report:m.meta.report, used:m.meta.used,
+            tools:m.meta.tools, iterations:m.meta.iterations,
+            latency_ms:m.meta.latency_ms, model:m.meta.model,
+            receipt:m.meta.receipt};
+  }
   return {role:"waku", reply, historical:true};
 }
 

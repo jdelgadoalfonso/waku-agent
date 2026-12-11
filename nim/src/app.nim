@@ -373,6 +373,10 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
   var completions: seq[JsonNode] = @[]
   var agentCosts: seq[JsonNode] = @[]
   var failedAgents: seq[string] = @[]
+  # Graph node timings in visit order, minimal {node, ms, error} only:
+  # the live card draws them from pending.nodes, and a reopened thread
+  # can only draw what the meta kept.
+  var turnNodes: seq[JsonNode] = @[]
   # Pricing snapshot for agent costs: a `var Waku` cannot be captured by
   # the closure below, and the raw child cost carries tokens, not
   # dollars — the live stream prices it in the dashboard observer, the
@@ -411,6 +415,9 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
           ev.jget("usage") else: ev
         priced["cost_usd"] = %llmCost(turnProvider, costModel, usage)
         agentCosts.add(priced)
+    elif kind == "node_end":
+      turnNodes.add(%*{"node": ev.jget("node"), "ms": ev.jget("ms"),
+                       "error": copy(ev.jget("error"))})
     elif kind == "graph_end":
       captured["graph_path"] = copy(ev.jget("path"))
   let notify = compose(observer, w.tracer.tracerEvent(), capture)
@@ -489,6 +496,7 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
     else: newJNull()),
     "agents": doneAgents(delegations, completions, agentCosts,
                          failedAgents),
+    "nodes": turnNodes,
     "iterations": res.iterations,
     "latency_ms": int((getMonoTime() - t0).inMilliseconds),
     "tools": metaTools,

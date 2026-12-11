@@ -138,6 +138,7 @@ suite "phase 4c respond":
     assert meta["tools"].len == 0
     assert meta["gate"].kind == JNull
     assert meta["graph"].kind == JNull
+    assert meta["nodes"].len == 0
     assert meta["latency_ms"].getInt() >= 0
     # canonical render: the space after ':' pins json.dumps shape
     let raw = db.getAllRows(
@@ -333,6 +334,10 @@ suite "phase 4c graph door":
       graphTurn = proc(msg: string, n: Observer,
                        s: bool): tuple[answered: bool,
                                        res: LoopResult] =
+        n("node_end", %*{"node": "classify", "ms": 12})
+        n("node_end", %*{"node": "gather", "ms": 0})
+        n("node_end", %*{"node": "delegate_agent", "ms": 300,
+                          "error": "boom"})
         n("route", %*{"target": "delegate_agent", "reason": "brief"})
         n("triage", %*{"route": "brief",
                         "reason": "morning briefing request"})
@@ -368,6 +373,10 @@ suite "phase 4c graph door":
     assert meta["agents"][0]["cost"].getFloat() == 0.5
     assert meta["agents"][1]["agent"].getStr() == "gather"
     assert meta["agents"][1]["cost"].getFloat() > 0.0
+    assert meta["nodes"] == %*[
+      {"node": "classify", "ms": 12, "error": nil},
+      {"node": "gather", "ms": 0, "error": nil},
+      {"node": "delegate_agent", "ms": 300, "error": "boom"}]
     db.close()
     removeDir(home)
 
