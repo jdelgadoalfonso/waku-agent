@@ -165,6 +165,206 @@ suite "built turns":
     assert built["story"][0]["part"].getStr() == "question"
     assert built["scores"].kind == JArray
 
+suite "delegated waterfall":
+  test "delegation, nodes, worker and cost rows in trace order, money once":
+    # Completion cost_usd=0.5 wins over the same agent's cost event
+    # (0.25): the turn totals 0.5 for that agent, never 0.75 — the
+    # `doneAgents` precedence, mirrored in the rows' counted usd.
+    let turn = %*{"turn_id": "t_d", "ts": "2026-10-05T10:00:00.000+00:00",
+      "user_message": "brief me", "events": [
+        {"type": "triage", "route": "brief", "reason": "morning briefing",
+         "ts": "2026-10-05T10:00:00.000+00:00"},
+        {"type": "node_end", "workflow": "triage", "node": "classify",
+         "ms": 120, "error": newJNull(),
+         "ts": "2026-10-05T10:00:01.000+00:00"},
+        {"type": "route", "workflow": "triage", "router": "gather",
+         "target": "delegate_agent", "reason": "brief",
+         "ts": "2026-10-05T10:00:02.000+00:00"},
+        {"type": "node_end", "workflow": "triage", "node": "gather",
+         "ms": 40, "error": newJNull(),
+         "ts": "2026-10-05T10:00:03.000+00:00"},
+        {"type": "delegation", "workflow": "brief",
+         "router": "orchestrator", "target": "brief",
+         "reason": "morning briefing", "turn_id": "t_d",
+         "ts": "2026-10-05T10:00:04.000+00:00"},
+        {"type": "cost", "agent": "brief", "turn_id": "t_d",
+         "model": "m", "cost_usd": 0.25, "usage": {"in": 100, "out": 10},
+         "ts": "2026-10-05T10:00:05.000+00:00"},
+        {"type": "worker_done", "agent": "brief", "turn_id": "t_d",
+         "route": "brief", "path": ["brief"], "cost_usd": 0.5,
+         "ts": "2026-10-05T10:00:06.000+00:00"},
+        {"type": "node_end", "workflow": "triage", "node": "delegate_agent",
+         "ms": 2500, "error": newJNull(),
+         "ts": "2026-10-05T10:00:07.000+00:00"}]}
+    let built = buildTurn(turn, @[], "", "")
+    let steps = built["steps"]
+    var kinds: seq[string] = @[]
+    for s in steps:
+      kinds.add(s["kind"].getStr())
+    assert kinds == @["triage", "node_end", "route", "node_end",
+      "delegation", "cost", "worker_done", "node_end"]
+    assert steps[1]["span"].getStr() == "node"
+    assert steps[1]["node"].getStr() == "classify"
+    assert steps[1]["duration_ms"].getInt() == 120
+    assert steps[1]["ok"].getBool()
+    assert steps[3]["node"].getStr() == "gather"
+    assert steps[3]["duration_ms"].getInt() == 40
+    assert steps[7]["node"].getStr() == "delegate_agent"
+    assert steps[7]["duration_ms"].getInt() == 2500
+    assert steps[4]["agent"].getStr() == "brief",
+      "the delegation agent is the workflow, as stamped on the wire"
+    assert steps[4]["route"].getStr() == "brief"
+    assert steps[4]["detail"].getStr() == "brief: morning briefing"
+    assert steps[5]["agent"].getStr() == "brief"
+    assert steps[5]["priced_usd"].getFloat() == 0.25
+    assert steps[5]["usd"].getFloat() == 0.0,
+      "superseded by the completion: priced dollars stay, counted are 0"
+    assert steps[6]["agent"].getStr() == "brief"
+    assert steps[6]["path"].len == 1
+    assert steps[6]["path"][0].getStr() == "brief"
+    assert steps[6]["usd"].getFloat() == 0.5
+    assert steps[6]["priced_usd"].getFloat() == 0.5
+    assert steps[6]["ok"].getBool()
+    assert built["usd"].getFloat() == 0.5, "delegated dollars once, not both"
+    assert built["delegate_agent"].getStr() == "brief"
+    assert built["triage_route"].getStr() == "brief"
+    proc storyPart(name: string): JsonNode =
+      for p in built["story"]:
+        if p["part"].getStr() == name:
+          return p
+      newJNull()
+    assert storyPart("triage")["text"].getStr() == "triage brief"
+    assert storyPart("triage")["step"].getInt() == 0
+    assert storyPart("delegation")["text"].getStr() == "delegated to brief"
+    assert storyPart("delegation")["agent"].getStr() == "brief"
+    assert steps[storyPart("delegation")["step"].getInt()]["kind"].getStr() ==
+      "delegation"
+
+  test "cost dollars count when the completion carries none":
+    # The live gather/brief shape: the worker's cost line is the only
+    # charge and its done line carries no dollars.
+    let turn = %*{"turn_id": "t_c", "ts": "2026-10-05T10:00:00.000+00:00",
+      "user_message": "gather", "events": [
+        {"type": "delegation", "workflow": "brief",
+         "router": "orchestrator", "target": "brief",
+         "reason": "cover loop", "turn_id": "t_c",
+         "ts": "2026-10-05T10:00:00.000+00:00"},
+        {"type": "cost", "agent": "brief", "turn_id": "t_c",
+         "cost_usd": 0.25,
+         "ts": "2026-10-05T10:00:01.000+00:00"},
+        {"type": "worker_done", "agent": "brief", "turn_id": "t_c",
+         "route": "brief", "path": ["brief"],
+         "ts": "2026-10-05T10:00:02.000+00:00"}]}
+    let built = buildTurn(turn, @[], "", "")
+    assert built["usd"].getFloat() == 0.25
+    assert built["steps"][1]["usd"].getFloat() == 0.25
+    assert built["steps"][1]["priced_usd"].getFloat() == 0.25
+    assert not built["steps"][2].hasKey("usd")
+    assert built["delegate_agent"].getStr() == "brief"
+
+  test "failed nodes and workers carry their error onto the turn":
+    let turn = %*{"turn_id": "t_e", "ts": "2026-10-05T10:00:00.000+00:00",
+      "user_message": "x", "events": [
+        {"type": "node_end", "node": "gather", "ms": 30, "error": "boom",
+         "ts": "2026-10-05T10:00:00.000+00:00"},
+        {"type": "worker_error", "agent": "brief", "turn_id": "t_e",
+         "message": "brief failed: nope",
+         "ts": "2026-10-05T10:00:01.000+00:00"},
+        {"type": "delegation_error", "agent": "brief", "turn_id": "t_e",
+         "route": "brief", "reason": "cover loop",
+         "error": "worker timed out",
+         "ts": "2026-10-05T10:00:02.000+00:00"}]}
+    let built = buildTurn(turn, @[], "", "")
+    let steps = built["steps"]
+    assert steps[0]["kind"].getStr() == "node_end"
+    assert not steps[0]["ok"].getBool()
+    assert steps[0]["error"].getStr() == "boom"
+    assert steps[1]["kind"].getStr() == "worker_error"
+    assert not steps[1]["ok"].getBool()
+    assert steps[1]["error"].getStr() == "brief failed: nope"
+    assert steps[2]["kind"].getStr() == "delegation_error"
+    assert not steps[2]["ok"].getBool()
+    assert steps[2]["error"].getStr() == "worker timed out"
+    assert built["errors"].len == 3
+    assert built["errors"][0]["tool"].getStr() == "gather"
+    assert built["errors"][1]["tool"].getStr() == "brief"
+    assert built["errors"][1]["error"].getStr() == "brief failed: nope"
+
+  test "cost rows need an agent stamp and price their usage":
+    assert stepRow(%*{"type": "cost", "agent": "brief",
+      "cost_usd": 0.25})["kind"].getStr() == "cost"
+    assert stepRow(%*{"type": "cost", "cost_usd": 0.25}).kind == JNull,
+      "an unstamped cost keeps its old behaviour: no row"
+    assert stepRow(%*{"type": "cost", "agent": "orchestrator",
+      "cost_usd": 0.25}).kind == JNull
+    assert stepRow(%*{"type": "cost", "agent": "brief",
+      "cost": 0.25})["usd"].getFloat() == 0.25,
+      "the older `cost` key prices the row when `cost_usd` is absent"
+    let priced = stepRow(%*{"type": "cost", "agent": "brief",
+      "provider": "p", "model": "m",
+      "usage": {"in": 10, "out": 2}}, @[], "p", "m")
+    assert priced["usd"].getFloat() == llmCost("p", "m",
+      %*{"in": 10, "out": 2})
+    let node = stepRow(%*{"type": "node_end", "node": "classify",
+      "ms": 120, "error": newJNull()})
+    assert node["kind"].getStr() == "node_end"
+    assert node["span"].getStr() == "node"
+    assert node["duration_ms"].getInt() == 120
+    assert node["ok"].getBool()
+    let del = stepRow(%*{"type": "delegation", "workflow": "brief",
+      "target": "brief", "reason": "r"})
+    assert del["agent"].getStr() == "brief"
+    assert del["route"].getStr() == "brief"
+    assert del["detail"].getStr() == "brief: r"
+
+  test "a plain turn names no delegate and gains no story part":
+    let turn = %*{"turn_id": "t_1", "ts": "2026-10-05T10:00:00.000+00:00",
+      "user_message": "hi", "events": [
+        {"type": "gate", "decision": "skip",
+         "ts": "2026-10-05T10:00:00.000+00:00"},
+        {"type": "llm", "usage": {"in": 10, "out": 2},
+         "stop_reason": "end_turn",
+         "ts": "2026-10-05T10:00:01.000+00:00"}]}
+    let built = buildTurn(turn, @[], "", "")
+    assert built.hasKey("delegate_agent")
+    assert built["delegate_agent"].kind == JNull
+    assert built["triage_route"].kind == JNull
+    for p in built["story"]:
+      assert p["part"].getStr() notin ["triage", "delegation"]
+
+  test "the delegate_agent route names the agent when no edge landed":
+    # Fail-open left no delegation event in the trace; the route to
+    # `delegate_agent` still carries the picked agent as its reason.
+    let turn = %*{"turn_id": "t_r", "ts": "2026-10-05T10:00:00.000+00:00",
+      "user_message": "brief me", "events": [
+        {"type": "route", "workflow": "triage", "router": "gather",
+         "target": "delegate_agent", "reason": "brief",
+         "ts": "2026-10-05T10:00:00.000+00:00"}]}
+    let built = buildTurn(turn, @[], "", "")
+    assert built["delegate_agent"].getStr() == "brief"
+    assert built["triage_route"].kind == JNull
+    var found = newJNull()
+    for p in built["story"]:
+      if p["part"].getStr() == "delegation":
+        found = p
+    assert found["text"].getStr() == "delegated to brief"
+    assert found["agent"].getStr() == "brief"
+    assert found["step"].getInt() == 0
+
+  test "a stamped tool row carries its agent; unstamped is unchanged":
+    # T3: a worker's tool call lands in the trace stamped by agent
+    # (the parent stamps every child line), so the row can attribute
+    # it. A row nobody stamped gains no key at all — its shape is
+    # byte-identical to before.
+    let stamped = stepRow(%*{"type": "tool", "tool": "echo",
+      "agent": "brief", "duration_ms": 4, "output": "hi"})
+    assert stamped["kind"].getStr() == "tool"
+    assert stamped["agent"].getStr() == "brief"
+    let plain = stepRow(%*{"type": "tool", "tool": "echo",
+      "duration_ms": 4, "output": "hi"})
+    assert plain["kind"].getStr() == "tool"
+    assert not plain.hasKey("agent")
+
 suite "turn-eval wiring":
   test "build_turn runs the five code checks, then stored scores":
     let turn = %*{"turn_id": "t_9", "ts": "2026-10-05T10:00:00.000+00:00",

@@ -100,6 +100,7 @@ function obsStepName(s){
     if (s.source === "waku_memory" && s.span === "retrieval" && s.results != null) name += ` · ${s.results} came back`;
     if (!s.ok) name += " " + uiBadge("error", "bad");
     detail.push(`<span class="obs-io">source</span> ${obsSource(s.source)}`);
+    if (s.agent) detail.push(`<span class="obs-io">agent</span> ${esc(s.agent)}`);
     if (s.source === "waku_memory" && s.span === "retrieval"){
       if (s.query) detail.push(`<span class="obs-io">query</span> “${esc(s.query)}”`);
       detail.push(uiLink("see the match on waku.one", matchesUrl(s.retrieval_trace_id)));
@@ -112,6 +113,26 @@ function obsStepName(s){
     (s.facts || []).forEach(f => detail.push(esc(f)));
   } else if (s.kind === "report"){
     name = `report saved${s.title ? " · " + esc(s.title) : ""}`;
+  } else if (s.kind === "node_end"){
+    name = esc(s.node || s.agent || "node");
+    if (!s.ok) name += " " + uiBadge("error", "bad");
+    if (s.agent) detail.push(`<span class="obs-io">agent</span> ${esc(s.agent)}`);
+    if (s.error) detail.push(`<span class="obs-io">error</span> ${esc(s.error)}`);
+  } else if (s.kind === "delegation"){
+    name = s.agent ? `delegated to <code>${esc(s.agent)}</code>` : "delegated";
+    if (s.detail) detail.push(esc(s.detail));
+    else if (s.route) detail.push(`<span class="obs-io">route</span> <code>${esc(s.route)}</code>`);
+  } else if (s.kind === "worker_done" || s.kind === "worker_error" || s.kind === "delegation_error"){
+    name = s.agent ? `<code>${esc(s.agent)}</code>` : esc(s.kind);
+    if (s.kind !== "worker_done" || !s.ok) name += " " + uiBadge("error", "bad");
+    if (s.path && s.path.length) detail.push(`<span class="obs-io">path</span> ${s.path.map(esc).join(" → ")}`);
+    if (s.error) detail.push(`<span class="obs-io">error</span> ${esc(s.error)}`);
+    else if (s.detail) detail.push(esc(s.detail));
+  } else if (s.kind === "cost"){
+    name = s.agent ? `cost <code>${esc(s.agent)}</code>` : "cost";
+    if (s.priced_usd != null && s.priced_usd !== s.usd)
+      detail.push(`priced ${obsUsd(s.priced_usd)} covered by the worker completion`);
+    if (s.model) detail.push(`<span class="obs-io">model</span> <code>${esc(s.model)}</code>`);
   } else {
     name = esc(s.detail || s.kind || "");
   }

@@ -239,6 +239,46 @@ proc eventRoute(ev: JsonNode): string =
   if result.len == 0:
     result = ev.jget("target").getStr()
 
+proc numericCost(ev: JsonNode): tuple[present: bool, usd: float] =
+  ## One event's priced dollars and whether it named any: `cost_usd`
+  ## wins over `cost` when both are numeric (they name one charge),
+  ## like `eventCost` — but an explicit 0 stays distinguishable from
+  ## no dollars at all, which the delegated-total precedence needs.
+  for key in ["cost_usd", "cost"]:
+    let n = ev.jget(key)
+    if n.kind == JFloat:
+      return (true, n.getFloat())
+    if n.kind == JInt:
+      return (true, float(n.getBiggestInt()))
+  (false, 0.0)
+
+proc eventError(ev: JsonNode): string =
+  ## The failure words one event carries: its `error`, else the
+  ## `message` a worker's error line is stamped with. Empty when the
+  ## event failed silently or did not fail.
+  result = ev.jget("error").getStr()
+  if result.len == 0:
+    result = ev.jget("message").getStr()
+
+proc roundUsd(v: float): float =
+  round(v * 1e6) / 1e6
+
+proc moneyFields(row: var JsonNode, ev: JsonNode) =
+  ## The counted and priced dollars of one delegated money row: both
+  ## start at the event's own charge, and `buildTurn` zeroes the
+  ## counted `usd` of a row a completion supersedes, keeping
+  ## `priced_usd` as the record of what the event named.
+  let (present, usd) = numericCost(ev)
+  if present:
+    row["priced_usd"] = %roundUsd(usd)
+    row["usd"] = %roundUsd(usd)
+
+proc pathOf(ev: JsonNode): JsonNode =
+  ## The routing path a worker completion travelled, copied; an
+  ## absent or misshapen path reads as no path, never an error.
+  let p = ev.jget("path")
+  if p.kind == JArray: copy(p) else: newJArray()
+
 proc rowIndex(names: openArray[string], name: string): int =
   ## Position of `name` in `names`, or -1. A plain scan keeps the rows in
   ## first-appearance order, which is stable across reads of one trace.
@@ -345,19 +385,28 @@ proc preview*(value: JsonNode, limit: int = argsChars): JsonNode =
 proc stepRow*(ev: JsonNode, servers: openArray[string] = [],
     provider: string = "", model: string = ""): JsonNode =
   ## One waterfall row from one trace event, or null for an event the
-  ## waterfall does not draw (graph bookkeeping, scores).
+  ## waterfall does not draw (graph bookkeeping — `graph_start`,
+  ## `node_start`, `graph_end` — and scores). A delegated turn draws
+  ## its graph nodes (`node_end`), the delegation edge, the worker's
+  ## end (`worker_done`/`worker_error`/`delegation_error`) and an
+  ## agent-stamped `cost`; an unstamped or orchestrator `cost` keeps
+  ## the old behaviour and draws nothing.
   if ev.kind != JObject:
     return newJNull()
   let kind = ev.jget("type").getStr()
   if kind notin ["gate", "llm", "tool", "consolidation", "report",
-      "receipt", "triage", "route"]:
+      "receipt", "triage", "route", "node_end", "delegation",
+      "worker_done", "worker_error", "delegation_error", "cost"]:
     return newJNull()
   let span = case kind
     of "gate": "gate"
     of "llm": "llm"
     of "consolidation", "report": "memory_write"
     of "receipt": "receipt"
-    of "triage", "route": "route"
+    of "triage", "route", "delegation": "route"
+    of "node_end": "node"
+    of "worker_done", "worker_error", "delegation_error": "agent"
+    of "cost": "cost"
     else: ""
   result = %*{"kind": kind, "span": span, "ts": ev.jget("ts")}
   let node = ev.jget("node")
@@ -409,6 +458,12 @@ proc stepRow*(ev: JsonNode, servers: openArray[string] = [],
       result["error"] = copy(info.jget("error"))
     let ms = ev.jget("duration_ms")
     result["duration_ms"] = if ms.kind == JInt: copy(ms) else: newJNull()
+    # T3: a tool call a worker made lands stamped by agent (the
+    # parent stamps every child line); carry the stamp when there is
+    # one so the row attributes it. An unstamped row gains no key.
+    let stepAgent = agentName(ev)
+    if stepAgent.len > 0:
+      result["agent"] = %stepAgent
     if info.hasKey("cost_usd"):
       result["usd"] = copy(info.jget("cost_usd"))
     if info.hasKey("endpoint_id"):
@@ -454,6 +509,9 @@ proc stepRow*(ev: JsonNode, servers: openArray[string] = [],
     result["estimate"] = if m.kind == JObject and m.hasKey("estimate"):
       copy(m.jget("estimate")) else: %true
   of "triage", "route":
+    result["route"] = %ev.jget("route").getStr()
+    result["target"] = %ev.jget("target").getStr()
+    result["reason"] = %(trimText(ev.jget("reason").getStr(), 160))
     var detail = ev.jget("target").getStr()
     if detail.len == 0:
       detail = ev.jget("route").getStr()
@@ -461,6 +519,89 @@ proc stepRow*(ev: JsonNode, servers: openArray[string] = [],
     if reason.len > 0:
       detail = detail & ": " & reason
     result["detail"] = %(trimText(detail, 160))
+  of "node_end":
+    # One graph node visit finished: the node is the label (the base
+    # row already carries it), `ms` is its time, and `ok` its error
+    # status — the same three the live node chips draw.
+    let errText = eventError(ev)
+    result["agent"] = %agentName(ev)
+    result["workflow"] = %ev.jget("workflow").getStr()
+    let ms = ev.jget("ms")
+    result["duration_ms"] = if ms.kind == JInt: copy(ms)
+      elif ms.kind == JFloat: %int(ms.getFloat())
+      else: newJNull()
+    result["ok"] = %(errText.len == 0)
+    if errText.len > 0:
+      result["error"] = %(trimText(errText, 160))
+  of "delegation":
+    # The orchestrator -> worker edge: the agent is the event's
+    # `workflow` (its `toAgent`), the route its `target`, and the
+    # detail carries both route and reason, like a triage row.
+    let agent = agentName(ev)
+    var route = ev.jget("target").getStr()
+    if route.len == 0:
+      route = ev.jget("route").getStr()
+    let reason = ev.jget("reason").getStr()
+    result["agent"] = %agent
+    result["route"] = %route
+    result["reason"] = %(trimText(reason, 160))
+    var detail = route
+    if reason.len > 0:
+      detail = (if detail.len > 0: detail & ": " else: "") & reason
+    result["detail"] = %(trimText(detail, 160))
+  of "worker_done", "worker_error", "delegation_error":
+    # How a worker ended: its agent, the route it was sent on, the
+    # path it travelled, and — for the failures — its error words.
+    # `delegation_error` is the parent's own failure note (timeout,
+    # EOF, a refused write-back), so it never reads as a success.
+    let agent = agentName(ev)
+    var route = ev.jget("route").getStr()
+    if route.len == 0:
+      route = ev.jget("target").getStr()
+    let errText = eventError(ev)
+    result["agent"] = %agent
+    result["route"] = %route
+    result["reason"] = %(trimText(ev.jget("reason").getStr(), 160))
+    result["path"] = pathOf(ev)
+    result["ok"] = %(kind == "worker_done" and errText.len == 0)
+    if errText.len > 0:
+      result["error"] = %(trimText(errText, 160))
+      result["detail"] = %(trimText(errText, 160))
+    else:
+      var parts: seq[string] = @[]
+      for item in result["path"]:
+        parts.add(if item.kind == JString: item.getStr() else: $item)
+      result["detail"] = %(trimText(parts.join(" -> "), 160))
+    moneyFields(result, ev)
+  of "cost":
+    # A worker's own charge, stamped with its agent (slice 10): the
+    # tracer usually priced it already (`cost_usd`); an unpriced line
+    # prices its usage here, through the same table an llm row uses.
+    # Only an agent's charge draws — the orchestrator's costs are
+    # its llm rows, as before.
+    let agent = agentName(ev)
+    if agent.len == 0 or agent == orchestratorAgent:
+      return newJNull()
+    let usageNode = ev.jget("usage")
+    let usageObj = if usageNode.kind == JObject: usageNode else: ev
+    let callModel = ev.jget("model").getStr()
+    let modelName = if callModel.len > 0: callModel else: model
+    proc usageNum2(key: string): int =
+      let v = usageObj.jget(key)
+      if v.kind == JInt: max(int(v.getBiggestInt()), 0) else: 0
+    let (hasPriced, priced0) = numericCost(ev)
+    var priced = priced0
+    if not hasPriced:
+      let prov = ev.jget("provider").getStr()
+      priced = llmCost(if prov.len > 0: prov else: provider,
+                        modelName, usageObj)
+    result["agent"] = %agent
+    result["model"] = %modelName
+    result["detail"] = %agent
+    result["in"] = %usageNum2("in")
+    result["out"] = %usageNum2("out")
+    result["priced_usd"] = %roundUsd(priced)
+    result["usd"] = %roundUsd(priced)
   else:
     return newJNull()
   return result
@@ -610,10 +751,13 @@ proc graphOf*(events: JsonNode): JsonNode =
      "ms": ms, "error": err}
 
 proc storyOf*(turn: JsonNode): seq[JsonNode] =
-  ## The turn in one line, in order: question, the gate, memories used,
-  ## loops (and the final answer, when they hit the limit), treg
-  ## endpoint calls and their dollars, a saved report. Each part names
-  ## the row it opens.
+  ## The turn in one line, in order: question, the triage route and
+  ## any delegation it made (`triage <route>`, `delegated to <agent>`),
+  ## the gate, memories used, loops (and the final answer, when they
+  ## hit the limit), treg endpoint calls and their dollars, a saved
+  ## report. Each part names the row it opens. The triage and
+  ## delegation parts appear only on a turn that has them, so every
+  ## older headline reads exactly as it did.
   let steps = turn.jget("steps")
   proc first(kinds: openArray[string]): int =
     if steps.kind != JArray:
@@ -626,6 +770,47 @@ proc storyOf*(turn: JsonNode): seq[JsonNode] =
         return i
     -1
   result = @[%*{"part": "question", "text": "question"}]
+  let triageIdx = first(["triage"])
+  if triageIdx >= 0:
+    var triageRoute = steps[triageIdx].jget("route").getStr()
+    if triageRoute.len == 0:
+      # A row built before `route` rode it: the detail's head is it
+      # (`brief: morning briefing`).
+      triageRoute = steps[triageIdx].jget("detail").getStr().split(":")[0].strip()
+    if triageRoute.len > 0:
+      result.add(%*{"part": "triage", "text": "triage " & triageRoute,
+        "step": triageIdx, "route": triageRoute})
+  var delIdx = first(["delegation"])
+  var delAgent = ""
+  var delRoute = ""
+  if delIdx >= 0:
+    delAgent = steps[delIdx].jget("agent").getStr()
+    delRoute = steps[delIdx].jget("route").getStr()
+  elif steps.kind == JArray:
+    # No delegation edge reached the trace (fail-open): the route to
+    # `delegate_agent` still names the agent it picked, in its reason.
+    for i in 0 ..< steps.len:
+      let s = steps[i]
+      if s.kind == JObject and s.jget("kind").getStr() == "route" and
+          s.jget("target").getStr() == "delegate_agent":
+        delIdx = i
+        delAgent = s.jget("reason").getStr()
+        if delAgent.len == 0:
+          let parts = s.jget("detail").getStr().split(": ")
+          if parts.len > 1:
+            delAgent = parts[1].strip()
+        delRoute = delAgent
+        break
+  if delIdx >= 0:
+    var part = %*{"part": "delegation",
+      "text": (if delAgent.len > 0: "delegated to " & delAgent
+               else: "delegated"),
+      "step": delIdx}
+    if delAgent.len > 0:
+      part["agent"] = %delAgent
+    if delRoute.len > 0:
+      part["route"] = %delRoute
+    result.add(part)
   let gate = turn.jget("gate").getStr()
   if gate.len > 0:
     result.add(%*{"part": "gate", "text": "gate " & gate,
@@ -723,8 +908,16 @@ proc turnErrors*(steps: seq[JsonNode]): seq[JsonNode] =
       let err = s.jget("error").getStr()
       let firstLine = if err.len > 0: err.strip().split("\n", 1)[0]
                       else: "failed"
+      # A failed tool names itself; a failed node or worker has no
+      # tool, so the notice names its agent, then its node.
+      var toolName = s.jget("tool").getStr()
+      if toolName.len == 0:
+        toolName = s.jget("agent").getStr()
+      if toolName.len == 0:
+        let n = s.jget("node")
+        toolName = if n.kind == JString: n.getStr() else: ""
       result.add(%*{"step": i, "loop": s.jget("loop"),
-        "phase": s.jget("phase"), "tool": s.jget("tool").getStr(),
+        "phase": s.jget("phase"), "tool": toolName,
         "endpoint_id": s.jget("endpoint_id"),
         "error": firstLine[0 ..< min(errorChars, firstLine.len)]})
 
@@ -771,13 +964,66 @@ proc buildTurn*(turn: JsonNode, servers: openArray[string] = [],
     if ok:
       previous = ms
   let loops = groupLoops(steps)
+  # Delegated dollars, exactly once per agent — the precedence
+  # `aggregate.doneAgents` uses for a delegation row, mirrored here
+  # for the turn total: the agent's first completion
+  # (`worker_done`/`worker_error`) counts when it carries priced
+  # dollars; otherwise the agent's `cost` rows count. A superseded
+  # row keeps its `priced_usd` and its counted `usd` reads 0, so the
+  # rows a reader can add up are the dollars the total carries. A
+  # `delegation_error` is a failure annotation, never the counted
+  # charge (app keeps it out of completions the same way). A receipt
+  # below still replaces the whole total, as it always has.
+  block:
+    proc pricedOf(s: JsonNode): tuple[present: bool, usd: float] =
+      let p = s.jget("priced_usd")
+      if p.kind == JFloat:
+        (true, p.getFloat())
+      elif p.kind == JInt:
+        (true, float(p.getBiggestInt()))
+      else:
+        (false, 0.0)
+    var moneyAgents: seq[string] = @[]
+    for s in steps:
+      if s.kind == JObject and s.jget("kind").getStr() in
+          ["cost", "worker_done", "worker_error", "delegation_error"]:
+        let a = s.jget("agent").getStr()
+        if a notin moneyAgents:
+          moneyAgents.add(a)
+    for agent in moneyAgents:
+      var firstComp = -1
+      var compPresent = false
+      var compUsd = 0.0
+      for i in 0 ..< steps.len:
+        let s = steps[i]
+        if s.kind == JObject and s.jget("kind").getStr() in
+            ["worker_done", "worker_error"] and
+            s.jget("agent").getStr() == agent:
+          firstComp = i
+          let p = pricedOf(s)
+          compPresent = p.present
+          compUsd = p.usd
+          break
+      let compWins = firstComp >= 0 and compPresent and compUsd != 0.0
+      for i in 0 ..< steps.len:
+        let s = steps[i]
+        if s.kind != JObject or s.jget("agent").getStr() != agent:
+          continue
+        let k = s.jget("kind").getStr()
+        if k == "cost":
+          if compWins and s.hasKey("usd"):
+            steps[i]["usd"] = %0.0
+        elif k in ["worker_done", "worker_error", "delegation_error"]:
+          if s.hasKey("usd") and not (compWins and i == firstComp):
+            steps[i]["usd"] = %0.0
   var receiptRow = newJNull()
   for s in steps:
     if s.jget("kind").getStr() == "receipt":
       receiptRow = s
   var stepsUsd = 0.0
   for s in steps:
-    if s.jget("kind").getStr() in ["llm", "tool", "memory"]:
+    if s.jget("kind").getStr() in ["llm", "tool", "memory", "cost",
+        "worker_done", "worker_error"]:
       let u = s.jget("usd")
       if u.kind == JFloat:
         stepsUsd += u.getFloat()
@@ -813,6 +1059,27 @@ proc buildTurn*(turn: JsonNode, servers: openArray[string] = [],
     if s.jget("kind").getStr() == "gate":
       gate = copy(s.jget("decision"))
       break
+  # The headline's names, as additive payload fields: the triage
+  # route this turn took and the agent it delegated to (the
+  # delegation edge's agent, else the `delegate_agent` route's
+  # reason). Null on a turn that never delegated, so readers that
+  # predate them see only new keys.
+  var delegateAgent = ""
+  var triageRoute = ""
+  for s in steps:
+    let k = s.jget("kind").getStr()
+    if triageRoute.len == 0 and k == "triage":
+      triageRoute = s.jget("route").getStr()
+      if triageRoute.len == 0:
+        triageRoute = s.jget("detail").getStr().split(":")[0].strip()
+    if delegateAgent.len == 0 and k == "delegation":
+      delegateAgent = s.jget("agent").getStr()
+  if delegateAgent.len == 0:
+    for s in steps:
+      if s.jget("kind").getStr() == "route" and
+          s.jget("target").getStr() == "delegate_agent":
+        delegateAgent = s.jget("reason").getStr()
+        break
   var toolCalls = 0
   var tokensIn = 0
   var tokensOut = 0
@@ -848,6 +1115,10 @@ proc buildTurn*(turn: JsonNode, servers: openArray[string] = [],
     "tokens_in": tokensIn,
     "tokens_out": tokensOut,
     "graph": graphOf(events),
+    "delegate_agent": (if delegateAgent.len > 0: %delegateAgent
+                       else: newJNull()),
+    "triage_route": (if triageRoute.len > 0: %triageRoute
+                     else: newJNull()),
     "hotspots": hotspots(steps),
     "errors": turnErrors(steps),
     "steps": steps}

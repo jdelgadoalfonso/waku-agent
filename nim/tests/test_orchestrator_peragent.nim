@@ -165,3 +165,51 @@ suite "lot 3 t3.4 per-agent observability":
     check rows.len == 1
     check rows[0]["state"].getStr() == "done"
     check rows[0]["pid"].getInt() == 4242
+
+  test "a delegated turn in the payload names its agent and totals once":
+    # The waterfall half of the same trace: delegation/node/worker/cost
+    # rows ride the built turn, the story names the delegate, and the
+    # per-agent roll-up above keeps summing the agent's own events.
+    let home = getTempDir() / "obs-delegated-turn"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home / "traces")
+    writeFile(home / "traces" / "2026-10-05.jsonl", @[
+      $(%*{"type": "turn_start", "turn_id": "tu1",
+           "ts": "2026-10-05T10:00:00.000+00:00", "user_message": "brief me"}),
+      $(%*{"type": "triage", "turn_id": "tu1", "route": "brief",
+           "reason": "morning briefing",
+           "ts": "2026-10-05T10:00:01.000+00:00"}),
+      $(%*{"type": "delegation", "workflow": "brief",
+           "router": "orchestrator", "target": "brief",
+           "reason": "morning briefing", "turn_id": "tu1",
+           "ts": "2026-10-05T10:00:02.000+00:00"}),
+      $(%*{"type": "cost", "agent": "brief", "turn_id": "tu1",
+           "cost_usd": 0.25,
+           "ts": "2026-10-05T10:00:03.000+00:00"}),
+      $(%*{"type": "worker_done", "agent": "brief", "turn_id": "tu1",
+           "route": "brief", "path": ["brief"],
+           "ts": "2026-10-05T10:00:04.000+00:00"}),
+      $(%*{"type": "node_end", "turn_id": "tu1", "node": "delegate_agent",
+           "ms": 2500, "error": newJNull(),
+           "ts": "2026-10-05T10:00:05.000+00:00"}),
+      $(%*{"type": "turn_end", "turn_id": "tu1",
+           "ts": "2026-10-05T10:00:06.000+00:00", "reply": "briefing",
+           "iterations": 1})
+    ].join("\n") & "\n")
+    let p = payload(home, "p", "m", "7d", 1760000000000'i64)
+    check p["turns"].len == 1
+    check p["turns"][0]["delegate_agent"].getStr() == "brief"
+    check p["turns"][0]["usd"].getFloat() == 0.25
+    var kinds: seq[string] = @[]
+    for s in p["turns"][0]["steps"]:
+      kinds.add(s["kind"].getStr())
+    check kinds == @["triage", "delegation", "cost", "worker_done", "node_end"]
+    var storyText = ""
+    for part in p["turns"][0]["story"]:
+      storyText &= part["text"].getStr() & "|"
+    check "delegated to brief" in storyText
+    check p["agents"].len == 1
+    check p["agents"][0]["agent"].getStr() == "brief"
+    check p["agents"][0]["cost"].getFloat() == 0.25
+    removeDir(home)
