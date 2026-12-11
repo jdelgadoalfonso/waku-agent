@@ -17,6 +17,7 @@ import std/math
 import std/os
 import std/strutils
 import std/syncio
+import std/tables
 import std/times
 
 import ./brain
@@ -130,33 +131,151 @@ proc inWindow*(ts: string, window: string, nowMs: int64): bool =
   ## path, which fails the `>= start` comparison the same way.
   inStartMs(ts, windowStartMs(window, nowMs))
 
-proc readEvents*(home: string): tuple[events: seq[JsonNode],
-    errors: seq[JsonNode], files: seq[string]] =
-  ## `(events, encoding errors, trace file names), oldest first`. Bad
-  ## lines are skipped; a missing traces dir reads empty. Encoding
-  ## errors stay empty (see the module header).
-  result = (events: @[], errors: @[], files: @[])
+type
+  traceCacheEntry = object
+    ## One trace file's parsed events plus the signature (size, last
+    ## write stamp) they were parsed at. Producers only append
+    ## (`trace.nim` opens with `fmAppend`), so any append changes the
+    ## size and invalidation is exact for every writer we own.
+    size: int64
+    mtime: Time
+    events: seq[JsonNode]
+
+var traceFileCache: Table[string, traceCacheEntry] =
+  initTable[string, traceCacheEntry]()
+  ## Parsed trace events by absolute path. The dashboard poll used to
+  ## re-read and re-parse every trace file on every cycle (B7: idle
+  ## CPU bursts that grew with total history); a poll now stats each
+  ## file and re-parses only the ones that changed. Process-lifetime
+  ## only, like the pricing catalog cache: a restart re-parses once.
+var traceParses = 0
+
+type
+  traceFileStamp = tuple[path: string, size: int64, mtime: Time]
+    ## One trace file's identity for change detection: every append
+    ## grows the size, every rewrite moves the stamp.
+
+var builtTurnsCache: tuple[home: string, provider: string, model: string,
+    serversKey: string, stamp: seq[traceFileStamp], built: seq[JsonNode]]
+var builtTurnsCacheSet = false
+var builtTurnsBuilds = 0
+  ## One-entry cache of `buildTurns` output, keyed by home +
+  ## provider/model/servers + the trace stamp. Building every turn's
+  ## steps and checks dominated an idle observability poll (~2s on
+  ## the live home); at idle nothing rebuilds. A skill-file edit or a
+  ## freshly learned price does not move the stamp, so the research
+  ## flag / prices ride along until the next trace write — display
+  ## facts only, declared.
+
+proc clearTraceCache*() =
+  ## Drop every cached trace parse and built turn. Test seam, like
+  ## `clearPriceCache`: suites share one process, and a rewritten
+  ## fixture file must not read back through a signature it
+  ## coincidentally matches.
+  traceFileCache.clear()
+  traceParses = 0
+  builtTurnsCacheSet = false
+  builtTurnsCache.built = @[]
+  builtTurnsBuilds = 0
+
+proc traceParseCount*(): int =
+  ## Trace files (re)parsed since the last `clearTraceCache`. The B7
+  ## pins assert on deltas: an unchanged poll parses nothing.
+  traceParses
+
+proc buildTurnsCount*(): int =
+  ## Full turn builds since the last `clearTraceCache`. The B7 pins
+  ## assert on deltas: an unchanged payload rebuilds nothing.
+  builtTurnsBuilds
+
+proc traceStampFor(home: string): seq[traceFileStamp] =
+  ## The (path, size, stamp) of every trace file, sorted by path —
+  ## equal iff no trace file appeared, vanished or changed.
   let dir = home / "traces"
+  var paths: seq[string] = @[]
   if dirExists(dir):
     for kind, path in walkDir(dir):
       if kind == pcFile and path.endsWith(".jsonl"):
-        result.files.add(extractFilename(path))
-  result.files = sorted(result.files)
-  for name in result.files:
-    var text = ""
+        paths.add(path)
+  paths = sorted(paths)
+  for path in paths:
     try:
-      text = readFile(dir / name)
+      let info = getFileInfo(path)
+      result.add((path: path, size: info.size,
+        mtime: info.lastWriteTime))
     except IOError, OSError:
-      continue
-    for line in text.splitLines():
+      result.add((path: path, size: -1'i64, mtime: fromUnix(0)))
+
+proc parseTraceFile(path: string): seq[JsonNode] =
+  ## One trace file's object events, bad lines skipped. Streams the
+  ## lines instead of slurping the file, so a huge day never lands
+  ## whole in memory on top of the parsed tree.
+  inc traceParses
+  try:
+    for line in lines(path):
       if line.strip().len == 0:
         continue
       try:
         let ev = parseJson(line)
         if ev.kind == JObject:
-          result.events.add(ev)
+          result.add(ev)
       except JsonParsingError:
         continue
+  except IOError, OSError:
+    discard
+
+proc cachedTraceEvents*(home: string): tuple[events: seq[JsonNode],
+    files: seq[string]] =
+  ## Every trace event in every `<home>/traces/*.jsonl`, oldest file
+  ## first, plus the sorted full paths. Unchanged files come from the
+  ## per-file cache above — readers only read the returned events
+  ## (grouping copies before it builds), so sharing the cached nodes
+  ## across polls is safe. A missing dir reads empty, and files that
+  ## vanished since the last read drop out of the cache.
+  result = (events: @[], files: @[])
+  let dir = home / "traces"
+  var paths: seq[string] = @[]
+  if dirExists(dir):
+    for kind, path in walkDir(dir):
+      if kind == pcFile and path.endsWith(".jsonl"):
+        paths.add(path)
+  paths = sorted(paths)
+  var stale: seq[string] = @[]
+  for k in traceFileCache.keys:
+    if k.startsWith(dir & "/") and k notin paths:
+      stale.add(k)
+  for k in stale:
+    traceFileCache.del(k)
+  for path in paths:
+    var info: FileInfo
+    try:
+      info = getFileInfo(path)
+    except IOError, OSError:
+      continue
+    var entry: traceCacheEntry
+    if path in traceFileCache and
+        traceFileCache[path].size == info.size and
+        traceFileCache[path].mtime == info.lastWriteTime:
+      entry = traceFileCache[path]
+    else:
+      entry = traceCacheEntry(size: info.size,
+        mtime: info.lastWriteTime, events: parseTraceFile(path))
+      traceFileCache[path] = entry
+    result.files.add(path)
+    for ev in entry.events:
+      result.events.add(ev)
+  return result
+
+proc readEvents*(home: string): tuple[events: seq[JsonNode],
+    errors: seq[JsonNode], files: seq[string]] =
+  ## `(events, encoding errors, trace file names), oldest first`. Bad
+  ## lines are skipped; a missing traces dir reads empty. Encoding
+  ## errors stay empty (see the module header). The events come from
+  ## `cachedTraceEvents`, so repeat reads at idle parse nothing.
+  let (events, files) = cachedTraceEvents(home)
+  result = (events: events, errors: @[], files: @[])
+  for f in files:
+    result.files.add(extractFilename(f))
   return result
 
 proc groupTurns*(events: seq[JsonNode]): seq[JsonNode] =
@@ -1388,18 +1507,61 @@ proc receiptModelUsd*(receipt: JsonNode): float =
             else: 0.0
   max(tot - tools, 0.0)
 
+type
+  ledgerCacheEntry = object
+    ## The ledger's (size, stamp) signature and parsed rows — same
+    ## append-only argument as the trace cache above: the ledger is
+    ## appended by `trace.nim`, so size catches every write we own.
+    size: int64
+    mtime: Time
+    rows: seq[JsonNode]
+
+var ledgerCache: ledgerCacheEntry
+var ledgerCachePath = ""
+var ledgerParses = 0
+  ## One-entry ledger cache (the dashboard serves one home): one
+  ## observability payload used to parse `usage.jsonl` five-plus
+  ## times (spend items, by-model, by-day, summary).
+
+proc clearLedgerCache*() =
+  ## Drop the cached ledger parse. Test seam, like `clearTraceCache`.
+  ledgerCache = ledgerCacheEntry()
+  ledgerCachePath = ""
+  ledgerParses = 0
+
+proc ledgerParseCount*(): int =
+  ## Ledger parses since the last `clearLedgerCache`.
+  ledgerParses
+
 proc ledgerRows*(home: string): seq[JsonNode] =
   ## Every row of the spend ledger, oldest first; bad lines skipped.
+  ## Served from the one-entry cache while the file's signature is
+  ## unchanged; a missing ledger reads empty and caches nothing.
+  let path = home / "usage.jsonl"
+  var info: FileInfo
   try:
-    for line in lines(home / "usage.jsonl"):
+    info = getFileInfo(path)
+  except IOError, OSError:
+    return @[]
+  if ledgerCachePath == path and ledgerCache.size == info.size and
+      ledgerCache.mtime == info.lastWriteTime:
+    return ledgerCache.rows
+  inc ledgerParses
+  var rows: seq[JsonNode] = @[]
+  try:
+    for line in lines(path):
       try:
         let row = parseJson(line)
         if row.kind == JObject:
-          result.add(row)
+          rows.add(row)
       except JsonParsingError:
         discard
   except IOError, OSError:
     discard
+  ledgerCache = ledgerCacheEntry(size: info.size,
+    mtime: info.lastWriteTime, rows: rows)
+  ledgerCachePath = path
+  rows
 
 proc rowCost*(row: JsonNode): float =
   ## One ledger row at list price.
@@ -1933,13 +2095,29 @@ proc evalsInfo*(home: string, repo: string = "",
     "release": releaseInfo(releaseFile)}
 
 proc buildTurns(events: seq[JsonNode], home: string,
-    servers: openArray[string], provider, model: string): seq[JsonNode] =
+    servers: openArray[string], provider, model: string,
+    stamp: seq[traceFileStamp]): seq[JsonNode] =
   ## Every turn of one home, built the way the page and the CLI
   ## table both show it: grouped from the events, each turn's late
   ## score events joined in (by turn id, skipping copies the turn
   ## already holds), its research flag set and the five checks
   ## scored. `payload` and `turnsReport` share it, so the page and
-  ## the table cannot drift apart.
+  ## the table cannot drift apart. Reused verbatim while the trace
+  ## stamp is unchanged (see `builtTurnsCache`): callers only read
+  ## the built turns — `payload` copies before it annotates — so
+  ## sharing them across polls cannot leak between answers. `stamp`
+  ## is sampled by the caller BEFORE it reads `events`, so an append
+  ## landing during the read binds to the older stamp and simply
+  ## misses next poll; the store-time re-stamp below covers an
+  ## append landing during the build itself.
+  let serversKey = servers.join("\x00")
+  if builtTurnsCacheSet and builtTurnsCache.home == home and
+      builtTurnsCache.provider == provider and
+      builtTurnsCache.model == model and
+      builtTurnsCache.serversKey == serversKey and
+      builtTurnsCache.stamp == stamp:
+    return builtTurnsCache.built
+  inc builtTurnsBuilds
   var late = newJObject()
   for ev in events:
     if ev.kind == JObject and ev.jget("type").getStr() == "score" and
@@ -1968,6 +2146,15 @@ proc buildTurns(events: seq[JsonNode], home: string,
     let research = isResearch(matchingSkillNames(home, skillDirs,
       t.jget("user_message").getStr()))
     result.add(buildTurn(t, servers, provider, model, extra, research))
+  # Store only if the stamp still matches: a gateway in another
+  # process may have appended mid-build, and binding these turns to
+  # the newer stamp would serve them as current on every later poll.
+  # On mismatch the built turns still answer this call (they match
+  # the caller's own events snapshot); the next poll rebuilds.
+  if traceStampFor(home) == stamp:
+    builtTurnsCache = (home: home, provider: provider, model: model,
+      serversKey: serversKey, stamp: stamp, built: result)
+    builtTurnsCacheSet = true
 
 proc payload*(home: string, provider: string = "", model: string = "",
     window: string = "7d", nowMs: int64 = 0,
@@ -1982,9 +2169,10 @@ proc payload*(home: string, provider: string = "", model: string = "",
   ## from those same events — additive, so nothing a reader already
   ## expects is renamed or removed.
   let win = validWindow(window)
+  let stamp = traceStampFor(home)
   let (events, errors, files) = readEvents(home)
   let grouped = groupTurns(events)
-  let built = buildTurns(events, home, servers, provider, model)
+  let built = buildTurns(events, home, servers, provider, model, stamp)
   let tools = toolStats(events, servers, win, nowMs)
   let spend = spendHome(home, events, servers)
   let byDay = spendByDay(home, events, 14, servers)
@@ -2026,9 +2214,10 @@ proc turnsReport*(home: string, window: string = "7d",
   let win = validWindow(window)
   let clock = if nowMs > 0: nowMs
     else: int64(getTime().toUnix) * 1000
+  let stamp = traceStampFor(home)
   let (events, _, _) = readEvents(home)
   let servers = mcpServerNames(home)
-  let built = buildTurns(events, home, servers, "", "")
+  let built = buildTurns(events, home, servers, "", "", stamp)
   let startMs = windowStartMs(win, clock)
   var inside: seq[JsonNode] = @[]
   for t in built:

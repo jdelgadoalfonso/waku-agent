@@ -39,6 +39,29 @@ suite "read events":
     let (events, errors, files) = readEvents(getTempDir() / "obs-nope-xyz")
     assert events.len == 0 and errors.len == 0 and files.len == 0
 
+  test "unchanged trace files are served from cache until they change":
+    # B7: the dashboard poll re-read every trace file every cycle. A
+    # same-size, same-stamp rewrite must read back the cached events;
+    # an append (size+stamp change) must invalidate that file.
+    let home = freshHome("obs-cache")
+    writeTrace(home, "a.jsonl", @[$(ev("turn_start", "t_1"))])
+    let path = home / "traces" / "a.jsonl"
+    # Normalize the stamp to the setter's precision first, so the
+    # same-stamp rewrite below yields the identical signature.
+    setLastModificationTime(path, getFileInfo(path).lastWriteTime)
+    let stamp = getFileInfo(path).lastWriteTime
+    let (first, _, _) = readEvents(home)
+    assert first.len == 1 and first[0]["turn_id"].getStr() == "t_1"
+    writeTrace(home, "a.jsonl", @[$(ev("turn_start", "t_9"))])
+    setLastModificationTime(path, stamp)
+    let (second, _, _) = readEvents(home)
+    assert second.len == 1 and second[0]["turn_id"].getStr() == "t_1"
+    writeTrace(home, "a.jsonl", @[$(ev("turn_start", "t_9")),
+      $(ev("turn_end", "t_9"))])
+    let (third, _, _) = readEvents(home)
+    assert third.len == 2 and third[1]["turn_id"].getStr() == "t_9"
+    removeDir(home)
+
 suite "group turns":
   test "starts pair with ends, strays and text drop out":
     let events = @[
@@ -764,4 +787,33 @@ suite "payload":
     assert p["turns"][0]["turn_id"].getStr() == "t_1"
     assert p["turns"][0]["judge_offer"].kind == JNull
     assert "your_turns" in p["evals"]
+    removeDir(home)
+
+  test "built turns are not rebuilt while traces are unchanged":
+    # B7 continued: building every turn (steps + five checks + skill
+    # matching per turn) dominated the observability payload at idle.
+    # While no trace file changed, a repeat payload must reuse the
+    # built turns; an appended event rebuilds exactly once.
+    let home = freshHome("obs-built-cache")
+    writeTrace(home, "t.jsonl", @[
+      $(%*{"type": "turn_start", "turn_id": "t_1",
+           "ts": "2026-10-05T10:00:00.000+00:00", "user_message": "hi"}),
+      $(%*{"type": "turn_end", "turn_id": "t_1",
+           "ts": "2026-10-05T10:00:02.000+00:00", "reply": "yo",
+           "iterations": 1})])
+    let start = buildTurnsCount()
+    discard payload(home, "", "", "all", 0)
+    assert buildTurnsCount() - start == 1
+    discard payload(home, "", "", "all", 0)
+    assert buildTurnsCount() - start == 1
+    writeTrace(home, "t.jsonl", @[
+      $(%*{"type": "turn_start", "turn_id": "t_1",
+           "ts": "2026-10-05T10:00:00.000+00:00", "user_message": "hi"}),
+      $(%*{"type": "turn_end", "turn_id": "t_1",
+           "ts": "2026-10-05T10:00:02.000+00:00", "reply": "yo",
+           "iterations": 1}),
+      $(%*{"type": "turn_start", "turn_id": "t_2",
+           "ts": "2026-10-05T10:01:00.000+00:00", "user_message": "again"})])
+    discard payload(home, "", "", "all", 0)
+    assert buildTurnsCount() - start == 2
     removeDir(home)

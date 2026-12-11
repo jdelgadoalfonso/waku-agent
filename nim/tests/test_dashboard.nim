@@ -26,6 +26,7 @@ import ../src/graph/hostfns
 import ../src/tools
 from ../src/graph/registry import pluginGraph
 import ../src/memory
+import ../src/observability
 import factstore_fakes
 import ../src/pricing
 import ../src/providers
@@ -368,6 +369,27 @@ suite "phase 8a /api/data status":
       "/api/data")[2])
     assert node["trace"]["file"].getStr() == "2026-10-01.jsonl"
     assert node["trace"]["lines"].getInt() == 1
+    removeDir(root)
+
+  test "repeated /api/data polls do not re-parse unchanged traces":
+    # B7: one poll used to walk+parse every trace file three times
+    # (turn, graph and trace sections) and again on every 5s cycle.
+    # The first poll parses the one file once; the next parses nothing;
+    # an appended line re-parses that file exactly once.
+    let root = freshDir("waku-dash-cache")
+    createDir(root / "static")
+    createDir(root / "traces")
+    let traceFile = root / "traces" / "2026-10-01.jsonl"
+    writeFile(traceFile, "{\"type\": \"turn_start\"}\n")
+    let d = testDeps(root, root / "static")
+    let start = traceParseCount()
+    discard handleGet(d, "/api/data")
+    assert traceParseCount() - start == 1
+    discard handleGet(d, "/api/data")
+    assert traceParseCount() - start == 1
+    writeFile(traceFile, "{\"type\": \"turn_start\"}\n{\"type\": \"turn_end\"}\n")
+    discard handleGet(d, "/api/data")
+    assert traceParseCount() - start == 2
     removeDir(root)
 
   test "graph block ships engine topologies, disabled by default":

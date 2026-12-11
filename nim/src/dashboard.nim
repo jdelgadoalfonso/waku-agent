@@ -591,31 +591,10 @@ proc readTraceEvents*(home: string): (seq[JsonNode], seq[string]) =
   ## Every trace event in every `<home>/traces/*.jsonl`, oldest file
   ## first; bad lines are skipped, like every other reader here. Returns
   ## the events plus the sorted file paths (Python's `trace_files`).
-  var events: seq[JsonNode] = @[]
-  var files: seq[string] = @[]
-  let dir = home / "traces"
-  if dirExists(dir):
-    for kind, path in walkDir(dir):
-      if kind == pcFile and path.endsWith(".jsonl"):
-        files.add(path)
-  files = sorted(files)
-  for path in files:
-    var text = ""
-    try:
-      text = readFile(path)
-    except IOError:
-      continue
-    for line in text.splitLines():
-      if line.strip().len == 0:
-        continue
-      var ev: JsonNode
-      try:
-        ev = parseJson(line)
-      except JsonParsingError:
-        continue
-      if ev.kind != JObject:
-        continue
-      events.add(ev)
+  ## Delegates to observability's cached reader (B7): `statusPayload`
+  ## calls this from three sections per poll, and repeat polls at idle
+  ## now stat the files instead of re-parsing every one of them.
+  let (events, files) = cachedTraceEvents(home)
   result = (events, files)
 
 proc safeInt(n: JsonNode): int =
