@@ -227,7 +227,9 @@ suite "T3 gather worker internals":
 ## sources configured — the scans answer their honest unavailable
 ## text (the web scan's live fetch fails soft to text, never a
 ## raise), and every engine node_end must land in the state carrying
-## exactly {node, ms, error}.
+## exactly {node, ms, error}. T2: the web scan is a live producer,
+## so its one `search_web` tool event lands sanitized too (its ok
+## rides the live fetch's answer form, so only its shape is pinned).
 
 type
   GatherScript = ref object
@@ -268,11 +270,24 @@ suite "T3 gather entrypoint state":
       names.add(entry["node"].getStr())
     assert "scan_calendar" in names
     assert "synthesize" in names
+    # T2 (adjusted pin): the live web scan now produces one tool
+    # event, so the state carries it sanitized beside the steps.
+    assert state["tool_events"].kind == JArray
+    assert state["tool_events"].len == 1
+    let liveTool = state["tool_events"][0]
+    assert liveTool.len == 3
+    assert liveTool["tool"].getStr() == "search_web"
+    assert liveTool["duration_ms"].kind == JInt
+    assert liveTool["duration_ms"].getInt() >= 0
+    assert liveTool["ok"].kind == JBool
     # And through the pure half: one node_end line per recorded step,
-    # in the same order, before done.
+    # in the same order, then the tool line, before done.
     let task = makeTaskLine("t_1", "t_2", "morning briefing", "", 30000, 8)
     let lines = runGatherWorker(task, proc(): JsonNode = state)
-    assert lines.len == 1 + state["steps"].len + 1 + 1
+    assert lines.len == 1 + state["steps"].len +
+      state["tool_events"].len + 1 + 1
+    assert lines[1 + state["steps"].len]["payload"]["tool"].getStr() ==
+      "search_web"
     assert lines[0]["payload"]["node"].getStr() == "gather"
     assert lines[1]["payload"]["node"].getStr() ==
       state["steps"][0]["node"].getStr()

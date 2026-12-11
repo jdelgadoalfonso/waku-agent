@@ -132,6 +132,21 @@ proc unavailableGitlab*(): GlFn =
       "and a project in the Connections panel)",
        "gl_mr_open": 0, "gl_issue_open": 0}
 
+proc toolMs(started: float): int =
+  ## Elapsed milliseconds, the `loop.nim` duration formula.
+  max(0, int((epochTime() - started) * 1000))
+
+proc emitToolEvent(notify: Observer, tool: string, durationMs: int,
+                   ok: bool) =
+  ## One live `tool` event, sanitized at the source (T2): exactly
+  ## `{tool, duration_ms, ok}` — never args, output, argv, URLs or
+  ## tokens, even though the downstream sanitizer re-checks. A nil
+  ## observer emits nothing, so a plain scan stays byte-identical.
+  ## Callers notify after the call returns, never before.
+  if notify.isNil:
+    return
+  notify("tool", %*{"tool": tool, "duration_ms": durationMs, "ok": ok})
+
 proc buildGatherGraph*(githubFn: GithubFn, webFn: WebFn, calendarFn: CalFn,
                        memoryFn: MemFn, synthFn: SynthFn,
                        draftFn: DraftFn, gitlabFn: GlFn = nil): Graph =
@@ -151,7 +166,19 @@ proc buildGatherGraph*(githubFn: GithubFn, webFn: WebFn, calendarFn: CalFn,
   g.addNode(newNode("scan_web",
     proc(s: JsonNode, n: Observer): JsonNode =
       safeScan(%*{"web_text": ""},
-               proc(): JsonNode = %*{"web_text": webFn()}), kind = "tool"))
+               proc(): JsonNode =
+                 # T2: the web scan's one real call, timed here at the
+                 # node seam (a chat `search_web` call is already timed
+                 # by the loop, so nothing may fire from `search.nim`
+                 # itself). Notify after the call returns, like
+                 # `loop.nim`; a raising fn never returns, emits
+                 # nothing, and `safeScan` collapses it as before.
+                 let started = epochTime()
+                 let text = webFn()
+                 emitToolEvent(n, "search_web",
+                   toolMs(started),
+                   not text.startsWith("Web search failed"))
+                 %*{"web_text": text}), kind = "tool"))
   g.addNode(newNode("scan_calendar",
     proc(s: JsonNode, n: Observer): JsonNode =
       safeScan(%*{"cal_text": "", "cal_event_count": 0},
@@ -197,67 +224,97 @@ proc unavailableGithub*(): GithubFn =
     %*{"gh_text": "unavailable (github scan off: set WAKU_GH_TOOL=1)",
        "gh_open_prs": 0, "gh_open_issues": 0}
 
-proc ghListScan*(run: GhRunner, command, repo: string):
+proc ghListScan*(run: GhRunner, command, repo: string,
+                 notify: Observer = nil):
     tuple[count: int, text: string] =
   ## One `gh` list command as (count, formatted text): the same argv
   ## validation and rendering the chat tool uses, plus the row count
   ## the router reads. Every failure is honest text at count zero.
+  ## T2: each `run(argv)` invocation reports one `github_read` tool
+  ## event after it returns — ok only when it ran and its output
+  ## parsed as the expected JSON array, the same conditions that
+  ## count rows here. An argv refusal never invokes `run`, so it
+  ## emits nothing.
   let (ok, argv, refusal) = ghArgv(command, 0, repo, 5)
   if not ok:
     return (0, "unavailable (" & refusal & ")")
+  let started = epochTime()
   let (ran, text) = run(argv)
+  let ms = toolMs(started)
   if not ran:
+    emitToolEvent(notify, "github_read", ms, false)
     return (0, "unavailable (" & text & ")")
   var rows: JsonNode
   try:
     rows = parseJson(if text.len > 0: text else: "[]")
   except JsonParsingError:
+    emitToolEvent(notify, "github_read", ms, false)
     return (0, "unavailable (gh returned something that was not JSON)")
   if rows.kind != JArray:
+    emitToolEvent(notify, "github_read", ms, false)
     return (0, "unavailable (gh returned something that was not a list)")
+  emitToolEvent(notify, "github_read", ms, true)
   (rows.len, ghFormat(rows))
 
-proc githubBinder*(repo: string, run: GhRunner = liveGhRun): GithubFn =
+proc githubBinder*(repo: string, run: GhRunner = liveGhRun,
+                    notify: Observer = nil): GithubFn =
   ## The real GitHub scan over the `gh` runner the chat tool shares.
+  ## `notify` is the run's observer (T2): each list scan reports
+  ## through it; nil keeps a plain binder emitting nothing.
   result = proc(): JsonNode =
-    let (prs, prText) = ghListScan(run, "pr list", repo)
-    let (issues, issueText) = ghListScan(run, "issue list", repo)
+    let (prs, prText) = ghListScan(run, "pr list", repo, notify)
+    let (issues, issueText) = ghListScan(run, "issue list", repo, notify)
     %*{"gh_text": "Open pull requests:\n" & prText &
         "\n\nOpen issues:\n" & issueText,
        "gh_open_prs": prs, "gh_open_issues": issues}
 
 proc glListScan*(get: GitlabGetFn, baseUrl, token, command,
-    project: string): tuple[count: int, text: string] =
+    project: string, notify: Observer = nil): tuple[count: int,
+      text: string] =
   ## One GitLab list command as (count, formatted text), over the
   ## same endpoint builder and transport as the chat tool. The token
   ## rides the request only; it never reaches the returned text.
+  ## T2: each `get` call reports one `gitlab_read` tool event after
+  ## it returns — ok only when reached, answered 2xx (the same
+  ## `200 <= status < 300` this scan already treats as success) and
+  ## the body parsed as the expected JSON array. An endpoint refusal
+  ## never calls `get`, so it emits nothing.
   let (ok, path, refusal) = gitlabEndpoint(command, 0, project, 5)
   if not ok:
     return (0, "unavailable (" & refusal & ")")
+  let started = epochTime()
   let (reached, status, text) = get(normalizeUrl(baseUrl) & path, token)
+  let ms = toolMs(started)
   if not reached:
+    emitToolEvent(notify, "gitlab_read", ms, false)
     return (0, "unavailable (gitlab unreachable: " &
       text[0 ..< min(200, text.len)] & ")")
   if status < 200 or status >= 300:
+    emitToolEvent(notify, "gitlab_read", ms, false)
     return (0, "unavailable (gitlab answered HTTP " & $status & ")")
   var rows: JsonNode
   try:
     rows = parseJson(if text.len > 0: text else: "[]")
   except JsonParsingError:
+    emitToolEvent(notify, "gitlab_read", ms, false)
     return (0, "unavailable (GitLab returned something that was not JSON)")
   if rows.kind != JArray:
+    emitToolEvent(notify, "gitlab_read", ms, false)
     return (0, "unavailable (GitLab returned something that was not a list)")
+  emitToolEvent(notify, "gitlab_read", ms, true)
   let kind = if command.startsWith("mr"): "mr" else: "issue"
   (rows.len, gitlabFormatList(rows, kind))
 
 proc gitlabBinder*(baseUrl, token, project: string,
-    get: GitlabGetFn = liveGitlabGet): GlFn =
+    get: GitlabGetFn = liveGitlabGet, notify: Observer = nil): GlFn =
   ## The real GitLab scan for the one configured project — the same
-  ## scope the chat tool reads.
+  ## scope the chat tool reads. `notify` is the run's observer (T2):
+  ## each list scan reports through it; nil emits nothing.
   result = proc(): JsonNode =
-    let (mrs, mrText) = glListScan(get, baseUrl, token, "mr list", project)
+    let (mrs, mrText) = glListScan(get, baseUrl, token, "mr list", project,
+      notify)
     let (issues, issueText) = glListScan(get, baseUrl, token,
-      "issue list", project)
+      "issue list", project, notify)
     %*{"gl_text": "Open merge requests:\n" & mrText &
         "\n\nOpen issues:\n" & issueText,
        "gl_mr_open": mrs, "gl_issue_open": issues}
@@ -355,7 +412,8 @@ proc unwiredMemory*(): MemFn =
 proc buildBoundGraph*(w: Waku, writeDraft = true,
                       usage: ref JsonNode = nil,
                       model = "",
-                      memoryText = ""): Graph =
+                      memoryText = "",
+                      notify: Observer = nil): Graph =
   ## Exactly one definition of what a gather may touch: reads (github
   ## and gitlab — real when configured, honest unavailable otherwise —
   ## web, calendar, memory), one toolless synthesis, one outbox file. `writeDraft = false` is the headless worker: the
@@ -369,6 +427,10 @@ proc buildBoundGraph*(w: Waku, writeDraft = true,
   ## plain gather is unchanged. `memoryText` (T21-D) is the orchestrator's
   ## read-only snapshot: non-empty replaces the memory scan without
   ## opening a store; empty keeps today's store-or-unavailable choice.
+  ## `notify` (T2) is the run's composed observer: the git binders
+  ## report one live `tool` event per invocation through it, and the
+  ## web scan reports through its node observer. Nil (a graph built
+  ## without a run) keeps the binders silent, exactly as before.
   let home = w.settings.home
   let client = w.client
   let effectiveModel = if model.len > 0: model else: w.settings.model
@@ -383,10 +445,12 @@ proc buildBoundGraph*(w: Waku, writeDraft = true,
   # The git scans bind exactly when their chat tools would register:
   # the ghTool flag for GitHub, a configured token for GitLab.
   let boundGithub: GithubFn = if w.settings.ghTool:
-    githubBinder(w.settings.ghRepo) else: unavailableGithub()
+    githubBinder(w.settings.ghRepo, notify = notify)
+  else: unavailableGithub()
   let glToken = w.settings.gitlabToken.strip()
   let boundGitlab: GlFn = if glToken.len > 0:
-    gitlabBinder(w.settings.gitlabUrl, glToken, w.settings.gitlabProject)
+    gitlabBinder(w.settings.gitlabUrl, glToken, w.settings.gitlabProject,
+      notify = notify)
   else:
     unavailableGitlab()
   buildGatherGraph(
@@ -426,8 +490,8 @@ proc runGather*(w: var Waku, observer: Observer = nil,
   var state = newJObject()
   var usage: ref JsonNode
   new(usage)  # one sink per run: the synth node fills it when it runs
-  discard runGraph(buildBoundGraph(w, writeDraft, usage, model, memoryText), state,
-    notify)
+  discard runGraph(buildBoundGraph(w, writeDraft, usage, model, memoryText,
+    notify = notify), state, notify)
   if not usage[].isNil:
     state["usage"] = usage[]
   return state

@@ -331,6 +331,13 @@ proc traceRecord*(event: JsonNode, turnId: string,
   ## its arguments redacted and trimmed and what `describe()` reads
   ## added. The raw `args` and `call_id` leave; the stamped names stay.
   result = newJObject()
+  # Derived fields first, the event's own fields over them: a sanitized
+  # worker tool event carries its honest `ok` and no output, and
+  # deriving from the empty output would read it as success
+  # (describe's contract: a v2 event's own fields win).
+  let desc = describe(event, servers)
+  for key, val in pairs(desc):
+    result[key] = copy(val)
   if event.kind == JObject:
     for key, val in pairs(event):
       if key != "args" and key != "call_id":
@@ -339,9 +346,6 @@ proc traceRecord*(event: JsonNode, turnId: string,
   if turnId.len > 0:
     result["turn_id"] = %turnId
   result["args"] = traceArgs(event.jget("args"))
-  let desc = describe(event, servers)
-  for key, val in pairs(desc):
-    result[key] = copy(val)
   result["gen_ai.operation.name"] = %operationFor(
     result.jget("span").getStr())
   result["gen_ai.tool.type"] = %toolType(result.jget("source").getStr())

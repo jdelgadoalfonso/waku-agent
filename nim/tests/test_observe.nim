@@ -148,6 +148,25 @@ suite "genai attributes":
     assert a["gen_ai.memory.store.id"].getStr() == "waku_memory"
     assert a["waku.cost.usd"].getFloat() == 0.01
 
+suite "traceRecord own fields win":
+  test "a sanitized worker tool event keeps its own ok":
+    # worker-live-tools T2: gather scans emit {tool, duration_ms, ok}
+    # with no output; describe() derives ok from the empty output and
+    # used to overwrite an honest ok=false with true. The event's own
+    # fields win over derived ones (describe's stated contract).
+    let rec = traceRecord(%*{"tool": "github_read", "duration_ms": 12,
+      "ok": false}, "t_1")
+    assert rec["tool"].getStr() == "github_read"
+    assert rec["duration_ms"].getInt() == 12
+    assert rec["ok"].getBool() == false
+    assert rec["source"].getStr() == "local"
+
+  test "a loop tool event without ok still derives it from output":
+    let rec = traceRecord(%*{"tool": "echo", "output": "Error: boom",
+      "args": %*{"x": 1}}, "t_1")
+    assert rec["ok"].getBool() == false
+    assert rec["tool"].getStr() == "echo"
+
 suite "mcp server names":
   test "missing or broken mcp.json reads as no servers":
     assert mcpServerNames("/nonexistent-dir-xyz") == @[]
