@@ -593,7 +593,7 @@ proc loadPluginGraphs*(dir: string, host: ptr HostFns): seq[LoadedPlugin] =
   ## `.waku/plugins/*.so` of step 2), its graph as `plugin:<name>` in
   ## `graph/registry` — which is what makes the dashboard list it with no
   ## dashboard change — and the plugin in this module's process registry,
-  ## which is what lets `resolveGatewayGraph` bind it.
+  ## which is what lets the always-on triage binder offer it.
   ##
   ## A plugin whose manifest declared `tasks` also enrolls its agent card
   ## (S3, `enrollPluginCard`). The home the card's `when_to_use` is read

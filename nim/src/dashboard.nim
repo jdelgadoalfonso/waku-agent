@@ -110,7 +110,7 @@ import ./pricing
 import ./providers
 import ./registry
 from ./graph/registry import enabledWorkflows, defaultPlugins, parsePluginList,
-  pluginGraph, pluginGraphNames, registerPluginGraph
+  pluginGraph, pluginGraphNames, registerPluginGraph, workflowNames
 from ./graph/agents import agentKind
 from ./graph/inventory import inventoryEntries, SkillStatus
 import ./graph/hostfns
@@ -617,15 +617,15 @@ proc overviewMode*(turns: JsonNode): string =
     return "graph"
   return "loop"
 
-proc agentsOverview*(enabled: seq[string]): JsonNode =
+proc agentsOverview*(roster: seq[string]): JsonNode =
   ## Lot 3 T3.2: agents panel payload from the registry describe.
-  ## One row per enabled agent `{name, kind, pid, state, cost, last_route}`.
+  ## One row per roster agent `{name, kind, pid, state, cost, last_route}`.
   ## Live fields default to idle/empty: the supervisor trace aggregation
   ## (T3.3/T3.4) fills pid/state/cost/last_route, this slice only lists
-  ## who is enabled and their shape. Unknown names are skipped, so an
-  ## empty enable list reads as an empty panel, never as an error.
+  ## the runnable roster and their shape. Unknown names are skipped, so
+  ## an empty roster reads as an empty panel, never as an error.
   result = newJArray()
-  for name in enabled:
+  for name in roster:
     let kind = agentKind(name)
     if kind.len == 0:
       continue
@@ -637,7 +637,7 @@ proc agentsOverview*(enabled: seq[string]): JsonNode =
                    "last_route": ""})
 
 proc mergeLiveAgents*(rows: JsonNode, liveAgents: JsonNode): JsonNode =
-  ## Overlay live trace fields onto the enabled-agents rows, by agent
+  ## Overlay live trace fields onto the roster rows, by agent
   ## name. Copies `cost`/`last_route` (lot 4) plus `pid`/`state` (live
   ## tracking): a live `pid` of 0/null leaves the registry default, an
   ## empty `last_route`/`state` leaves the default, everything else
@@ -829,7 +829,7 @@ proc skillStatusesFor*(home: string,
     result.add((name: info.name,
       installed: installedSkill(home, info.name)))
 
-proc graphSection*(home: string, enabled: bool,
+proc graphSection*(home: string,
                     plugins: seq[string] = defaultPlugins,
                     agentRoutes: seq[string] = @[]): JsonNode =
   ## Port of the `"graph"` block in Python `collect()`: topologies
@@ -838,12 +838,11 @@ proc graphSection*(home: string, enabled: bool,
   ## events. A page load never builds an agent — this only reads the
   ## trace files, skipping bad lines like every other reader here.
   ##
-  ## `enabled` gates TRIAGE ONLY, the per-message front door: `waku
-  ## gather` is a routine run by hand and ignores the flag, like Python.
-  ## `agentRoutes` is the enrolled-agent roster (the same names the live
-  ## binder uses as routes): forwarded to the triage topology so the
-  ## drawn graph includes `delegate_agent` when agents are enabled, and
-  ## byte-identical when none are.
+  ## Triage is bound on every door now, so `enabled` is always true; the
+  ## key stays because the page shape reads it. `agentRoutes` is the
+  ## runnable roster (the same names the live binder offers as routes):
+  ## forwarded to the triage topology so the drawn graph includes
+  ## `delegate_agent` exactly when a live turn can reach it.
   var routes: seq[string] = @[]
   var ends: seq[JsonNode] = @[]
   let (events, _) = readTraceEvents(home)
@@ -890,9 +889,9 @@ proc graphSection*(home: string, enabled: bool,
   # sees no change.
   var skillStates = skillStatusesFor(home, bundledSkillDirs())
   var invArr = newJArray()
-  for e in inventoryEntries(plugins, skillStates):
+  for e in inventoryEntries(workflowNames(), skillStates):
     invArr.add(e)
-  result = %*{"enabled": enabled,
+  result = %*{"enabled": true,
                "workflows": enabledWorkflows(plugins, agentRoutes),
                "inventory": invArr,
                "runs": runs,
@@ -999,8 +998,6 @@ proc settingsInfo*(d: DashboardDeps): JsonNode =
     "providers": providerNames,
     "typesafe_key_set": d.env.getOrDefault("TYPESAFE_API_KEY", "").strip().len > 0,
     "experimental": d.env.getOrDefault("WAKU_EXPERIMENTAL", "") in
-      ["1", "true", "yes"],
-    "graph_workflows": d.env.getOrDefault("WAKU_GRAPH_WORKFLOWS", "") in
       ["1", "true", "yes"],
   }
 
@@ -1540,26 +1537,20 @@ proc statusPayload*(d: DashboardDeps): JsonNode =
   let stamp = if d.nowIso.len > 0: d.nowIso
               else: format(now().utc,
                 "yyyy-MM-dd'T'HH:mm:ss'+00:00'")
-  # The per-message graph door: env-read, like `loadSettings`, so a page
-  # load shows the flag the next turn will actually run under.
-  let graphOn = d.env.getOrDefault("WAKU_GRAPH_WORKFLOWS", "") in
-    ["1", "true", "yes"]
   # The registry enable list: env-read like `loadSettings` (the deps
   # carry no Settings object, only the injected env table). Blank or
   # absent keeps both builtins; unknown names are skipped downstream.
   let graphPlugins = block:
     let parsed = parsePluginList(d.env.getOrDefault("WAKU_PLUGINS", ""))
     if parsed.len == 0: defaultPlugins else: parsed
-  let agentsEnabled = block:
-    var names: seq[string] = @[]
-    for part in d.env.getOrDefault("WAKU_AGENTS", "").split(','):
-      let item = part.strip()
-      if item.len > 0 and item notin names:
-        names.add(item)
-    names
+  # The runnable roster: the same inventory the live binder offers as
+  # routes, recomputed per page load so the panel and the topology stub
+  # cannot disagree with what the next turn will route.
+  let roster = agentRoster(inventoryEntries(workflowNames(),
+    skillStatusesFor(d.home, bundledSkillDirs())))
   let (turns, stats, liveAgents) = turnSection(d.home, d.provider, d.model,
     d.providers)
-  let agents = mergeLiveAgents(agentsOverview(agentsEnabled), liveAgents)
+  let agents = mergeLiveAgents(agentsOverview(roster), liveAgents)
   let pageDb = connectDb(d.home)
   let pageStore = factsFor(d, pageDb).store
   let pageEpisodes = episodesFor(d, pageDb)
@@ -1596,7 +1587,7 @@ proc statusPayload*(d: DashboardDeps): JsonNode =
     "connections": conns,
     "mcp_connections": %*[tregCard(d.home)],
     "trace": traceInfo,
-    "graph": graphSection(d.home, graphOn, graphPlugins, agentsEnabled),
+    "graph": graphSection(d.home, graphPlugins, roster),
     "turns": turns,
     "overview_mode": %overviewMode(turns),
     "agents": agents,
@@ -1961,14 +1952,13 @@ proc writeDotenvKey*(path, name, value: string) =
   writeFile(path, text)
 
 proc applySettings*(d: var DashboardDeps, payload: JsonNode): JsonNode =
-  ## Port of `settings_api.apply_settings`: the experimental and
-  ## graph-workflows toggles. Absent means don't touch; `""` means
-  ## switch off (`if toggle:` would miss that). Connection fields and
-  ## provider changes live in integrations, like Python.
+  ## Port of `settings_api.apply_settings`: the experimental toggle.
+  ## Absent means don't touch; `""` means switch off (`if toggle:`
+  ## would miss that). Connection fields and provider changes live in
+  ## integrations, like Python.
   if payload.hasKey("episodic_store"):
     return %*{"error": "episodic_store is managed in Connections"}
-  for (field, envName) in [("experimental", "WAKU_EXPERIMENTAL"),
-      ("graph_workflows", "WAKU_GRAPH_WORKFLOWS")]:
+  for (field, envName) in [("experimental", "WAKU_EXPERIMENTAL")]:
     if payload.hasKey(field):
       let value = if jsonBool(payload[field]): "1" else: ""
       writeDotenvKey(d.dotenvPath, envName, value)
@@ -2160,8 +2150,13 @@ proc hotRegisterSkillGraph*(manifest: JsonNode): string =
   ## showing the new shape over old code would be the lie this registry
   ## exists to avoid. The shell plugin below is describe-only — its run
   ## closures would call into a nil library — and nothing executes from
-  ## the registry: it stores describe payloads, never runnables. Turns
-  ## keep loading the real library per call through `pluginRunHeadless`.
+  ## the registry: it stores describe payloads, never runnables. This
+  ## proc itself still loads no library; the caller
+  ## (`skillGraphApprove`) additionally loads the installed plugin
+  ## into the parent registry (`loadApprovedSkillPlugin`), because a
+  ## chart alone never satisfies the triage offer gate. Worker turns
+  ## keep loading the real library per call through
+  ## `pluginRunHeadless` in the child.
   let mname = jsonStr(manifest.jget("name"))
   if mname.len == 0:
     return "the approved graph has no name"
@@ -2176,6 +2171,54 @@ proc hotRegisterSkillGraph*(manifest: JsonNode): string =
   except CatchableError as exc:
     return exc.msg
   return ""
+
+proc loadApprovedSkillPlugin(d: DashboardDeps) =
+  ## Load the installed plugins into the parent process registry after
+  ## an approve, so the triage offer gate (`pluginWorkerNames` ->
+  ## `findLoadedPlugin`) accepts the fresh skill on the next turn with
+  ## no restart and no agent rebuild. `hotRegisterSkillGraph` alone
+  ## charts the skill; only a loaded manifest makes it offerable.
+  ##
+  ## The host table mirrors the two load sites that already exist: a
+  ## built box loads through its real table (`ensureWaku`'s call),
+  ## never a throwaway — a throwaway would install an empty-tools
+  ## process scope over the agent's live one. A box not built yet
+  ## loads through a throwaway table, exactly like
+  ## `warmPluginGraphs`: `ensureWaku` later installs the real scope
+  ## and its own `loadPluginGraphs` dedups by path, so the plugin is
+  ## never initialised twice. `warmedPluginDirs` is deliberately
+  ## untouched: warming keeps its own once-per-dir gate either way,
+  ## and its later call dedups by path over what landed here.
+  ##
+  ## Fail-open like the loader: `loadPluginGraphs` already logs each
+  ## bad file to stderr and never raises for one, and the guard here
+  ## means a loader hiccup can never fail an install that succeeded.
+  ## A replaced `.so` keeps serving the running library until
+  ## restart: the by-path dedup returns the already-loaded plugin,
+  ## which is also what keeps the chart honest (see
+  ## `hotRegisterSkillGraph`).
+  try:
+    if not d.box.isNil and d.box.built:
+      # A build that failed before its host table landed has nothing
+      # real to load through; `hostFns` nil is that marker (a bare
+      # `newWaku` in a test is the same shape).
+      if not d.box.waku.hostFns.isNil:
+        discard loadPluginGraphs(pluginDir(d.home),
+          addr d.box.waku.hostFns[])
+      return
+    var client: LlmClient
+    if not d.box.isNil:
+      try:
+        var s = d.box.settings
+        let key = if d.box.apiKey.len > 0: d.box.apiKey
+                  else: getEnv("WAKU_API_KEY")
+        client = clientFor(s, d.box.providers, key, d.box.dotenvPath)
+      except CatchableError:
+        discard
+    var table = newHostTable(client, ToolRegistry())
+    discard loadPluginGraphs(pluginDir(d.home), addr table[])
+  except CatchableError as exc:
+    stderr.writeLine("(skill-graph) plugin load skipped: " & exc.msg)
 
 proc skillGraphApprove*(d: DashboardDeps, payload: JsonNode): JsonNode =
   ## S14b: compile and install exactly the graph JSON the human submitted,
@@ -2229,12 +2272,15 @@ proc skillGraphApprove*(d: DashboardDeps, payload: JsonNode): JsonNode =
   if not installed.ok:
     return skillGraphInstallFailure(installed.error)
   # S22, hot and fail-open: the fresh skill lists on the Graph tab with
-  # no restart. The chart is data, so no library is loaded here — and a
-  # replaced skill keeps showing the running code until a restart, which
-  # is what `hotRegisterSkillGraph` preserves by only adding new names.
+  # no restart (chart registration), and loads into the parent plugin
+  # registry so the triage gate offers it on the next turn — a chart
+  # alone never satisfied `findLoadedPlugin`. A replaced skill keeps
+  # showing and running the old code until a restart: both steps only
+  # ever add, or return by path, what is already running.
   let regErr = hotRegisterSkillGraph(manifest)
   if regErr.len > 0:
     stderr.writeLine("(skill-graph) chart registration skipped: " & regErr)
+  loadApprovedSkillPlugin(d)
   %*{"ok": true, "plugin_path": installed.soPath,
      "compiled": installed.recentlyCompiled, "replaced": installed.replaced,
      "error": ""}
@@ -3234,15 +3280,6 @@ proc runDashboardCmd*(srv: var DashboardServer,
 
 # `WakuBox` is declared above `DashboardDeps`, which owns one (see above).
 
-proc graphSelectorFor*(source: string, env: Table[string, string]): string =
-  ## Per-source graph selector read live every turn: `WAKU_GRAPH_<SOURCE>`
-  ## (e.g. `WAKU_GRAPH_TELEGRAM`) wins, else the global `WAKU_GRAPH_WORKFLOWS`
-  ## flag. Empty means loop. Hot-swap without rebuild or restart.
-  let perSource = env.getOrDefault("WAKU_GRAPH_" & source.toUpperAscii(), "")
-  if perSource.len > 0:
-    return perSource
-  env.getOrDefault("WAKU_GRAPH_WORKFLOWS", "")
-
 proc pluginGraphTurn*(plugin: LoadedPlugin,
     extraNotify: Observer = nil): GraphTurn =
   ## One `plugin:<name>` graph as a `Waku.graphTurn`.
@@ -3251,8 +3288,8 @@ proc pluginGraphTurn*(plugin: LoadedPlugin,
   ## own observer, even when that one is nil — the `run_graph` launcher
   ## passes the tracer there, so a plugin graph launched from chat lands
   ## in the trace (and in `/api/data` runs, like gather does) instead of
-  ## running unobserved. Nil keeps today's behaviour for the gateway
-  ## binding, whose turn observer already carries the tracer.
+  ## running unobserved. Nil keeps today's behaviour for a caller whose
+  ## own turn observer already carries every event.
   ##
   ## Each binding gets its own handle (`nextHostHandle`), so two bindings can
   ## never share a live input; the gateway re-binds every turn, and a binding
@@ -3294,93 +3331,49 @@ proc pluginGraphTurn*(plugin: LoadedPlugin,
                                toolCalls: @[], iterations: 1))
     return (false, LoopResult())
 
-proc resolveGatewayGraph*(name: string, client: LlmClient, smallModel, home: string,
-    full: proc(state: JsonNode, notify: Observer,
-               stream: bool): LoopResult {.closure.}, gatherTurn: GraphTurn = nil,
-    agents: seq[string] = @[], delegateFn: DelegateFn = nil): GraphTurn =
-  ## Name to GraphTurn. `off`/`loop`/empty/false/0/no is nil (plain loop).
-  ## `triage` (and legacy truthy `1`/`true`/`yes`/`on`) binds triage, with
-  ## the caller's `agents`/`delegateFn` seam: both default empty/nil, so
-  ## every caller that binds no worker gets the quick|full graph byte for
-  ## byte (see `triageGraphTurn`).
-  ## `gather` binds the caller-provided gather turn; nil when the caller
-  ## did not bind one, so respond fails open to the loop.
-  ## `plugin:<name>` binds the graph the plugin's manifest declared — nil
-  ## when that plugin is not loaded (fail open to the loop, the same answer
-  ## every unknown name gets).
-  ## Unknown names are nil so respond fails open to the loop.
-  let sel = name.strip().toLowerAscii()
-  result = nil
-  case sel
-  of "", "off", "loop", "0", "false", "no":
-    discard
-  of "triage", "1", "true", "yes", "on":
-    result = triageGraphTurn(client, smallModel, home, full, agents, delegateFn,
-      taskTagsFn = mcpTaskTagsFn(home, agents))
-  of "gather":
-    result = gatherTurn
-  else:
-    if sel.startsWith(pluginGraphPrefix):
-      let plugin = findLoadedPlugin(sel[pluginGraphPrefix.len .. ^1])
-      if not plugin.isNil:
-        result = pluginGraphTurn(plugin)
-
 proc liveProcessEnv*(): Table[string, string] =
-  ## The process environment as a table: the selector input when no
-  ## server table exists (in-process dashboard checks, tests).
+  ## The process environment as a table, for the callers that accept an
+  ## env table when no server table exists (in-process dashboard checks).
   result = initTable[string, string]()
   for k, v in envPairs():
     result[k] = v
 
-proc reselectGraphTurn*(w: var Waku, source: string,
-                        env: Table[string, string]) =
-  ## Bind this turn's graph on the live agent: `graphSelectorFor` names
-  ## it, `resolveGatewayGraph` builds it. Shared by the browser seam
-  ## (`liveChatStreamFn`, source "dashboard") and the CLI (`runRepl`
-  ## hook, source "cli") — the same per-turn pattern `gatewayAgents`
-  ## uses for telegram/discord/whatsapp. Never raises: anything odd
-  ## leaves the loop seam (nil), so the turn fails open to the loop.
-  ##
-  ## The full-turn closure needs the live agent, and Nim cannot capture a
-  ## `var` parameter in a closure ("would violate memory safety"), so it
-  ## captures the address instead. Safe by construction: the closure is
-  ## stored in `w.graphTurn` — inside the very object it points at — so it
-  ## cannot outlive it, and both callers keep the agent put (a `WakuBox`
-  ## field, the REPL's own `Waku`).
-  ##
-  ## The delegation seam is rebuilt here for the same reason it is built
-  ## in `buildCliApp`: this reselect runs every CLI and dashboard turn, so
-  ## a seam bound only at startup would be dropped by the first one. The
-  ## offer and the delegates come from ONE roster: the runnable inventory
-  ## followed by today's gate-checked enable list, so a loop worker with
-  ## no inventory row (`brief`) stays offered. With `WAKU_AGENTS` empty
-  ## and no eligible plugin that roster is empty, `liveDelegateFor`
-  ## answers nil and the graph is today's quick|full, byte for byte. The
-  ## trace id is read per call through the same address, so an empty
-  ## `tracer.turnId` at bind time is not a race.
-  let agent = addr w
+proc bindTriageTurn*(w: Waku): GraphTurn =
+  ## The one always-triage binder every door shares: CLI startup and its
+  ## per-turn rebuild, the dashboard's `ensureWaku`/`liveChatStreamFn`,
+  ## the gateway agents, and the `/triage` slash. It builds the roster
+  ## from the runnable inventory (`workflowNames()` builtins plus every
+  ## loaded plugin graph and installed skill, gate-checked by
+  ## `agentRoster`, which also folds in the builtin workers) and binds
+  ## `triageGraphTurn` with the live delegate seam, so every offered
+  ## route has a worker behind it. The trace id is read per call through
+  ## the captured agent, so an empty `tracer.turnId` at bind time is not
+  ## a race. Never raises: any binder failure answers nil, and the
+  ## caller leaves the seam nil so the turn fails open to the plain loop.
   try:
-    let entries = inventoryEntries(w.settings.agents,
+    let entries = inventoryEntries(workflowNames(),
       skillStatusesFor(w.settings.home, bundledSkillDirs()))
-    let roster = agentRoster(entries, w.settings.agents,
-      pluginWorkerNames(w.settings.agents))
-    w.graphTurn = resolveGatewayGraph(graphSelectorFor(source, env),
-      w.client, w.settings.smallModel, w.settings.home,
+    let roster = agentRoster(entries)
+    # A mutable local the closures capture (heap-kept with them, the
+    # `buildCliApp` pattern): `runFullTurn` takes a `var Waku`, which an
+    # immutable by-value parameter cannot give it.
+    var agent = w
+    result = triageGraphTurn(w.client, w.settings.smallModel,
+      w.settings.home,
       proc(st: JsonNode, n: Observer, strm: bool): LoopResult =
-        agent[].runFullTurn(st.jget("message").getStr(), n, strm),
-      gatherGraphTurn(w),
+        agent.runFullTurn(st.jget("message").getStr(), n, strm),
       roster,
       liveDelegateFor(roster, getAppFilename(),
-        proc(): string = agent[].tracer.turnId, defaultWorkerRunner,
+        proc(): string = agent.tracer.turnId, defaultWorkerRunner,
         extra = pluginWorkerNames(roster),
         contextFn = proc(msg: string): string =
-          if agent[].session.retrieve.isNil: "" else: agent[].session.retrieve(msg, nil)))
+          if agent.session.retrieve.isNil: "" else: agent.session.retrieve(msg, nil)))
   except CatchableError:
-    w.graphTurn = nil
+    result = nil
 
 proc ensureWaku*(box: WakuBox) =
   ## Build the shared agent once: settings → providers → client → db,
-  ## with the triage graph door when enabled (the `buildCliApp` shape,
+  ## with the always-triage door bound (the `buildCliApp` shape,
   ## lazy). Records the error instead of raising, so the dashboard can
   ## answer the chat with it.
   if box.built:
@@ -3449,27 +3442,10 @@ proc ensureWaku*(box: WakuBox) =
     box.waku.hostFns = newHostTable(client, box.waku.tools, s.model)
     discard loadPluginGraphs(pluginDir(s.home), addr box.waku.hostFns[])
     wireMemory(box.waku, s, db, client, bundledSkillDirs())
-    if s.graphWorkflows:
-      # The same live seam `buildCliApp` and `reselectGraphTurn` bind, so a
-      # gateway (or a build that never reselects) still runs the agent
-      # route. The offer and the delegates read the same roster (runnable
-      # inventory plus the gate-checked enable list), so every offered
-      # route can receive its turn; with an empty roster `liveDelegateFor`
-      # answers nil and this is today's quick|full graph.
-      let entries = inventoryEntries(s.agents,
-        skillStatusesFor(s.home, bundledSkillDirs()))
-      let roster = agentRoster(entries, s.agents,
-        pluginWorkerNames(s.agents))
-      box.waku.graphTurn = triageGraphTurn(client, s.smallModel, s.home,
-        proc(st: JsonNode, n: Observer, strm: bool): LoopResult =
-          box.waku.runFullTurn(st.jget("message").getStr(), n, strm),
-        roster,
-        liveDelegateFor(roster, getAppFilename(),
-          proc(): string = box.waku.tracer.turnId, defaultWorkerRunner,
-          extra = pluginWorkerNames(roster),
-          contextFn = proc(msg: string): string =
-            if box.waku.session.retrieve.isNil: "" else: box.waku.session.retrieve(msg, nil)),
-        taskTagsFn = mcpTaskTagsFn(s.home, roster))
+    # The always-triage door, through the one shared binder, so a
+    # gateway (or a build that never rebinds per turn) still runs the
+    # agent route. A binder failure leaves the seam nil: fail-open.
+    box.waku.graphTurn = bindTriageTurn(box.waku)
     box.waku.session.sessionId =
       if box.sessionId.len > 0: box.sessionId
       else: "dashboard-" & format(now(), "yyyyMMdd-HHmmss")
@@ -3632,25 +3608,14 @@ proc runSlashCommand*(message: string, box: WakuBox, emit: SseEmit,
         if box.buildError.len > 0:
           emit("done", %*{"error": box.buildError})
           return true
-        let entries = inventoryEntries(box.waku.settings.agents,
-          skillStatusesFor(box.waku.settings.home, bundledSkillDirs()))
-        let roster = agentRoster(entries, box.waku.settings.agents,
-          pluginWorkerNames(box.waku.settings.agents))
-        let turn = triageGraphTurn(box.waku.client,
-          box.waku.settings.smallModel, box.waku.settings.home,
-          proc(st: JsonNode, n: Observer, strm: bool): LoopResult =
-            box.waku.runFullTurn(st.jget("message").getStr(), n, strm),
-          roster,
-          liveDelegateFor(roster, getAppFilename(),
-            proc(): string = box.waku.tracer.turnId, defaultWorkerRunner,
-            extra = pluginWorkerNames(roster),
-            contextFn = proc(msg: string): string =
-              if box.waku.session.retrieve.isNil: "" else: box.waku.session.retrieve(msg, nil)),
-          taskTagsFn = mcpTaskTagsFn(box.waku.settings.home, roster))
-        let (answered, res) = turn(arg,
-          proc(kind: string, ev: JsonNode) {.closure.} = emit(kind, ev),
-          true)
-        state = %*{"digest": res.reply, "answered": answered}
+        let turn = bindTriageTurn(box.waku)
+        if turn.isNil:
+          state = %*{"digest": "", "answered": false}
+        else:
+          let (answered, res) = turn(arg,
+            proc(kind: string, ev: JsonNode) {.closure.} = emit(kind, ev),
+            true)
+          state = %*{"digest": res.reply, "answered": answered}
     except CatchableError as exc:
       fail("`/triage` failed: " & errorText(exc))
       return true
@@ -3812,18 +3777,15 @@ proc liveGraphStream*(box: WakuBox, payload: JsonNode,
   except CatchableError as exc:
     emit("done", %*{"error": errorText(exc)})
 
-proc liveChatStreamFn*(box: WakuBox,
-    envOf: proc(): Table[string, string] {.closure.} = nil): ChatStreamFn =
+proc liveChatStreamFn*(box: WakuBox): ChatStreamFn =
   ## `chat_stream` against the live agent: gate/tool/text events as they
   ## happen (the browser lights the diagram from these), then done.
   ##
-  ## The graph is re-resolved EVERY turn, once the agent exists and before
-  ## `respond` reads the seam: `WAKU_GRAPH_DASHBOARD` names it (fallback
-  ## `WAKU_GRAPH_WORKFLOWS`), so a graph change needs no rebuild and no
-  ## restart — the `gatewayAgents` pattern, for the browser.
-  ## `envOf` is the env table that selector reads: the server's live table
-  ## when one exists (a Connections save applies to the next turn), the
-  ## process environment otherwise (in-process `checkDashboardCmd`, tests).
+  ## The triage seam is re-bound EVERY turn, once the agent exists and
+  ## before `respond` reads it: `bindTriageTurn` rebuilds the roster
+  ## from the live inventory, so a plugin installed since the last turn
+  ## is offered on this one — the per-turn pattern the CLI and the
+  ## gateways share. A binder failure leaves the seam nil: fail-open.
   result = proc(message: string, emit: SseEmit) {.closure.} =
     if runSlashCommand(message, box, emit):
       return
@@ -3831,8 +3793,7 @@ proc liveChatStreamFn*(box: WakuBox,
     if box.buildError.len > 0:
       emit("done", %*{"error": box.buildError})
       return
-    reselectGraphTurn(box.waku, "dashboard",
-      if envOf.isNil: liveProcessEnv() else: envOf())
+    box.waku.graphTurn = bindTriageTurn(box.waku)
     var gate: JsonNode = newJNull()
     var cons: JsonNode = newJNull()
     var route: JsonNode = newJNull()
@@ -3900,7 +3861,7 @@ proc liveChatFn*(box: WakuBox,
     proc collect(kind: string, ev: JsonNode) =
       if kind == "done":
         final = ev
-    liveChatStreamFn(box, envOf)(message, collect)
+    liveChatStreamFn(box)(message, collect)
     return final
 
 proc liveSessionFn*(box: WakuBox): SessionFn =
@@ -4904,23 +4865,7 @@ proc gatewayAgents*(providers: seq[Provider], settings: Settings,
       box.ensureWaku()
       if box.buildError.len > 0:
         raise newException(CatchableError, box.buildError)
-      let liveEnv = envOf()
-      let sel = graphSelectorFor(source, liveEnv)
-      let entries = inventoryEntries(box.waku.settings.agents,
-        skillStatusesFor(box.waku.settings.home, bundledSkillDirs()))
-      let roster = agentRoster(entries, box.waku.settings.agents,
-        pluginWorkerNames(box.waku.settings.agents))
-      box.waku.graphTurn = resolveGatewayGraph(sel, box.waku.client,
-        box.waku.settings.smallModel, box.waku.settings.home,
-        proc(st: JsonNode, n: Observer, strm: bool): LoopResult =
-          box.waku.runFullTurn(st.jget("message").getStr(), n, strm),
-        gatherGraphTurn(box.waku),
-        roster,
-        liveDelegateFor(roster, getAppFilename(),
-          proc(): string = box.waku.tracer.turnId, defaultWorkerRunner,
-          extra = pluginWorkerNames(roster),
-          contextFn = proc(msg: string): string =
-            if box.waku.session.retrieve.isNil: "" else: box.waku.session.retrieve(msg, nil)))
+      box.waku.graphTurn = bindTriageTurn(box.waku)
       box.waku.respond(text, cli.liveObserver, source, false).reply
 
 proc liveGatewayHooks*(providers: seq[Provider], settings: Settings,
@@ -4980,11 +4925,12 @@ proc serveDashboardCmd*(providers: seq[Provider], settings: Settings,
     proc envLive(): Table[string, string] = srv.deps.env
     # The browser seams were bound to the pre-server box in
     # `buildDashboardDeps`; rebind them against the server's live env
-    # table so a Connections save applies to the next browser turn,
-    # exactly like it does to the next gateway turn.
+    # table so a Connections save applies to the next browser turn
+    # (chat seams rebuild their triage binder per turn), exactly like
+    # it does to the next gateway turn.
     if not srv.deps.box.isNil:
       srv.deps.chatFn = liveChatFn(srv.deps.box, envLive)
-      srv.deps.chatStreamFn = liveChatStreamFn(srv.deps.box, envLive)
+      srv.deps.chatStreamFn = liveChatStreamFn(srv.deps.box)
       srv.deps.voiceFn = liveVoiceFn(envLive)
     let rig = newGatewayRig(
       liveGatewayHooks(providers, settings, dotenvPath, envLive))

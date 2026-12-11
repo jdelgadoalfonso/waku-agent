@@ -92,7 +92,7 @@ proc contestantAgent*(deps: ArenaDeps, home, provider, model: string,
   ## Python's per-column `Waku` — never the loop alone.
   var s = Settings(provider: provider, apiKey: "", model: model,
     home: home, smallModel: "", baseUrl: "", maxIterations: 10,
-    maxTokens: 8192, historyTurns: 12, graphWorkflows: false,
+    maxTokens: 8192, historyTurns: 12,
     consolidateEvery: 6, retrievalTopK: 4, experimental: coding,
     appleTools: false, ghTool: false, ghRepo: "")
   let client = liveClientFor(deps, s)
@@ -246,7 +246,7 @@ proc makeLiveJudge*(deps: ArenaDeps): JudgeFn =
         var s = Settings(provider: p, apiKey: "", model: m,
           home: deps.home, smallModel: "", baseUrl: "",
           maxIterations: 10, maxTokens: 8192, historyTurns: 12,
-          graphWorkflows: false, consolidateEvery: 6, retrievalTopK: 4,
+          consolidateEvery: 6, retrievalTopK: 4,
           experimental: false, appleTools: false, ghTool: false,
           ghRepo: "")
         liveClientFor(deps, s),
@@ -269,7 +269,7 @@ proc makeLiveTurnJudge*(deps: ArenaDeps,
   result = proc(prompt, model: string): JsonNode {.closure.} =
     var s = Settings(provider: provider, apiKey: "", model: model,
       home: deps.home, smallModel: "", baseUrl: "", maxIterations: 10,
-      maxTokens: 8192, historyTurns: 12, graphWorkflows: false,
+      maxTokens: 8192, historyTurns: 12,
       consolidateEvery: 6, retrievalTopK: 4, experimental: false,
       appleTools: false, ghTool: false, ghRepo: "")
     let client = liveClientFor(deps, s)
@@ -311,7 +311,7 @@ proc makeLiveSkillGraphDraft*(deps: ArenaDeps,
   result = proc(prompt, model: string): JsonNode {.closure.} =
     var s = Settings(provider: provider, apiKey: "", model: model,
       home: deps.home, smallModel: "", baseUrl: "", maxIterations: 10,
-      maxTokens: 8192, historyTurns: 12, graphWorkflows: false,
+      maxTokens: 8192, historyTurns: 12,
       consolidateEvery: 6, retrievalTopK: 4, experimental: false,
       appleTools: false, ghTool: false, ghRepo: "")
     let client = liveClientFor(deps, s)
@@ -374,7 +374,7 @@ proc liveAdjudicate*(deps: ArenaDeps, question,
     judgeProviderDefault), apiKey: "", model: getEnv("WAKU_JUDGE_MODEL",
     judgeModelDefault), home: deps.home, smallModel: "", baseUrl: "",
     maxIterations: 10, maxTokens: 8192, historyTurns: 12,
-    graphWorkflows: false, consolidateEvery: 6, retrievalTopK: 4,
+    consolidateEvery: 6, retrievalTopK: 4,
     experimental: false, appleTools: false, ghTool: false, ghRepo: "")
   try:
     let client = liveClientFor(deps, s)
@@ -474,7 +474,7 @@ proc llmAsk*(deps: ArenaDeps, spec, state: string,
   ## re-typed per question shape, costed from usage.
   var s = Settings(provider: "", apiKey: "", model: "",
     home: deps.home, smallModel: "", baseUrl: "", maxIterations: 10,
-    maxTokens: 8192, historyTurns: 12, graphWorkflows: false,
+    maxTokens: 8192, historyTurns: 12,
     consolidateEvery: 6, retrievalTopK: 4, experimental: false,
     appleTools: false, ghTool: false, ghRepo: "")
   let idx = spec.find(':')

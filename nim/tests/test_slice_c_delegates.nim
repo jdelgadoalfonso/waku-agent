@@ -4,6 +4,7 @@
 ## injected fake runner, no spawn and no `.so` load.
 
 import std/json
+import std/strutils
 import std/unittest
 
 import ../src/dashboard
@@ -13,6 +14,7 @@ import ../src/graph/inventory
 import ../src/graph/plugins
 import ../src/graph/registry
 import ../src/supervisor
+import ../src/triage
 import ../src/tools
 import ../src/workers
 
@@ -86,39 +88,38 @@ suite "slice C runnable inventory":
 
 suite "slice C roster union":
 
-  test "brief is offered when enabled even with no inventory row":
+  test "brief is offered with no inventory row and no enrollment":
     # `brief` has a worker in `delegateWorkers` but no graph topology,
-    # so `inventoryEntries` can never list it. The union with today's
-    # gate-checked enable list is what keeps `WAKU_AGENTS=brief` working.
-    let entries = inventoryEntries(@["brief"], @[])
-    assert runnableAgents(entries) == newSeq[string]()
+    # so `inventoryEntries` can never list it. The roster fold is what
+    # keeps it offered: no env var, no enable list names it.
+    let entries = inventoryEntries(workflowNames(), @[])
     assert inventoryFind(entries, "brief") == nil
-    let roster = agentRoster(entries, @["brief"],
-      pluginWorkerNames(@["brief"]))
-    assert roster == @["brief"]
+    let roster = agentRoster(entries)
+    assert roster == @["gather", "brief"]
     assert workerAgents(roster, pluginWorkerNames(roster)) == roster
+    # And the gate prompt offers both routes.
+    let prompt = triagePromptFor(roster)
+    assert "\"gather\"" in prompt
+    assert "\"brief\"" in prompt
 
-  test "inventory plugin and settings brief both survive, order kept":
+  test "inventory plugin and folded brief both survive, order kept":
     loadFakePlugin("slicecunion")
     let entries = @[entry("plugin:slicecunion", "plugin", "plugin-so",
       true)]
     assert runnableAgents(entries) == @["plugin:slicecunion"]
-    let roster = agentRoster(entries, @["brief"],
-      pluginWorkerNames(@["brief"]))
-    assert roster == @["plugin:slicecunion", "brief"]
+    let roster = agentRoster(entries)
+    assert roster == @["plugin:slicecunion", "gather", "brief"]
 
   test "extra recomputed from the roster keeps its plugins":
     loadFakePlugin("slicecextra")
     let entries = @[entry("plugin:slicecextra", "plugin", "plugin-so",
       true)]
-    let roster = agentRoster(entries, @["brief"],
-      pluginWorkerNames(@["brief"]))
+    let roster = agentRoster(entries)
     let extra = pluginWorkerNames(roster)
     assert extra == @["plugin:slicecextra"]
     assert workerAgents(roster, extra) == roster
-    # The settings-only extra would let workerAgents drop the plugin.
-    assert workerAgents(roster, pluginWorkerNames(@["brief"])) ==
-      @["brief"]
+    # A builtin-only extra would let workerAgents drop the plugin.
+    assert workerAgents(roster, @[]) == @["gather", "brief"]
 
 suite "slice C binder shape":
 
@@ -127,7 +128,7 @@ suite "slice C binder shape":
     registerPluginGraph("plugin:slicecbind",
       %*{"name": "plugin:slicecbind", "nodes": [], "edges": []})
     assert skillStatusesFor(noHome, @[]).len == 0
-    let entries = inventoryEntries(@["triage", "gather"],
+    let entries = inventoryEntries(workflowNames(),
       skillStatusesFor(noHome, @[]))
     let runnable = runnableAgents(entries)
     assert runnable == @["gather", "plugin:slicecbind"]
@@ -143,9 +144,10 @@ suite "slice C binder shape":
     loadFakePlugin("slicecreach")
     registerPluginGraph("plugin:slicecreach",
       %*{"name": "plugin:slicecreach", "nodes": [], "edges": []})
-    let runnable = runnableAgents(inventoryEntries(@["gather"],
+    let roster = agentRoster(inventoryEntries(workflowNames(),
       skillStatusesFor(noHome, @[])))
-    assert runnable == @["gather", "plugin:slicecreach"]
+    assert roster == @["gather", "plugin:slicecreach", "brief"]
+    let runnable = roster
     var argvSeen: seq[seq[string]] = @[]
     let doneLine = makeChildLine("done", "t_1", "t_2", "gather", 0,
       %*{"reply": "answered"})
@@ -185,7 +187,8 @@ suite "slice C binder shape":
 
   test "nothing runnable means no seam, so the loop answers":
     # No needs-based exclusion remains after the T3 widening, so the
-    # nothing-runnable case is an unloaded plugin plus the router.
+    # nothing-runnable inventory case is an unloaded plugin plus the
+    # router (the roster fold adds builtin workers on top of this).
     let entries = @[
       entry("triage", "graph", "builtin", true),
       entry("plugin:slicecnever", "plugin", "plugin-so", true)]

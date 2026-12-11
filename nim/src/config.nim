@@ -6,7 +6,7 @@
 ## you know everything the port can be configured to do so far.
 ##
 ## Phase 4b extends the loop/session subset (small_model, max_iterations,
-## max_tokens, history_turns, graph_workflows). Gateway and store switches
+## max_tokens, history_turns). Gateway and store switches
 ## (telegram, whatsapp, apple_*, semantic/episodic stores) stay Python-only
 ## until their phases.
 
@@ -92,9 +92,6 @@ type
       ## `gmail_send` deliver a real email. Off, the tool drafts into
       ## `.waku/outbox/` and says plainly that nothing was sent. Turned on,
       ## it is the only place this repo can write mail in the user's name.
-    graphWorkflows*: bool
-      ## `WAKU_GRAPH_WORKFLOWS`: route messages through the triage graph
-      ## first (fail-open to the plain loop, so never worse).
     plugins*: seq[string]
       ## `WAKU_PLUGINS`: comma-separated enable list for the graph
       ## registry (`nim/src/graph/registry.nim`). Default triage+gather
@@ -103,13 +100,6 @@ type
       ## Unset or blank keeps the default; unknown names are skipped
       ## by `enabledWorkflows`, so a future third graph needs no
       ## config change to be recognized, only to be enabled.
-    agents*: seq[string]
-      ## `WAKU_AGENTS`: comma-separated enable list of the agents the
-      ## triage gate may route to (`nim/src/graph/agents.nim`), trimmed
-      ## and deduped like `plugins`. Empty is the default and means the
-      ## old behavior: a gate whose only routes are quick and full.
-      ## `quick`/`full` are the gate's own paths, so a name that collides
-      ## with one is ignored by the router, not turned into an agent.
     consolidateEvery*: int
       ## `WAKU_CONSOLIDATE_EVERY` (default 6): exchanges between memory
       ## consolidations; the dashboard shows it and doubles it as the
@@ -150,8 +140,7 @@ proc defaultSettings*(): Settings =
            smallModel: "", baseUrl: "",
            maxIterations: defaultMaxIterations,
            maxTokens: defaultMaxTokens, historyTurns: defaultHistoryTurns,
-           graphWorkflows: false, plugins: @["triage", "gather"],
-           agents: @[],
+           plugins: @["triage", "gather"],
            consolidateEvery: 6, retrievalTopK: 4,
            experimental: false, appleTools: false, ghTool: false,
            ghRepo: "", gitlabTool: false,
@@ -171,17 +160,6 @@ proc envInt(name: string, default: int): int =
     return parseInt(raw)
   except ValueError:
     return default
-
-proc envList(name: string): seq[string] =
-  ## `WAKU_AGENTS="brief, gather"` -> @["brief", "gather"]: trims, drops
-  ## empties, keeps the first occurrence. Empty input means "no names"
-  ## and returns @[] — the same parse `parsePluginList` does for
-  ## `WAKU_PLUGINS`, spelled here because config cannot import the
-  ## registries (registry -> triage -> app -> config would cycle).
-  for part in getEnv(name).split(','):
-    let item = part.strip()
-    if item.len > 0 and item notin result:
-      result.add(item)
 
 proc envOrDefault*(name, fallback: string): string =
   ## `os.getenv(name)` that treats an EMPTY value as absent, the port of
@@ -223,7 +201,6 @@ proc loadFromEnv*(s: var Settings) =
   s.gitlabProject = getEnv("WAKU_GITLAB_PROJECT")
   s.gmail = getEnv("WAKU_GMAIL") in ["1", "true", "yes"]
   s.gmailSend = getEnv("WAKU_GMAIL_SEND") in ["1", "true", "yes"]
-  s.graphWorkflows = getEnv("WAKU_GRAPH_WORKFLOWS") in ["1", "true", "yes"]
   let rawPlugins = getEnv("WAKU_PLUGINS").strip()
   if rawPlugins.len > 0:
     var seen: seq[string] = @[]
@@ -233,7 +210,6 @@ proc loadFromEnv*(s: var Settings) =
         seen.add(name)
     if seen.len > 0:
       s.plugins = seen
-  s.agents = envList("WAKU_AGENTS")
   s.consolidateEvery = envInt("WAKU_CONSOLIDATE_EVERY", 6)
   s.otelEndpoint = getEnv("OTEL_EXPORTER_OTLP_ENDPOINT")
   s.semanticStore = getEnv("WAKU_SEMANTIC_STORE", "sqlite")

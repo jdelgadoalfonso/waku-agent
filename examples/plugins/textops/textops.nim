@@ -9,8 +9,8 @@
 ##   nim c --app:lib --panics:off -o:textops.so textops.nim
 ## Install:
 ##   mkdir -p .waku/plugins && cp textops.so .waku/plugins/
-## Then pick `plugin:textops` in the dashboard Connections panel
-## (per-source `WAKU_GRAPH_<SOURCE>`) or in `WAKU_GRAPH_WORKFLOWS`.
+## Then triage offers `plugin:textops` as a delegate route
+automatically once installed.
 ##
 ## What the graph does: `upper` uppercases the turn's `message`,
 ## `summarize` asks the host model for one short sentence, `pick_long`

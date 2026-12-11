@@ -20,7 +20,7 @@ proc freshHome(name: string): string =
 proc testSettings(home: string, historyTurns = 12): Settings =
   Settings(provider: "openai", apiKey: "", model: "m", home: home,
            smallModel: "", maxIterations: 10, maxTokens: 8192,
-           historyTurns: historyTurns, graphWorkflows: false)
+           historyTurns: historyTurns)
 
 suite "phase 4b soul file":
   test "load_soul creates SOUL.md with DEFAULT_SOUL on first run":
@@ -174,7 +174,7 @@ suite "phase 4b lifecycle":
 
 suite "phase 4b config fields":
   const names = ["WAKU_SMALL_MODEL", "WAKU_MAX_ITERATIONS", "WAKU_MAX_TOKENS",
-                 "WAKU_HISTORY_TURNS", "WAKU_GRAPH_WORKFLOWS"]
+                 "WAKU_HISTORY_TURNS"]
 
   test "new fields keep Python defaults when vars are unset":
     var saved: seq[(string, string, bool)] = @[]
@@ -187,7 +187,6 @@ suite "phase 4b config fields":
     assert s.maxIterations == 10
     assert s.maxTokens == 8192
     assert s.historyTurns == 12
-    assert s.graphWorkflows == false
     for (n, v, was) in saved:
       if was: putEnv(n, v)
       else: delEnv(n)
@@ -200,14 +199,12 @@ suite "phase 4b config fields":
     putEnv("WAKU_MAX_ITERATIONS", "3")
     putEnv("WAKU_MAX_TOKENS", "not-a-number")
     putEnv("WAKU_HISTORY_TURNS", "5")
-    putEnv("WAKU_GRAPH_WORKFLOWS", "yes")
     var s = defaultSettings()
     s.loadFromEnv()
     assert s.smallModel == "mini"
     assert s.maxIterations == 3
     assert s.maxTokens == 8192  # garbage keeps the default, never crashes
     assert s.historyTurns == 5
-    assert s.graphWorkflows == true
     for (n, v, was) in saved:
       if was: putEnv(n, v)
       else: delEnv(n)

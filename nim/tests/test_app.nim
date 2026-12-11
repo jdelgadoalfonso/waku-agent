@@ -52,11 +52,10 @@ proc freshHome(name: string): string =
   createDir(result)
 
 proc testSettings(home: string, historyTurns = 12,
-                  graphWorkflows = false,
                   consolidateEvery = 0): Settings =
   Settings(provider: "openai", apiKey: "", model: "m", home: home,
            smallModel: "mini", maxIterations: 10, maxTokens: 8192,
-           historyTurns: historyTurns, graphWorkflows: graphWorkflows,
+           historyTurns: historyTurns,
            consolidateEvery: consolidateEvery)
 
 proc echoRegistry(output: string): ToolRegistry =
@@ -281,7 +280,7 @@ suite "phase 4c graph door":
     let home = freshHome("waku-app-noseam")
     let db = connectDb(home)
     let script = Script(items: @[textResp("plain")])
-    var w = newWaku(testSettings(home, graphWorkflows = true),
+    var w = newWaku(testSettings(home),
                     scriptedClient(script), db)
     assert w.respond("hi").reply == "plain"
     assert chatMeta(db)["graph"].kind == JNull
@@ -306,7 +305,7 @@ suite "phase 4c graph door":
     let home = freshHome("waku-app-quick")
     let db = connectDb(home)
     let script = Script(items: @[textResp("unused")])
-    var w = newWaku(testSettings(home, graphWorkflows = true),
+    var w = newWaku(testSettings(home),
                     scriptedClient(script), db,
       graphTurn = proc(msg: string, n: Observer,
                        s: bool): tuple[answered: bool, res: LoopResult] =
@@ -329,7 +328,7 @@ suite "phase 4c graph door":
     let home = freshHome("waku-app-delegated")
     let db = connectDb(home)
     let script = Script(items: @[textResp("unused")])
-    var w = newWaku(testSettings(home, graphWorkflows = true),
+    var w = newWaku(testSettings(home),
                     scriptedClient(script), db,
       graphTurn = proc(msg: string, n: Observer,
                        s: bool): tuple[answered: bool,
@@ -384,7 +383,7 @@ suite "phase 4c graph door":
     let home = freshHome("waku-app-failopen")
     let db = connectDb(home)
     let script = Script(items: @[textResp("from loop")])
-    var w = newWaku(testSettings(home, graphWorkflows = true),
+    var w = newWaku(testSettings(home),
                     scriptedClient(script), db,
       graphTurn = proc(msg: string, n: Observer,
                        s: bool): tuple[answered: bool,
@@ -399,18 +398,21 @@ suite "phase 4c graph door":
     db.close()
     removeDir(home)
 
-  test "reselectGraphTurn rebinds the seam between turns":
-    let home = freshHome("waku-app-reselect")
+  test "bindTriageTurn binds the seam with no env selector":
+    # The CLI door's probe: no env table, no opt-in vars — the shared
+    # binder `buildCliApp` and the per-turn rebuild both use still
+    # binds a triage turn, and a quick message routes through triage.
+    let home = freshHome("waku-app-bindtriage")
     let db = connectDb(home)
-    let script = Script(items: @[textResp("x")])
+    let script = Script(items: @[
+      textResp("{\"route\": \"quick\", \"reason\": \"thanks\"}"),
+      textResp("you're welcome!")])
     var w = newWaku(testSettings(home), scriptedClient(script), db)
-    var env = initTable[string, string]()
-    env["WAKU_GRAPH_DASHBOARD"] = "triage"
-    reselectGraphTurn(w, "dashboard", env)
-    assert not w.graphTurn.isNil
-    env["WAKU_GRAPH_DASHBOARD"] = "off"
-    reselectGraphTurn(w, "dashboard", env)
     assert w.graphTurn.isNil
+    w.graphTurn = bindTriageTurn(w)
+    assert not w.graphTurn.isNil
+    assert w.respond("thanks").reply == "you're welcome!"
+    assert script.seen.len == 2  # classify + quick reply, no loop turn
     db.close()
     removeDir(home)
 
@@ -462,7 +464,7 @@ suite "spec 011 turn receipt":
     let home = freshHome("waku-app-receiptquick")
     let db = connectDb(home)
     let script = Script(items: @[textResp("unused")])
-    var w = newWaku(testSettings(home, graphWorkflows = true),
+    var w = newWaku(testSettings(home),
                     scriptedClient(script), db,
       graphTurn = proc(msg: string, n: Observer,
                        s: bool): tuple[answered: bool, res: LoopResult] =

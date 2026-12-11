@@ -392,13 +392,13 @@ suite "phase 8a /api/data status":
     assert traceParseCount() - start == 2
     removeDir(root)
 
-  test "graph block ships engine topologies, disabled by default":
+  test "graph block ships engine topologies, enabled by default":
     let root = freshDir("waku-dash-datagraph")
     createDir(root / "static")
     let node = parseJson(handleGet(testDeps(root, root / "static"),
       "/api/data")[2])
     let g = node["graph"]
-    assert g["enabled"].getBool() == false
+    assert g["enabled"].getBool() == true
     assert g["workflows"].len == 2
     assert g["workflows"][0]["name"].getStr() == "triage"
     assert g["workflows"][1]["name"].getStr() == "gather"
@@ -411,13 +411,24 @@ suite "phase 8a /api/data status":
     assert g["stats"]["delegated"].getInt() == 0
     removeDir(root)
 
-  test "graph flag follows WAKU_GRAPH_WORKFLOWS":
+  test "triage graph is enabled with no env opt-in":
+    # No flag gates the door any more: a fresh deps env (no opt-in vars)
+    # still reports the graph enabled.
     let root = freshDir("waku-dash-datagraphon")
     createDir(root / "static")
-    var d = testDeps(root, root / "static")
-    d.env["WAKU_GRAPH_WORKFLOWS"] = "1"
-    let node = parseJson(handleGet(d, "/api/data")[2])
+    let node = parseJson(handleGet(testDeps(root, root / "static"),
+      "/api/data")[2])
     assert node["graph"]["enabled"].getBool() == true
+    removeDir(root)
+
+  test "bindTriageTurn binds the seam with no env vars set":
+    # The dashboard door's probe: a bare agent (no server env table, no
+    # opt-in vars anywhere) still gets a bound triage turn.
+    let root = freshDir("waku-dash-bindtriage")
+    createDir(root)
+    var w = Waku(settings: Settings(provider: "anthropic", home: root,
+      smallModel: "mini"))
+    assert not bindTriageTurn(w).isNil
     removeDir(root)
 
   test "turns default to an empty array, stats to zeros":
@@ -969,7 +980,7 @@ suite "phase 8a /api/data status":
     assert g["stats"]["delegated"].getInt() == 2
     removeDir(root)
 
-  test "dashboard topology draws delegate_agent only with agents enabled":
+  test "dashboard topology draws delegate_agent with the runnable roster":
     let root = freshDir("waku-dash-datagraphagents")
     createDir(root / "static")
     proc triageOf(node: JsonNode): JsonNode =
@@ -989,17 +1000,21 @@ suite "phase 8a /api/data status":
             e["conditional"].getBool():
           return true
       false
-    # No agents enrolled: the topology is the plain five-node one.
-    let plain = triageOf(parseJson(handleGet(
+    # The runnable roster is always offered, no enrollment needed: the
+    # topology carries the delegate node and edge by default — the same
+    # roster the live binder uses as routes.
+    let drawn = triageOf(parseJson(handleGet(
       testDeps(root, root / "static"), "/api/data")[2]))
-    assert not hasDelegate(plain)
-    assert not hasDelegateEdge(plain)
-    # WAKU_AGENTS is the same roster the live binder uses as routes.
-    var d = testDeps(root, root / "static")
-    d.env["WAKU_AGENTS"] = "brief,gather"
-    let enabled = triageOf(parseJson(handleGet(d, "/api/data")[2]))
-    assert hasDelegate(enabled)
-    assert hasDelegateEdge(enabled)
+    assert hasDelegate(drawn)
+    assert hasDelegateEdge(drawn)
+    # The agents panel lists that same roster.
+    let node = parseJson(handleGet(testDeps(root, root / "static"),
+      "/api/data")[2])
+    var agentNames: seq[string] = @[]
+    for a in node["agents"]:
+      agentNames.add(a["name"].getStr())
+    assert "gather" in agentNames
+    assert "brief" in agentNames
     removeDir(root)
 
 suite "phase 8a /api/data frontend contract":
@@ -1614,11 +1629,11 @@ suite "phase 8b POST /api/settings and /api/pin":
     var d = testDeps(root, root / "static")
     d.dotenvPath = root / ".env"
     let (status, _, body) = handlePost(d, "/api/settings",
-      """{"experimental": "1", "graph_workflows": ""}""")
+      """{"experimental": "1"}""")
     assert status == 200
     assert parseJson(body)["ok"].getBool()
+    assert not parseJson(body).hasKey("graph_workflows")
     assert d.env["WAKU_EXPERIMENTAL"] == "1"
-    assert d.env["WAKU_GRAPH_WORKFLOWS"] == ""
     let dotenv = readFile(root / ".env")
     assert "WAKU_EXPERIMENTAL=1" in dotenv
     removeDir(root)

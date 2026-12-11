@@ -336,7 +336,7 @@ suite "plugin graph from the manifest (step 3)":
     # `graphSection` needs no change at all: it already draws whatever the
     # registry lists, so the plugin graph appears in the dashboard's list.
     let section = graphSection(
-      getTempDir() / "waku-plugin-step3-nohome", false, @["triage", "gather"])
+      getTempDir() / "waku-plugin-step3-nohome", @["triage", "gather"])
     assert section["workflows"].len == 3
     assert section["workflows"][2]["name"].getStr() == "plugin:chainfx"
 
@@ -438,30 +438,25 @@ suite "declarative routes in the manifest (step 4)":
       table.stateKeys(42, """["message"]""".cstring)))
     expireHandle(42)  # idempotent: the ordinary case is one no-op lookup
 
-suite "gateway selection of plugin graphs (step 3)":
+suite "plugin graph turns (step 3)":
 
-  test "a plugin graph that was never loaded fails open to the loop":
-    let client = scriptedClient(Script())
-    let binder = proc(st: JsonNode, n: Observer, strm: bool): LoopResult =
-      LoopResult(reply: "loop", toolCalls: @[], iterations: 1)
-    assert resolveGatewayGraph("plugin:nope", client, "mini", "/tmp",
-                               binder).isNil
-    assert resolveGatewayGraph("plugin:chainfx/extra", client, "mini", "/tmp",
-                               binder).isNil
+  test "a plugin graph that was never loaded has no bound turn":
+    # No name-to-turn selector binds gateways any more (triage always
+    # decides); a plugin graph runs through `pluginGraphTurn` over its
+    # loaded manifest, so an unknown name simply has nothing to bind.
+    assert findLoadedPlugin("nope").isNil
+    assert findLoadedPlugin("chainfx/extra").isNil
 
   test "a loaded plugin graph answers from the host table":
-    let client = scriptedClient(Script())
-    let binder = proc(st: JsonNode, n: Observer, strm: bool): LoopResult =
-      LoopResult(reply: "loop", toolCalls: @[], iterations: 1)
     # The turn's nodes call through the PROCESS's host table (the ABI gives
     # them no context), so this test installs the one whose scripted model
     # holds the answer `summarize` reads — not whichever table an earlier
     # test happened to leave behind.
     discard newHostTable(scriptedClient(Script(items: @[textResp("resumen")])),
                          ToolRegistry())
-    let bound = resolveGatewayGraph("plugin:chainfx", client, "mini", "/tmp",
-                                    binder)
-    assert not bound.isNil
+    let plugin = findLoadedPlugin("chainfx")
+    assert not plugin.isNil
+    let bound = pluginGraphTurn(plugin)
     let (answered, res) = bound("hola", nil, false)
     assert answered
     assert res.reply == "resumen"

@@ -35,7 +35,7 @@ import ../src/worker_gather
 
 const scrubNames = ["WAKU_PROVIDER", "WAKU_API_KEY", "WAKU_MODEL",
   "WAKU_SMALL_MODEL", "WAKU_BASE_URL", "WAKU_HOME", "WAKU_MAX_ITERATIONS",
-  "WAKU_MAX_TOKENS", "WAKU_HISTORY_TURNS", "WAKU_GRAPH_WORKFLOWS",
+  "WAKU_MAX_TOKENS", "WAKU_HISTORY_TURNS",
   "ANTHROPIC_API_KEY"]
 
 proc scrubEnv(extra: openArray[string] = []): seq[(string, string, bool)] =

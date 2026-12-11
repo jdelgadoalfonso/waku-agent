@@ -54,14 +54,14 @@ const delegateWorkers* = @["gather", "brief"]
   ## one without its `--role worker` behaviour would offer a route that
   ## cannot answer. `brief` (T3) is the second entry with a real worker.
 
-proc workerAgents*(enabled: seq[string],
+proc workerAgents*(candidates: seq[string],
     extra: seq[string] = @[]): seq[string] =
-  ## The enabled agents that can actually run, in order and deduped —
+  ## The candidate agents that can actually run, in order and deduped —
   ## what `triageGraphTurn` may offer as an agent route. Built-ins come
   ## from `delegateWorkers`; plugin workers ride `extra`, which the
-  ## binder fills from the loaded eligible manifests. Empty keeps
-  ## today's gate byte for byte.
-  for agent in enabled:
+  ## binder fills from the loaded eligible manifests. Empty keeps the
+  ## gate empty: no candidate, no route.
+  for agent in candidates:
     if (agent in delegateWorkers or agent in extra) and
         agent notin result:
       result.add(agent)
@@ -83,19 +83,17 @@ proc runnableAgents*(entries: seq[JsonNode]): seq[string] =
     if pluginWorkerNames(@[name]).len > 0 or name in delegateWorkers:
       result.add(name)
 
-proc agentRoster*(entries: seq[JsonNode], enabled: seq[string],
-    extra: seq[string] = @[]): seq[string] =
+proc agentRoster*(entries: seq[JsonNode]): seq[string] =
   ## The routes a binder offers and binds: the runnable inventory roster
-  ## followed by today's gate-checked enable list. The union keeps a loop
-  ## worker with no inventory row (`brief` has a worker in
-  ## `delegateWorkers` but no graph topology, so `inventoryEntries` cannot
-  ## list it) offered exactly as it was before Slice C. Both halves are
-  ## already gate-checked — `runnableAgents` applies the inventory gates,
-  ## `workerAgents` applies the enable-list gates — so the union adds
-  ## names without widening a verdict. Inventory order first, then the
-  ## enable list; duplicates collapse.
+  ## (`runnableAgents`, already gate-checked) followed by every builtin
+  ## worker in `delegateWorkers` the inventory did not list. The fold is
+  ## what keeps `brief` offered without any enrollment step: it has a
+  ## worker in `delegateWorkers` but no graph topology, so
+  ## `inventoryEntries` can never list it, while `gather` normally
+  ## arrives through its inventory row and is not repeated. Inventory
+  ## order first, then `delegateWorkers` order; duplicates collapse.
   result = runnableAgents(entries)
-  for agent in workerAgents(enabled, extra):
+  for agent in delegateWorkers:
     if agent notin result:
       result.add(agent)
 
@@ -799,7 +797,7 @@ proc makeDelegateDispatcher*(delegates: Delegates): DelegateFn =
       return %*{"fail_open": true}
     fn(state, notify)
 
-proc liveDelegateFor*(enabled: seq[string], binary: string,
+proc liveDelegateFor*(candidates: seq[string], binary: string,
     getTraceId: proc(): string {.closure.},
     runner: WorkerRunner,
     timeoutMs = delegateDefaultTimeoutMs,
@@ -807,8 +805,8 @@ proc liveDelegateFor*(enabled: seq[string], binary: string,
     timeoutSec = -1, model = "",
     contextFn: ContextFn = nil,
     extra: seq[string] = @[]): DelegateFn =
-  ## The seam the CLI binder passes to `triageGraphTurn`: nil unless an
-  ## enabled agent has a real worker, else ONE dispatcher holding a live
+  ## The seam the binder passes to `triageGraphTurn`: nil unless a
+  ## candidate agent has a real worker, else ONE dispatcher holding a live
   ## `DelegateFn` per worker, so the state's `route` decides which agent
   ## runs instead of the first one always winning. `delegateWorkers` holds
   ## one name today, so production binds a single live fn and the table is
@@ -818,9 +816,9 @@ proc liveDelegateFor*(enabled: seq[string], binary: string,
   ## keep in sync. Empty is today's behaviour — each child inherits the
   ## parent's model. `contextFn` (T21-D) reaches every worker the same
   ## way; nil keeps today's empty `context`. `extra` (T2 plugin workers)
-  ## carries enabled `plugin:<name>` routes with a loaded eligible
-  ## manifest; empty keeps today's gate byte for byte.
-  let workers = workerAgents(enabled, extra)
+  ## carries `plugin:<name>` routes with a loaded eligible manifest;
+  ## empty keeps only the builtin workers.
+  let workers = workerAgents(candidates, extra)
   if workers.len == 0:
     return nil
   var delegates: Delegates = @[]

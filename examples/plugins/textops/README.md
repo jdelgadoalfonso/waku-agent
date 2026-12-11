@@ -32,9 +32,9 @@ mkdir -p .waku/plugins
 cp textops.so .waku/plugins/
 ```
 
-Pick `plugin:textops` in the dashboard Connections panel
-(per-source `WAKU_GRAPH_<SOURCE>`) or set `WAKU_GRAPH_WORKFLOWS`
-to it. A missing or refused plugin fails open to the loop.
+Install it and triage offers `plugin:textops` as a delegate route
+automatically — ask for a text operation and the classifier may send
+it to the worker. A missing or refused plugin fails open to the loop.
 
 ## Contract notes for authors
 

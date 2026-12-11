@@ -5,7 +5,7 @@
 ## the path: quick → quick_reply (small model) → END, full → full_agent
 ## (THE loop) → END. "thanks!" never wakes the big model. Every seam
 ## fails open: a broken classifier, a broken engine, anything → the plain
-## loop answers, same as if the flag were off.
+## loop answers, exactly as an unbound seam would.
 ##
 ## The app binder (`triageGraphTurn`) plugs this into `Waku.graphTurn`
 ## (the seam 4c left): 4e wires it with the real client and loop. The
@@ -22,8 +22,6 @@ import ./graph/agents
 import ./graph/engine
 import ./graph/nodes
 import ./loop
-import ./mcp
-import ./tools
 import ./wire
 
 export app
@@ -59,10 +57,6 @@ type
   QuickFn* = proc(state: JsonNode): string {.closure.}
   FullFn* = proc(state: JsonNode, notify: Observer): LoopResult {.closure.}
   DelegateFn* = proc(state: JsonNode, notify: Observer): JsonNode {.closure.}
-  TaskTagsFn* = proc(message: string): seq[string] {.closure.}
-    ## The per-turn filter signal the gate narrows its offer with
-    ## (Slice B): the task tags this turn's message triggers. Nil is
-    ## "no signal" and binds today's full offer byte for byte.
   Delegates* = seq[tuple[agent: string, fn: DelegateFn]]
     ## One delegate per agent, in the order the caller binds them: the
     ## graph's single `delegate_agent` node picks the entry whose `agent`
@@ -79,35 +73,10 @@ proc agentRoutesIn(allowedRoutes: seq[string]): seq[string] =
         route notin result:
       result.add(route)
 
-proc routesForTask*(routes, taskTags: seq[string]): seq[string] =
-  ## The routes this turn may offer the gate (Slice B, S1/S3): the
-  ## per-turn filter, built on the same matcher `schemasFor` uses
-  ## (`tools.tagsMatch`) and the same allow-by-default rule (§4.4). An
-  ## empty signal returns `routes` unchanged — the full offer, today's
-  ## behaviour. `quick`/`full` are the gate's own paths and are always
-  ## kept. An agent route is kept when its card declares no tasks
-  ## (fail-open: irrelevance unproven, S2) or its tasks intersect the
-  ## signal. When that would leave zero agent routes the input comes
-  ## back unchanged (S1): an unproven mismatch must never hand the
-  ## orchestrator an empty menu.
-  if taskTags.len == 0:
-    return routes
-  var agents = 0
-  for route in routes:
-    if route == "quick" or route == "full":
-      result.add(route)
-      continue
-    let tasks = cardTasks(agentCard(route))
-    if tasks.len == 0 or tagsMatch(tasks, taskTags):
-      result.add(route)
-      inc agents
-  if agents == 0:
-    return routes
-
 proc triagePromptFor*(allowedRoutes: seq[string] = @[]): string =
-  ## The gate's prompt. With no enabled agent it IS `triagePrompt`, byte
+  ## The gate's prompt. With no agent route it IS `triagePrompt`, byte
   ## for byte — the quick/full wording is never rebuilt here. Every
-  ## enabled agent route joins the JSON route line and a short legend, so
+  ## roster agent route joins the JSON route line and a short legend, so
   ## a small model that only echoes what it reads can emit that route.
   let agents = agentRoutesIn(allowedRoutes)
   if agents.len == 0:
@@ -115,7 +84,7 @@ proc triagePromptFor*(allowedRoutes: seq[string] = @[]): string =
   var routes = "\"quick\" or \"full\""
   for agent in agents:
     routes.add(" or \"" & agent & "\"")
-  var legend = "\n" & agents.join(", ") & " — enrolled agent routes. Hand the\n" &
+  var legend = "\n" & agents.join(", ") & " — runnable agent routes. Hand the\n" &
     "        message to the agent whose job it clearly is: it runs its own\n" &
     "        turn and answers. A memory or identity question is never an\n" &
     "        agent route: an agent holds no memory of this conversation,\n" &
@@ -175,7 +144,7 @@ proc classifyMessage*(client: LlmClient, smallModel,
                         "full"]): tuple[route, reason: string] =
   ## `(route, reason)`, failing open to "full": a broken triage must cost
   ## latency, never capability. `allowedRoutes` is the model's answer
-  ## domain — quick/full plus every enrolled agent the caller enables —
+  ## domain — quick/full plus every runnable agent route the caller offers —
   ## and it is also what the prompt offers the model, so the answer domain
   ## and the question can never disagree.
   ## Anything outside it fails open with the reason saying why.
@@ -250,7 +219,7 @@ proc buildTriageGraph*(classifyFn: ClassifyFn, calendarFn: CalendarFn,
   ## stubs just to describe(), and the app binder below binds the real
   ## client/loop. The router waits on BOTH parallel branches (via the
   ## `gather` join) before deciding. `agentRoutes` adds the route the
-  ## router can reach per enabled agent, and only when a delegate is bound
+  ## router can reach per roster agent, and only when a delegate is bound
   ## — one `delegateFn` or a per-agent `delegates` table: with no delegate
   ## there is nothing to spread a route over, so the graph is the plain
   ## five-node quick|full one. One node serves every agent route and looks
@@ -294,7 +263,7 @@ proc buildTriageGraph*(classifyFn: ClassifyFn, calendarFn: CalendarFn,
     g.addNode(newNode("delegate_agent",
       proc(s: JsonNode, n: Observer): JsonNode =
         # One node, N routes: the route names the worker, so a second
-        # enabled agent reaches its own delegate instead of failing open
+        # roster agent reaches its own delegate instead of failing open
         # on the first one's guard. A route nothing owns fails open the
         # same way a missing delegate does.
         let fn = delegateForRoute(s.jget("route").getStr(), delegates,
@@ -319,7 +288,7 @@ proc buildTriageGraph*(classifyFn: ClassifyFn, calendarFn: CalendarFn,
 
 proc triageTopology*(agentRoutes: seq[string] = @[]): JsonNode =
   ## The topology as data, for the dashboard — built with stubs, never run.
-  ## `agentRoutes` are the enrolled agent route names the live binder
+  ## `agentRoutes` are the runnable agent route names the live binder
   ## routes by (e.g. `brief`, `gather`): with any, the described graph
   ## carries the one `delegate_agent` node and its router edge, exactly
   ## as a live turn reaches it. The stub delegate is never called —
@@ -355,65 +324,39 @@ proc quickReply*(client: LlmClient, smallModel: string,
   textOf(meteredClient(client, "quick", smallModel,
     notify).create(req)["content"])
 
-proc mcpTaskTagsFn*(home: string, agents: seq[string]): TaskTagsFn =
-  ## The gate's production signal: the `tasks` tags this message triggers
-  ## in `<home>/mcp.json`, read the same way `runFullTurn` reads them for
-  ## the loop's tool filter (mcp-per-turn-filter §4.2), so the gate and
-  ## the loop can never disagree about what a turn is about. With no agent
-  ## route there is nothing to narrow, so the file is never read: the
-  ## common case costs no I/O. An unreadable or invalid file is an empty
-  ## signal, exactly as in the loop (allow-by-default, §4.4) — filtering
-  ## must never break the gate.
-  result = proc(message: string): seq[string] {.closure.} =
-    if agents.len == 0:
-      return @[]
-    try:
-      return deriveTaskTags(message, loadMcpServers(home))
-    except ValueError:
-      return @[]
-
 proc triageGraphTurn*(client: LlmClient, smallModel, home: string,
     full: proc(state: JsonNode, notify: Observer,
                stream: bool): LoopResult {.closure.},
     agents: seq[string] = @[],
     delegateFn: DelegateFn = nil,
-    delegates: Delegates = @[],
-    taskTagsFn: TaskTagsFn = nil): GraphTurn =
+    delegates: Delegates = @[]): GraphTurn =
   ## The app binder: triage as a `Waku.graphTurn` seam. `stream` rides
   ## per call (like Python's closure over `respond`'s flag), not per
   ## bind. Returns `(answered, result)`; `(false, _)` whenever the graph
   ## produced no answer, so `respond` falls open to the plain loop.
   ##
-  ## `agents` is the enabled agent list (`Settings.agents`) and the
-  ## delegate seam that runs them is either one `delegateFn` or one entry
-  ## per agent in `delegates`. All three default empty/nil, so every
-  ## existing caller binds exactly the quick|full graph it binds today: no
-  ## agents, no delegate node.
+  ## `agents` is the runnable roster the caller built (the live binder
+  ## passes the runnable inventory) and the delegate seam that runs them
+  ## is either one `delegateFn` or one entry per agent in `delegates`.
+  ## All default empty/nil, so a caller that binds no delegate gets
+  ## exactly the quick|full graph: no agents, no delegate node.
   ##
   ## A route is offered to the model only when something can receive it,
-  ## so with no delegate at all the gate keeps today's quick|full answer
-  ## domain: enabling `WAKU_AGENTS` before the delegate is wired changes
-  ## nothing (the model's agent route fails open to full), and the gate can
+  ## so with no delegate at all the gate keeps the quick|full answer
+  ## domain (the model's agent route fails open to full), and the gate can
   ## never ask the graph for a label the router has no target for.
   ##
-  ## `taskTagsFn` is the Slice B per-turn filter: when it is bound and
-  ## there are agent routes, the message's task tags narrow the offer
-  ## through `routesForTask`. The narrowed list is BOTH the model's answer
+  ## With a delegate bound the offer is the whole roster, unfiltered:
+  ## `@["quick", "full"] & agentRoutes` is BOTH the model's answer
   ## domain and the labels the graph builds, so those two can never
-  ## diverge. Nil (the default) and zero agent routes keep today's list
-  ## byte for byte.
+  ## diverge.
   let agentRoutes = if delegateFn.isNil and delegates.len == 0:
                       newSeq[string]()
                     else:
                       agentRoutesIn(agents)
   result = proc(userMessage: string, notify: Observer,
                 stream: bool): tuple[answered: bool, res: LoopResult] =
-    let offered =
-      if agentRoutes.len > 0 and not taskTagsFn.isNil:
-        routesForTask(@["quick", "full"] & agentRoutes,
-          taskTagsFn(userMessage))
-      else:
-        @["quick", "full"] & agentRoutes
+    let offered = @["quick", "full"] & agentRoutes
     let g = buildTriageGraph(
       classifyFn = proc(m: string): tuple[route, reason: string] =
         classifyMessage(client, smallModel, m, notify, offered),

@@ -177,10 +177,10 @@ def _turn_save_query(container: str) -> tuple[dict, dict, dict]:
     """
     turn = _post(container, "127.0.0.1", 7777, "/api/chat",
                  {"message": "hello from the C1 image test"})
-    # A settings save writes WAKU_GRAPH_WORKFLOWS into the .env that
+    # A settings save writes WAKU_EXPERIMENTAL into the .env that
     # find_dotenv(usecwd=True) resolves -- /work/.env, because WORKDIR is /work.
     saved = _post(container, "127.0.0.1", 7777, "/api/settings",
-                  {"graph_workflows": "1"})
+                  {"experimental": "1"})
     # The SQL console opens /data/state.db read-only; the turn above created it.
     queried = _post(container, "127.0.0.1", 7777, "/api/query",
                     {"sql": "SELECT count(*) FROM sqlite_master"})
@@ -503,7 +503,7 @@ def test_the_env_the_tenant_reads_and_writes_is_the_one_in_work(running_tenant,
     message blamed find_dotenv for what was a fixture-scope bug.
 
     The before-assertion is what makes the after-assertion mean something: it
-    proves WAKU_GRAPH_WORKFLOWS was not already in the file that render_env()
+    proves WAKU_EXPERIMENTAL was not already in the file that render_env()
     wrote, so its presence afterwards is this save and nothing else.
     """
     _, env = tenant_dirs_on_host
@@ -512,16 +512,16 @@ def test_the_env_the_tenant_reads_and_writes_is_the_one_in_work(running_tenant,
     before = dotenv.read_text(encoding="utf-8")
     assert "WAKU_PROVIDER=waku-platform" in before, (
         f"the provisioned .env is not what render_env() writes: {before!r}")
-    assert "WAKU_GRAPH_WORKFLOWS" not in before, (
-        "WAKU_GRAPH_WORKFLOWS is already in the provisioned .env, so the "
+    assert "WAKU_EXPERIMENTAL" not in before, (
+        "WAKU_EXPERIMENTAL is already in the provisioned .env, so the "
         f"assertion below would pass without any save happening: {before!r}")
 
     saved = _post(running_tenant, "127.0.0.1", 7777, "/api/settings",
-                  {"graph_workflows": "1"})
+                  {"experimental": "1"})
     assert "error" not in saved, f"the settings save failed: {saved}"
 
     after = dotenv.read_text(encoding="utf-8")
-    assert "WAKU_GRAPH_WORKFLOWS" in after, (
+    assert "WAKU_EXPERIMENTAL=1" in after, (
         "the settings save did not land in /work/.env, so find_dotenv found "
         f"some other file -- or none, and set_key wrote a new one elsewhere. "
         f"The file still reads: {after!r}")

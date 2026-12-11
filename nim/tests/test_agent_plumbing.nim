@@ -1,5 +1,5 @@
-## T2.3 RED: the agent enable list reaches the gate through env, prompt
-## and binder. Pure and offline: the client is scripted, no key, no spawn.
+## T2.3 RED: the agent roster reaches the gate through prompt and
+## binder. Pure and offline: the client is scripted, no key, no spawn.
 ##
 ## Narrow on purpose — this suite pins the PLUMBING. Spawning a worker for
 ## a delegated route is execution wiring, a later task, so with no
@@ -37,48 +37,6 @@ proc scriptedClient(script: Script): LlmClient =
 const noHome = "waku-agent-plumbing-nohome"
   ## Never created: `todaysEvents` looks for `calendar.ics`, finds none
   ## and answers "(no calendar)", so the binder needs no filesystem.
-
-proc saved(name: string): tuple[value: string, was: bool] =
-  (getEnv(name), existsEnv(name))
-
-proc restore(name: string, env: tuple[value: string, was: bool]) =
-  if env.was: putEnv(name, env.value)
-  else: delEnv(name)
-
-suite "agent plumbing T2.3 config":
-
-  test "no WAKU_AGENTS enables no agent route":
-    let env = saved("WAKU_AGENTS")
-    delEnv("WAKU_AGENTS")
-    var s = defaultSettings()
-    assert s.agents.len == 0
-    s.loadFromEnv()
-    assert s.agents.len == 0
-    restore("WAKU_AGENTS", env)
-
-  test "WAKU_AGENTS parses, trims and dedupes":
-    let env = saved("WAKU_AGENTS")
-    putEnv("WAKU_AGENTS", " brief , gather,brief,,  ")
-    var s = defaultSettings()
-    s.loadFromEnv()
-    assert s.agents == @["brief", "gather"]
-    restore("WAKU_AGENTS", env)
-
-  test "a blank WAKU_AGENTS enables nothing":
-    let env = saved("WAKU_AGENTS")
-    putEnv("WAKU_AGENTS", "   ")
-    var s = defaultSettings()
-    s.loadFromEnv()
-    assert s.agents.len == 0
-    restore("WAKU_AGENTS", env)
-
-  test "the plugin list is untouched by the agent list":
-    let env = saved("WAKU_AGENTS")
-    putEnv("WAKU_AGENTS", "brief")
-    var s = defaultSettings()
-    s.loadFromEnv()
-    assert s.plugins == @["triage", "gather"]
-    restore("WAKU_AGENTS", env)
 
 suite "agent plumbing T2.3 prompt":
 

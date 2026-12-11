@@ -12,13 +12,24 @@
 
 import std/json
 import std/os
+import std/osproc
+import std/strutils
 import std/unittest
 
+import ../src/dashboard
+import ../src/delegate
+import ../src/graph/inventory
 import ../src/graph/plugins
+import ../src/graph/registry
 import ../src/graph/skillcache
 import ../src/graph/skillinstall
-import ../src/loop  # LlmClient
+import ../src/loop  # LlmClient, Observer
+import ../src/skills
+import ../src/supervisor
+import ../src/triage
+import ../src/wire
 import ../src/worker_plugin
+import ../src/workers
 
 proc manifest(promptText = "Summarize: {{message}}"): JsonNode =
   %*{
@@ -123,4 +134,108 @@ suite "skill install":
     assert skillCachePath(home, manifest("Changed: {{message}}")) != oldCached
     assert fileExists(skillCachePath(home, manifest("Changed: {{message}}")))
     assert first.ok
+    removeDir(home)
+
+proc scriptedTextClient(text: string): LlmClient =
+  ## A client answering every call with one text block (usage included,
+  ## like the other scripted clients in the suite).
+  LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+    %*{"stop_reason": "end_turn", "usage": {"in": 4, "out": 2},
+       "content": [{"type": "text", "text": text}]},
+    stream: nil)
+
+suite "skill approve to triage pipeline":
+  # The use case, end to end: a human approves a compiled skill on the
+  # dashboard, and the very next triage turn can offer and run it — no
+  # restart, no new agent build. One real compile (this suite's
+  # manifest), then scripted clients only: the gate answers
+  # `plugin:skillsum`, the delegate seam spawns through a fake runner
+  # standing in for the child process, and the child side is the real
+  # `pluginRunHeadless` over the installed `.so`.
+  #
+  # Placed last on purpose: loading `skillsum` into the process-wide
+  # registries is process lifetime, and no earlier pin in this binary
+  # may observe it.
+
+  test "a freshly approved skill is offered by triage and answers through its plugin":
+    let home = freshHome("e2e")
+    # (a) The installer's own contract: compile and land in the plugin
+    # channel.
+    let installed = installCompiledSkill(manifest(), home, home / "build")
+    assert installed.ok, "install failed: " & installed.error
+    assert installed.recentlyCompiled
+    assert not installed.replaced
+    assert installed.soPath == home / "plugins" / "skillsum.so"
+    assert fileExists(installed.soPath)
+    # (b) The dashboard approve path as production runs it:
+    # `skillGraphApprove` installs (a cache hit after (a), so no second
+    # compile), hot-registers the chart, and must leave the skill
+    # loaded in the parent registry too.
+    var d = DashboardDeps(home: home)
+    let approved = skillGraphApprove(d, %*{"graph": $manifest()})
+    assert approved["ok"].getBool(), approved["error"].getStr()
+    assert approved["plugin_path"].getStr() ==
+      home / "plugins" / "skillsum.so"
+    assert not approved["replaced"].getBool()
+    # (c) The binder's view, built exactly as `bindTriageTurn` builds
+    # it. The chart leg already lists the skill (hot registration);
+    # the roster gate is the leg that needs the loaded manifest.
+    let entries = inventoryEntries(workflowNames(),
+      skillStatusesFor(home, bundledSkillDirs()))
+    let inv = inventoryFind(entries, "plugin:skillsum")
+    assert not inv.isNil and inv.jget("installed").getBool(),
+      "the approved skill is not in the inventory"
+    let roster = agentRoster(entries)
+    assert "plugin:skillsum" in roster,
+      "plugin:skillsum missing from roster: " & $roster
+    # (d) Execution leg: triage classifies to the plugin route and the
+    # delegate seam runs the real installed plugin headless.
+    resetTriageFailState()
+    let classify = scriptedTextClient(
+      """{"route":"plugin:skillsum","reason":"texto largo"}""")
+    let pluginClient = scriptedTextClient("resumen")
+    var argvSeen: seq[seq[string]] = @[]
+    let fakeRunner: WorkerRunner = proc(argv: seq[string],
+        stdinText: string, timeoutSec: int):
+        tuple[res: ProcResult, pid: int] {.closure.} =
+      argvSeen.add(argv)
+      let task = parseJson(stdinText.strip())
+      let run = pluginTaskRunner(home, "skillsum", stdinText, "m", "",
+        pluginClient)
+      let lines = runPluginWorker("plugin:skillsum", task, run)
+      var stdout = ""
+      for line in lines:
+        stdout.add($line & "\n")
+      (res: ProcResult(timedOut: false, code: 0, stdout: stdout,
+        stderr: ""), pid: 7)
+    let seam = liveDelegateFor(roster, "waku",
+      proc(): string = "t_e2e", fakeRunner,
+      extra = pluginWorkerNames(roster))
+    assert not seam.isNil
+    var fullRan = false
+    var trace: seq[tuple[kind: string, ev: JsonNode]] = @[]
+    let observer: Observer = proc(kind: string, ev: JsonNode) {.closure.} =
+      trace.add((kind: kind, ev: ev))
+    let turn = triageGraphTurn(classify, "mini", home,
+      proc(st: JsonNode, n: Observer, strm: bool): LoopResult =
+        fullRan = true
+        LoopResult(reply: "full loop ran", toolCalls: @[], iterations: 1),
+      agents = roster, delegateFn = seam)
+    let (answered, res) = turn("texto largo", observer, false)
+    assert answered
+    assert res.reply == "resumen", res.reply
+    assert not fullRan, "the plain loop ran behind the plugin route"
+    assert argvSeen == @[@["waku", "--role", "worker", "--agent",
+      "plugin:skillsum"]]
+    var sawRoute = false
+    var sawDelegation = false
+    for (kind, ev) in trace:
+      if kind == "triage" and
+          ev.jget("route").getStr() == "plugin:skillsum":
+        sawRoute = true
+      if kind == "delegation" and
+          ev.jget("target").getStr() == "plugin:skillsum":
+        sawDelegation = true
+    assert sawRoute, "no triage route event for plugin:skillsum"
+    assert sawDelegation, "no delegation trace event for plugin:skillsum"
     removeDir(home)

@@ -249,7 +249,7 @@ function obsAgents(d){
   const rows = d.agents || [];
   if (!rows.length) return "";
   return `<h2>Per agent</h2>
-    <div class="obs-cap">Every worker the trace names: the turns it ran, what its own events cost, and the last route the orchestrator sent it to. Agents are enrolled with <code>WAKU_AGENTS</code>.</div>`
+    <div class="obs-cap">Every worker the trace names: the turns it ran, what its own events cost, and the last route the orchestrator sent it to. Only workers that can run headless are listed.</div>`
     + table(["agent", "turns", "cost", "last route"], rows.map(a =>
       `<tr><td><code>${esc(a.agent)}</code></td><td class="meta">${obsNum(a.turns)}</td>
         <td class="meta">${obsUsd(a.cost)}</td>

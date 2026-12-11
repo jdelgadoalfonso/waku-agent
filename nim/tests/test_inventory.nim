@@ -80,8 +80,9 @@ suite "inventory slice A":
     assert gather.jget("tasks").len == 0
 
   test "graphSection carries the inventory beside workflows":
-    let g = graphSection("/tmp/waku-invtest-nonexistent-home", false,
+    let g = graphSection("/tmp/waku-invtest-nonexistent-home",
       @["triage"])
+    assert g.jget("enabled").getBool() == true
     assert g.jget("workflows").kind == JArray
     let inv = g.jget("inventory")
     assert inv.kind == JArray

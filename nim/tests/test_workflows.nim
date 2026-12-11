@@ -83,10 +83,10 @@ proc removeTempHomes() =
 ## What /tmp held before this run touched it: the pin compares against this.
 let wakuTempDirsAtStart = wakuTempDirs()
 
-proc testSettings(home: string, graphWorkflows = false): Settings =
+proc testSettings(home: string): Settings =
   Settings(provider: "openai", apiKey: "", model: "m", home: home,
            smallModel: "mini", maxIterations: 10, maxTokens: 8192,
-           historyTurns: 12, graphWorkflows: graphWorkflows)
+           historyTurns: 12)
 
 proc fullStub(reply: string): FullFn =
   result = proc(s: JsonNode, n: Observer): LoopResult =
@@ -252,7 +252,7 @@ suite "phase 4d triage binder":
     let db = connectDb(home)
     let script = Script(items: @[textResp("{\"route\": \"quick\", " &
       "\"reason\": \"thanks\"}"), textResp("you're welcome!")])
-    var w = newWaku(testSettings(home, graphWorkflows = true),
+    var w = newWaku(testSettings(home),
                     scriptedClient(script), db)
     w.graphTurn = triageGraphTurn(scriptedClient(script), "mini", home,
       proc(st: JsonNode, n: Observer, s: bool): LoopResult =
@@ -267,12 +267,12 @@ suite "phase 4d triage binder":
     assert meta["graph"]["route"].getStr() == "quick"
     db.close()
 
-  test "full triage runs the same loop as flag-off":
+  test "full triage runs the same loop as the plain door":
     let home = freshHome("waku-tri-bindf")
     let db = connectDb(home)
     let script = Script(items: @[textResp("{\"route\": \"full\"}"),
                                  textResp("scheduled")])
-    var w = newWaku(testSettings(home, graphWorkflows = true),
+    var w = newWaku(testSettings(home),
                     scriptedClient(script), db)
     w.graphTurn = triageGraphTurn(scriptedClient(script), "mini", home,
       proc(st: JsonNode, n: Observer, s: bool): LoopResult =

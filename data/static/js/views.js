@@ -316,31 +316,6 @@ function connectionStatusDisplay(status){
   return {label:"not configured", className:"not-configured"};
 }
 
-function graphModeField(item){
-  const f = (item.fields || []).find(field => field.name.indexOf("WAKU_GRAPH_") === 0);
-  if (!f) return "";
-  const cur = (f.value || "loop");
-  const workflows = (((D && D.graph) || {}).workflows || []).map(w => w.name || w.workflow).filter(Boolean);
-  const names = workflows.length ? ["loop", ...workflows] : (f.options || ["loop", "triage"]);
-  const labelOf = n => n === "triage" ? "Grafo triage" : n === "gather" ? "Grafo gather" : "Bucle del agente";
-  const badge = uiBadge(labelOf(cur), cur === "loop" ? "neutral" : "live", "Message handling");
-  const opts = names.map(o => `<option value="${esc(o)}" ${o === cur ? "selected" : ""}>${labelOf(o)}</option>`).join("");
-  return `<div class="conngraph">${badge}<label class="fld conngraph-sel"><span>Message handling</span><select data-graph-key="${esc(item.key)}" data-graph-field="${esc(f.name)}" onchange="saveGraphMode('${esc(item.key)}', this.value, this)" aria-label="Message handling de ${esc(item.name)}">${opts}</select></label></div>`;
-}
-async function saveGraphMode(key, value, el){
-  const sel = el && el.dataset && el.dataset.graphField ? el : document.querySelector(`[data-graph-key="${key}"]`);
-  const field = sel ? sel.dataset.graphField : null;
-  if (!field) return;
-  const prev = sel.value;
-  sel.disabled = true;
-  const r = await postJSON("/api/connections", {key, values: {[field]: value}, clear: [], force: true});
-  if (!r.ok) {
-    sel.value = prev;
-    sel.disabled = false;
-    return;
-  }
-  await refresh();
-}
 function connectionCard(item){
   const display = connectionStatusDisplay(item.status);
   const action = item.status && item.status.state !== "not_configured" ? "Edit" : "Configure";
@@ -357,7 +332,6 @@ function connectionCard(item){
     <div class="connstatus ${display.className}"><span class="conndot"></span>${esc(display.label)}</div>
     ${why}
     <div class="conndesc">${esc(item.what)}</div>
-    ${graphModeField(item)}
     <div class="provactions connactions">
       ${uiButton(action, {level: "secondary", onclick: `openConnectionModal('${esc(item.key)}')`})}
     </div>`, {title: esc(item.name), cls: "provcard conncard"});
@@ -468,7 +442,7 @@ function connectionModalKeydown(event){
 function agentsPanel(d){
   const agents = d.agents || [];
   if (!agents.length)
-    return uiCard('<span class="empty">no agents enrolled — set WAKU_AGENTS to list workers</span>');
+    return uiCard('<span class="empty">no runnable workers right now — triage only routes to workers that can run</span>');
   return agents.map(a => uiRow(uiBadge(esc(a.kind || "loop"), "neutral"),
     `${esc(a.name)} <span class="meta">· ${esc(a.state || "idle")}</span>`,
     `${a.pid ? `pid ${esc(String(a.pid))} · ` : ""}${a.last_route ? `last ${esc(a.last_route)} · ` : ""}cost ${esc(String(a.cost ?? 0))}`)).join("");
@@ -549,21 +523,19 @@ const VIEWS = {
       by edges (what happens next). The loop did not change one line — the <code>full_agent</code> node below
       IS the same loop, running as one step. The harness routes every message itself — and workflows you
       can also call BY NAME from the chat box: type <code>/graphs</code> to see them.</div>`;
-    if (!g.enabled)
-      h += uiCard(`<b>Off</b> — every turn currently runs the classic loop.
-        <div class="meta" style="margin-top:calc(var(--spacing) * 1.5)">Switch on <b>graph workflows</b> in
-        ${uiLink("Behaviour", "#settings")}, or set
-        <code>WAKU_GRAPH_WORKFLOWS=1</code> in <code>.env</code>. Any failure anywhere fails open to the
-        plain loop — this can never lose a reply, only save time and tokens.</div>`);
+    h += uiCard(`<b>Always on</b> — triage classifies every message on every door (CLI,
+        dashboard, gateways) and routes it to the quick reply, the full loop, or a runnable
+        worker. Any failure anywhere fails open to the plain loop — this can never lose a
+        reply, only save time and tokens.`);
     // The two workflows are two different JOBS with different triggers, which is
     // the thing the page has to make obvious — otherwise two stacked charts read
     // like two options you pick between.
     const NOTE = {
-      triage: `<b>Runs itself, on every message.</b> Gated by the graph-workflows flag.
+      triage: `<b>Runs itself, on every message.</b> Bound on every door — CLI, dashboard and gateways alike.
         Solid arrows = always, dashed = the router's choice. <code>full_agent</code> is the
         ordinary loop running as one node — a graph does not replace the loop, it arranges calls to it.`,
-      gather: `<b>Runs when you start it</b> — <code>make gather</code> or the button below — and
-        ignores the flag entirely. The four scans have no dependencies on each other, so the engine
+      gather: `<b>Runs when you start it</b> — <code>make gather</code> or the button below.
+        Triage may also hand it an explicit digest request as one runnable route. The four scans have no dependencies on each other, so the engine
         runs them in ONE WAVE: together, not in turn. It proposes and never acts; the digest lands
         in the outbox for you to read.`,
     };
@@ -587,9 +559,7 @@ const VIEWS = {
           <div class="meta" style="margin-top:var(--spacing)">${uiBadge(`graph · ${esc(t.graph.route)}`, t.graph.route==="quick" ? "neutral" : "value")}
             <span class="meta" style="margin:0">${esc(t.graph.reason||"")}</span></div>
           <div class="r">${renderMarkdown(t.reply||"")}</div>`)).join("")
-      : uiCard(`<span class="empty">no graph turns yet — ${g.enabled
-          ? 'say "thanks!" in the chat and watch it take the quick door'
-          : "switch the flag on first"}</span>`);
+      : uiCard(`<span class="empty">no graph turns yet — say "thanks!" in the chat and watch it take the quick door</span>`);
     return h;
   },
   memory(d, sub){
@@ -615,19 +585,12 @@ const VIEWS = {
       </select></label>
       ${uiButton("Save", {level: "primary", onclick: "saveSettings('set-exp-msg',{experimental:document.getElementById('set-experimental')?.value})"})}<span class="meta" id="set-exp-msg"></span>`)}
     <h2>Graph workflows</h2>${uiCard(`
-      <div class="meta" style="margin-bottom:var(--space-2)">Off by default. When on, <b>every</b> message is triaged
-        through a graph first: a small model classifies it while today's calendar loads in parallel — trivial
-        messages get a fast small-model reply, real tasks run the exact same loop as a node. This flag governs
-        the AUTOMATIC door only — workflows you call by name (<code>/gather</code>) run either way. Any
-        failure fails open to the plain loop. Watch it live on the
+      <div class="meta">Always on — <b>every</b> message is triaged through a graph first: a small
+        model classifies it while today's calendar loads in parallel — trivial messages get a fast
+        small-model reply, real tasks run the exact same loop as a node, and work a runnable worker
+        owns goes to that worker. Workflows you call by name (<code>/gather</code>) run either way.
+        Any failure fails open to the plain loop. Watch it live on the
         ${uiLink("Graph", "#graph")} tab.</div>
-      <label class="fld">Triage-first turns
-        <select id="set-graph-workflows" onfocus="markEditing()">
-          <option value="" ${!st.graph_workflows?"selected":""}>off — every turn runs the classic loop (default)</option>
-          <option value="1" ${st.graph_workflows?"selected":""}>on — triage graph routes each message</option>
-        </select></label>
-      <div style="margin-top:var(--space-3)">${uiButton("Save &amp; switch", {level: "primary", onclick: "saveSettings('set-graph-msg',{graph_workflows:document.getElementById('set-graph-workflows')?.value})"})}
-        <span class="meta" style="margin-left:var(--space-2)">rebuilds the agent in-process — no restart</span><span class="meta" id="set-graph-msg"></span></div>
     `)}`;
   },
   tools(d, sub){

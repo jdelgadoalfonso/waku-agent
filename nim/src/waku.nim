@@ -59,7 +59,6 @@ import ./gateway
 import ./github
 import ./gmail
 import ./graph/hostfns
-import ./graph/inventory
 import ./graph/plugins
 import ./graph/skillgen
 import ./graph/skillgraph
@@ -287,30 +286,11 @@ proc buildCliApp*(dotenvStart = "", homeEnv = ""): Waku =
   w.hostFns = newHostTable(setup.client, w.tools, setup.settings.model)
   discard loadPluginGraphs(pluginDir(setup.settings.home), addr w.hostFns[])
   wireMemory(w, setup.settings, db, setup.client, bundledSkillDirs())
-  if setup.settings.graphWorkflows:
-    # The triage door. The offer and the delegates are built from ONE
-    # roster: the runnable inventory followed by today's gate-checked
-    # enable list, so every route the gate can pick has a worker behind
-    # it and a loop worker with no inventory row (`brief`) stays
-    # offered. No roster entry means nil, which is today's quick|full
-    # graph byte for byte. The seam reads `tracer.turnId` per call (the
-    # binder outlives one turn) and spawns this same binary at
-    # `getAppFilename()` in the worker role.
-    let entries = inventoryEntries(setup.settings.agents,
-      skillStatusesFor(setup.settings.home, bundledSkillDirs()))
-    let roster = agentRoster(entries, setup.settings.agents,
-      pluginWorkerNames(setup.settings.agents))
-    w.graphTurn = triageGraphTurn(setup.client, setup.settings.smallModel,
-      setup.settings.home,
-      proc(st: JsonNode, n: Observer, strm: bool): LoopResult =
-        w.runFullTurn(st.jget("message").getStr(), n, strm),
-      roster,
-      liveDelegateFor(roster, getAppFilename(),
-        proc(): string = w.tracer.turnId, defaultWorkerRunner,
-        extra = pluginWorkerNames(roster),
-        contextFn = proc(msg: string): string =
-          if w.session.retrieve.isNil: "" else: w.session.retrieve(msg, nil)),
-      taskTagsFn = mcpTaskTagsFn(setup.settings.home, roster))
+  # The always-triage door, through the one shared binder: the roster
+  # comes from the runnable inventory (plus the builtin workers), every
+  # offered route has a worker behind it, and a binder failure leaves
+  # the seam nil so `respond` fails open to the plain loop.
+  w.graphTurn = bindTriageTurn(w)
   return w
 
 proc buildWorkerApp*(dotenvStart = ""): Waku =
@@ -337,11 +317,11 @@ proc runChat*(dotenvStart = ""): int =
   let renderer =
     when defined(wakuStyle): terminalRenderer(terminalWidth())
     else: plainRenderer()
-  # The graph is re-resolved on the live agent every turn, exactly like the
-  # browser's chat seam: `WAKU_GRAPH_CLI` wins, the global
-  # `WAKU_GRAPH_WORKFLOWS` is the fallback, and the selector is re-read
-  # before each `respond` — so a graph change needs no restart. The startup
-  # seam `buildCliApp` bound (the triage door) stays as the initial value.
+  # The triage seam is re-bound on the live agent every turn, exactly
+  # like the browser's chat seam: `bindTriageTurn` rebuilds the roster
+  # from the live inventory before each `respond`, so a plugin installed
+  # mid-chat is offered on the next turn. The startup seam `buildCliApp`
+  # bound stays as the initial value.
   #
   # C2b: the scheduler rides that same per-turn hook, because `runRepl` has
   # no second seam into a turn. A due brief fires (and reschedules) after
@@ -355,7 +335,7 @@ proc runChat*(dotenvStart = ""): int =
     if w.settings.experimental:
       for line in tickIfDue(w.db, true, getTime().toUnix()):
         echo renderer.dim("  schedule · " & line)
-    reselectGraphTurn(w, "cli", processEnv())
+    w.graphTurn = bindTriageTurn(w)
   runRepl(w, renderer, beforeTurn)
   return 0
 
