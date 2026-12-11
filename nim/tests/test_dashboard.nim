@@ -385,6 +385,7 @@ suite "phase 8a /api/data status":
     assert g["runs"].len == 0
     assert g["stats"]["quick"].getInt() == 0
     assert g["stats"]["full"].getInt() == 0
+    assert g["stats"]["delegated"].getInt() == 0
     removeDir(root)
 
   test "graph flag follows WAKU_GRAPH_WORKFLOWS":
@@ -921,6 +922,63 @@ suite "phase 8a /api/data status":
     assert g["runs"][0]["path"].len == 2
     removeDir(root)
 
+  test "graph stats count delegated turns beside quick and full":
+    # A delegated turn routes to `delegate_agent`, which used to vanish
+    # from the split entirely (not even in the denominator): quick/full
+    # read 10/90 while the turn card said DELEGATE_AGENT.
+    let root = freshDir("waku-dash-datagraphdelegated")
+    createDir(root / "static")
+    createDir(root / "traces")
+    writeFile(root / "traces" / "2026-10-01.jsonl",
+      "{\"type\": \"route\", \"workflow\": \"triage\", " &
+      "\"target\": \"quick_reply\", \"ts\": \"2026-10-01T00:00:01+00:00\"}\n" &
+      "{\"type\": \"route\", \"workflow\": \"triage\", " &
+      "\"target\": \"full_agent\", \"ts\": \"2026-10-01T00:00:02+00:00\"}\n" &
+      "{\"type\": \"route\", \"workflow\": \"triage\", " &
+      "\"target\": \"delegate_agent\", \"ts\": \"2026-10-01T00:00:03+00:00\"}\n" &
+      "{\"type\": \"route\", \"workflow\": \"triage\", " &
+      "\"target\": \"delegate_agent\", \"ts\": \"2026-10-01T00:00:04+00:00\"}\n")
+    let node = parseJson(handleGet(testDeps(root, root / "static"),
+      "/api/data")[2])
+    let g = node["graph"]
+    assert g["stats"]["quick"].getInt() == 1
+    assert g["stats"]["full"].getInt() == 1
+    assert g["stats"]["delegated"].getInt() == 2
+    removeDir(root)
+
+  test "dashboard topology draws delegate_agent only with agents enabled":
+    let root = freshDir("waku-dash-datagraphagents")
+    createDir(root / "static")
+    proc triageOf(node: JsonNode): JsonNode =
+      for wf in node["graph"]["workflows"]:
+        if wf["name"].getStr() == "triage":
+          return wf
+      newJObject()
+    proc hasDelegate(wf: JsonNode): bool =
+      for n in wf["nodes"]:
+        if n["name"].getStr() == "delegate_agent":
+          return true
+      false
+    proc hasDelegateEdge(wf: JsonNode): bool =
+      for e in wf["edges"]:
+        if e["src"].getStr() == "gather" and
+            e["dst"].getStr() == "delegate_agent" and
+            e["conditional"].getBool():
+          return true
+      false
+    # No agents enrolled: the topology is the plain five-node one.
+    let plain = triageOf(parseJson(handleGet(
+      testDeps(root, root / "static"), "/api/data")[2]))
+    assert not hasDelegate(plain)
+    assert not hasDelegateEdge(plain)
+    # WAKU_AGENTS is the same roster the live binder uses as routes.
+    var d = testDeps(root, root / "static")
+    d.env["WAKU_AGENTS"] = "brief,gather"
+    let enabled = triageOf(parseJson(handleGet(d, "/api/data")[2]))
+    assert hasDelegate(enabled)
+    assert hasDelegateEdge(enabled)
+    removeDir(root)
+
 suite "phase 8a /api/data frontend contract":
   test "every payload key the SPA reads is served or a named gap":
     # `refresh()` sets `D = /api/data`, so each `D.<key>` (and the `d.<key>`
@@ -1158,6 +1216,27 @@ suite "phase 8b chat/stream and graph/stream":
       LoopResult(reply: "hi", toolCalls: @[], iterations: 1),
       newJNull(), newJNull(), newJNull(), newJNull(), 5)
     assert bare["receipt"].kind == JNull
+
+  test "the done frame keeps the raw route target next to quick/full":
+    # The card reads `route` (quick/full) for the gate chip, but a delegated
+    # turn must not flatten to plain "full": the raw target rides along so
+    # the chat can say delegate_agent instead of guessing.
+    let box = WakuBox(waku: Waku(settings: Settings(provider: "anthropic",
+      model: "m", smallModel: "mini")))
+    let route = %*{"workflow": "triage", "target": "delegate_agent"}
+    let triageEv = %*{"reason": "morning briefing request"}
+    let done = donePayload(box,
+      LoopResult(reply: "brief!", toolCalls: @[], iterations: 1),
+      newJNull(), newJNull(), route, triageEv, 5)
+    assert done["graph"]["route"].getStr() == "full"
+    assert done["graph"]["target"].getStr() == "delegate_agent"
+    assert done["graph"]["reason"].getStr() == "morning briefing request"
+    let quickDone = donePayload(box,
+      LoopResult(reply: "hi", toolCalls: @[], iterations: 1),
+      newJNull(), newJNull(),
+      %*{"workflow": "triage", "target": "quick_reply"}, newJNull(), 5)
+    assert quickDone["graph"]["route"].getStr() == "quick"
+    assert quickDone["graph"]["target"].getStr() == "quick_reply"
 
   test "a dying turn ends the stream with a done error":
     let root = freshDir("waku-dash-csboom")

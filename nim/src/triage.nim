@@ -317,14 +317,32 @@ proc buildTriageGraph*(classifyFn: ClassifyFn, calendarFn: CalendarFn,
   g.addEdge("full_agent", END)
   return g
 
-proc triageTopology*(): JsonNode =
+proc triageTopology*(agentRoutes: seq[string] = @[]): JsonNode =
   ## The topology as data, for the dashboard — built with stubs, never run.
+  ## `agentRoutes` are the enrolled agent route names the live binder
+  ## routes by (e.g. `brief`, `gather`): with any, the described graph
+  ## carries the one `delegate_agent` node and its router edge, exactly
+  ## as a live turn reaches it. The stub delegate is never called —
+  ## `describe()` only reads the shape. With none (the default) the
+  ## graph — and its description — is the plain five-node one, byte for
+  ## byte. Names pass through `agentRoutesIn`, the same filter the
+  ## binder applies, so `quick`/`full` and duplicates can never fork a
+  ## second label onto the delegate node.
+  let routes = agentRoutesIn(agentRoutes)
+  let delegateStub: DelegateFn =
+    if routes.len > 0:
+      proc(s: JsonNode, n: Observer): JsonNode {.closure.} =
+        newJObject()
+    else:
+      nil
   buildTriageGraph(
     classifyFn = proc(m: string): tuple[route, reason: string] = ("full", ""),
     calendarFn = proc(): string = "",
     quickFn = proc(s: JsonNode): string = "",
     fullFn = proc(s: JsonNode, n: Observer): LoopResult =
-      LoopResult(reply: "", toolCalls: @[], iterations: 0)).describe()
+      LoopResult(reply: "", toolCalls: @[], iterations: 0),
+    agentRoutes = routes,
+    delegateFn = delegateStub).describe()
 
 proc quickReply*(client: LlmClient, smallModel: string,
                  state: JsonNode, notify: Observer = nil): string =

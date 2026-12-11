@@ -84,3 +84,40 @@ suite "slice B gate filter":
     # Reverse divergence (graph offering more than the domain) needs
     # no pin: the model can only emit labels inside the domain, and
     # both lists come from the single `offered` value in the closure.
+
+suite "triage topology with agent routes":
+  proc hasNode(wf: JsonNode, name: string): bool =
+    for n in wf["nodes"]:
+      if n["name"].getStr() == name:
+        return true
+    false
+
+  proc hasEdge(wf: JsonNode, src, dst: string): bool =
+    for e in wf["edges"]:
+      if e["src"].getStr() == src and e["dst"].getStr() == dst and
+          e["conditional"].getBool():
+        return true
+    false
+
+  test "no agent routes keeps the plain five-node topology":
+    let d = triageTopology()
+    assert d["nodes"].len == 5
+    assert not hasNode(d, "delegate_agent")
+    assert not hasEdge(d, "gather", "delegate_agent")
+
+  test "agent routes add the delegate node and router edge":
+    let d = triageTopology(@["brief", "gather"])
+    assert hasNode(d, "delegate_agent")
+    assert hasEdge(d, "gather", "delegate_agent")
+
+  test "gate names and duplicates never fork a second delegate node":
+    # The live binder drops quick/full and dedupes through
+    # `agentRoutesIn`; the topology must apply the same rule, or its
+    # router would carry a quick label onto the delegate node too.
+    let d = triageTopology(@["quick", "full", "brief", "brief", ""])
+    var delegates = 0
+    for n in d["nodes"]:
+      if n["name"].getStr() == "delegate_agent":
+        inc delegates
+    assert delegates == 1
+    assert hasEdge(d, "gather", "delegate_agent")

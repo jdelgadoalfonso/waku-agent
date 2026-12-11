@@ -57,9 +57,13 @@ proc workflowNames*(): seq[string] =
   ## The builtin names, in dashboard order.
   defaultPlugins
 
-proc builtinWorkflows*(): seq[JsonNode] =
+proc builtinWorkflows*(agentRoutes: seq[string] = @[]): seq[JsonNode] =
   ## Both topologies straight from the engine (never hand-drawn).
-  @[triageTopology(), gatherTopology()]
+  ## `agentRoutes` reaches only triage: it is the enrolled-agent roster
+  ## the live binder routes by, so the drawn triage graph includes
+  ## `delegate_agent` exactly when a live turn can reach it. Empty
+  ## (the default) keeps both topologies byte-identical to before.
+  @[triageTopology(agentRoutes), gatherTopology()]
 
 var pluginGraphs: seq[JsonNode] = @[]
   ## Graphs a loaded plugin contributed, in registration order. Process
@@ -94,7 +98,8 @@ proc pluginGraph*(name: string): JsonNode =
     if wf.jget("name").getStr() == name:
       return wf
 
-proc enabledWorkflows*(enabled: seq[string]): seq[JsonNode] =
+proc enabledWorkflows*(enabled: seq[string],
+                       agentRoutes: seq[string] = @[]): seq[JsonNode] =
   ## Builtins filtered to `enabled`, preserving dashboard order, then every
   ## plugin-contributed graph. A plugin graph is not filtered by the enable
   ## list: the `.so` being loaded and registered IS its enable decision, and
@@ -103,7 +108,10 @@ proc enabledWorkflows*(enabled: seq[string]): seq[JsonNode] =
   ## skipped (a plugin name that never loaded); an empty list returns an
   ## empty builtin list — the "fall back to default" lives in the callers
   ## (`config.loadFromEnv`, dashboard env parse), not here.
-  for wf in builtinWorkflows():
+  ## `agentRoutes` is forwarded to the builtins (triage only, see
+  ## `builtinWorkflows`); plugin graphs arrive as data and are never
+  ## rebuilt here.
+  for wf in builtinWorkflows(agentRoutes):
     if wf.jget("name").getStr() in enabled:
       result.add(wf)
   for wf in pluginGraphs:

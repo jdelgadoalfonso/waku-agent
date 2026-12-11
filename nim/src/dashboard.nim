@@ -725,9 +725,10 @@ proc turnSection*(home, provider, model: string,
       let target = ev.jget("target").getStr()
       var g = current.jget("graph")
       if g.kind != JObject:
-        g = %*{"workflow": "", "route": "", "reason": ""}
+        g = %*{"workflow": "", "route": "", "reason": "", "target": ""}
       g["workflow"] = %ev.jget("workflow").getStr()
       g["route"] = %(if target == "quick_reply": "quick" else: "full")
+      g["target"] = %target
       current["graph"] = g
     elif typ == "triage":
       var g = current.jget("graph")
@@ -850,15 +851,20 @@ proc skillStatusesFor*(home: string,
       installed: installedSkill(home, info.name)))
 
 proc graphSection*(home: string, enabled: bool,
-                    plugins: seq[string] = defaultPlugins): JsonNode =
+                    plugins: seq[string] = defaultPlugins,
+                    agentRoutes: seq[string] = @[]): JsonNode =
   ## Port of the `"graph"` block in Python `collect()`: topologies
   ## straight from the registry (never hand-drawn, so the picture cannot
-  ## drift) plus the quick/full split and the last runs from the trace
+  ## drift) plus the quick/full/delegated split and the last runs from the trace
   ## events. A page load never builds an agent — this only reads the
   ## trace files, skipping bad lines like every other reader here.
   ##
   ## `enabled` gates TRIAGE ONLY, the per-message front door: `waku
   ## gather` is a routine run by hand and ignores the flag, like Python.
+  ## `agentRoutes` is the enrolled-agent roster (the same names the live
+  ## binder uses as routes): forwarded to the triage topology so the
+  ## drawn graph includes `delegate_agent` when agents are enabled, and
+  ## byte-identical when none are.
   var routes: seq[string] = @[]
   var ends: seq[JsonNode] = @[]
   let (events, _) = readTraceEvents(home)
@@ -870,11 +876,14 @@ proc graphSection*(home: string, enabled: bool,
       ends.add(ev)
   var quick = 0
   var full = 0
+  var delegated = 0
   for t in routes:
     if t == "quick_reply":
       inc quick
     elif t == "full_agent":
       inc full
+    elif t == "delegate_agent":
+      inc delegated
   var runs = newJArray()
   # The last few completed runs, newest first: Overview needs this
   # because triage runs itself on every message while gather runs when
@@ -905,10 +914,11 @@ proc graphSection*(home: string, enabled: bool,
   for e in inventoryEntries(plugins, skillStates):
     invArr.add(e)
   result = %*{"enabled": enabled,
-               "workflows": enabledWorkflows(plugins),
+               "workflows": enabledWorkflows(plugins, agentRoutes),
                "inventory": invArr,
                "runs": runs,
-               "stats": {"quick": quick, "full": full}}
+               "stats": {"quick": quick, "full": full,
+                         "delegated": delegated}}
 
 proc parseCursor*(raw: string): (bool, int) =
   ## Port of the `cursor` query parse: an optional `-`, then digits only.
@@ -1607,7 +1617,7 @@ proc statusPayload*(d: DashboardDeps): JsonNode =
     "connections": conns,
     "mcp_connections": %*[tregCard(d.home)],
     "trace": traceInfo,
-    "graph": graphSection(d.home, graphOn, graphPlugins),
+    "graph": graphSection(d.home, graphOn, graphPlugins, agentsEnabled),
     "turns": turns,
     "overview_mode": %overviewMode(turns),
     "agents": agents,
@@ -3508,6 +3518,7 @@ proc donePayload*(box: WakuBox, res: LoopResult, gate, cons, route,
   if route.kind == JObject:
     graphObj = %*{"workflow": route.jget("workflow").getStr("triage"),
       "route": %(if quick: "quick" else: "full"),
+      "target": route.jget("target").getStr(),
       "reason": (if triageEv.kind == JObject: triageEv.jget("reason")
                    else: %"")}
   var consObj: JsonNode = newJNull()
@@ -3826,6 +3837,7 @@ proc liveChatStreamFn*(box: WakuBox,
     var delegations: seq[JsonNode] = @[]
     var completions: seq[JsonNode] = @[]
     var costs: seq[JsonNode] = @[]
+    var failedAgents: seq[string] = @[]
     proc observer(kind: string, ev: JsonNode) =
       if kind == "gate":
         gate = ev
@@ -3839,6 +3851,10 @@ proc liveChatStreamFn*(box: WakuBox,
         delegations.add(copy(ev))
       elif kind == "worker_done" or kind == "worker_error":
         completions.add(copy(ev))
+        if kind == "worker_error":
+          failedAgents.add(ev.jget("agent").getStr())
+      elif kind == "delegation_error":
+        failedAgents.add(ev.jget("agent").getStr())
       elif kind == "cost":
         var model = ev.jget("model").getStr()
         if model.len == 0:
@@ -3856,7 +3872,7 @@ proc liveChatStreamFn*(box: WakuBox,
       let res = box.waku.respond(message, observer, "dashboard", true)
       emit("done", donePayload(box, res, gate, cons, route, triageEv,
         int((now() - t0).inMilliseconds),
-        doneAgents(delegations, completions, costs)))
+        doneAgents(delegations, completions, costs, failedAgents)))
     except CatchableError as exc:
       emit("done", %*{"error": errorText(exc)})
 

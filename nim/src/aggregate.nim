@@ -76,7 +76,7 @@ proc messageEvent*(fromAgent, toAgent, traceId, turnId,
       "turn_id": turnId, "kind": kind}
 
 proc doneAgents*(delegations, completions: seq[JsonNode],
-    costs: seq[JsonNode] = @[]): JsonNode =
+    costs: seq[JsonNode] = @[], failed: seq[string] = @[]): JsonNode =
   ## Lot 4: SSE `done` agents per delegation, in delegation order.
   ## One row `{agent, route, reason, path, cost}` per delegation edge:
   ## `agent` is the delegated `workflow`, `route` its `target`, `reason`
@@ -151,5 +151,10 @@ proc doneAgents*(delegations, completions: seq[JsonNode],
         else:
           continue
         break
-    result.add(%*{"agent": agent, "route": route, "reason": reason,
-                   "path": path, "cost": cost})
+    var row = %*{"agent": agent, "route": route, "reason": reason,
+                   "path": path, "cost": cost}
+    for f in failed:
+      if f == agent:
+        row["state"] = %"error"
+        break
+    result.add(row)
