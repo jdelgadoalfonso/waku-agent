@@ -454,13 +454,21 @@ const wrapCompletedTurn = (m, html) => {
   return id ? `<div id="${id}">${html}</div>` : html;
 };
 
+// B10: a transient one-line notice for the chat log (set by main.js's
+// consumeChatWant when a deep link names a session this home does not
+// hold), rendered once at the top of the log and cleared on display.
+// Declared here, not in main.js, so the embed surface (embed.js in
+// place of main.js) still renders an always-empty notice.
+let chatNotice = "";
 function renderChatLog(){
+  const notice = chatNotice; chatNotice = "";
+  const line = notice ? `<div class="meta">${esc(notice)}</div>` : "";
   if (!CHAT.length)
-    return `<div class="empty" style="padding:calc(var(--spacing) * 1.5) calc(var(--spacing) * 0.5)">${
+    return line + `<div class="empty" style="padding:calc(var(--spacing) * 1.5) calc(var(--spacing) * 0.5)">${
       document.body.classList.contains("embed")   // the embedded chat has no tabs to point at
       ? "Message Waku here. Every tool call and reply shows as it runs."
       : "Message Waku here from any tab. Open Overview to watch it flow through the harness, or the Gateway tab to see every channel's messages together."}</div>`;
-  return CHAT.map(m => m.role==="user"
+  return line + CHAT.map(m => m.role==="user"
       ? `<div class="bubble">${esc(m.text)}</div>`
       : m.pending ? streamingCard(m)
       : m.historical ? historicalCard(m)

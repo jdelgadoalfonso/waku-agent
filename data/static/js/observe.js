@@ -647,10 +647,13 @@ const obsWindowBar = () => `<div class="obs-windows">${OBS_WINDOWS.map(([k,l]) =
 VIEWS.observability = function(D, sub){
   sub = OBS_TABS.some(([k]) => k === sub) ? sub : "turns";
   // Deep-link stash (obsWantTurn, above): segment 3 names a wanted turn
-  // until the payload lands; plain navigation clears want and notice.
+  // until the payload lands; plain navigation clears want, notice and
+  // the wantDone guard (B9, mirroring main.js's chatWantDone clearing),
+  // so re-clicking the same deep link after navigating away jumps again.
+  // While the hash still names the turn, wantDone suppresses re-jumps.
   const wanted = obsHashTurn();
   if (wanted){ if (OBS.miss !== wanted) OBS.miss = ""; OBS.want = wanted; }
-  else { OBS.want = ""; OBS.miss = ""; }
+  else { OBS.want = ""; OBS.miss = ""; OBS.wantDone = ""; }
   if (!OBS.loading && Date.now() - OBS.at > 5000) deferBg(loadObservability);
   const d = OBS.data;
   let h = `<div class="obs-cap obs-page-cap">${esc(OBS_CAPTION.page)}</div>`;

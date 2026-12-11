@@ -22,7 +22,12 @@ here as text.
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 OBSERVE = (ROOT / "data" / "static" / "js" / "observe.js").read_text(encoding="utf-8")
@@ -117,6 +122,86 @@ def test_completed_cards_carry_a_sanitized_turn_anchor():
     assert "m.historical ? historicalCard(m)" in block
 
 
+# (f) B9: plain observability navigation also clears wantDone, mirroring
+# main.js's chatWantDone clearing, so re-clicking the same deep link jumps
+# again; while the hash still names the turn, wantDone suppresses re-jumps.
+
+
+def test_observability_plain_navigation_clears_want_done():
+    block = _between(OBSERVE, "VIEWS.observability = function", "function obsJumpRelease")
+    stash = block[block.index("const wanted = obsHashTurn();"):]
+    # the wanted branch still stashes; the plain-navigation else clears
+    # want, miss AND wantDone (the B9 retention fix).
+    assert 'if (wanted){ if (OBS.miss !== wanted) OBS.miss = ""; OBS.want = wanted; }' in stash
+    else_branch = stash[stash.index("else {"):]
+    assert 'OBS.wantDone = ""' in else_branch
+    assert 'OBS.want = ""' in else_branch
+    assert 'OBS.miss = ""' in else_branch
+
+
+# (g) B10: an unknown session never switches the agent; it shows a notice.
+
+
+def test_consume_guards_the_switch_on_a_known_session():
+    block = _between(MAIN, "async function consumeChatWant", "function render()")
+    # the guard reads the dock menu's own list (D.sessions, as dock.js's
+    # toggleSessMenu renders it) and runs before any switch.
+    assert "chatSessionKnown((D && D.sessions) || [], want.session)" in block
+    assert block.index("chatSessionKnown") < block.index(
+        "await openConversation(want.session)"
+    )
+    # unknown: no switch attempt on this path, running state cleared, a
+    # one-line notice stashed for the chat log, and an early return so no
+    # scroll is attempted either.
+    guard = block[: block.index("await openConversation(want.session)")]
+    assert "chatNotice" in guard
+    assert "not found" in guard
+    assert 'chatWantRunning = ""' in guard
+    assert "return" in guard
+
+
+def test_chat_session_known_is_a_pure_predicate_over_the_sessions_list():
+    block = _between(MAIN, "function chatSessionKnown", "async function consumeChatWant")
+    assert "function chatSessionKnown(sessions, id)" in block
+    # pure: no DOM, no fetch, no switch inside the predicate.
+    assert "document" not in block
+    assert "fetch" not in block
+    assert "openConversation" not in block
+    assert ".some(" in block
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_chat_session_known_under_node():
+    fn = _between(MAIN, "function chatSessionKnown", "async function consumeChatWant")
+    script = fn + """
+const sessions = [{id: "s-1"}, {id: "s-2"}];
+process.stdout.write(JSON.stringify([
+  chatSessionKnown(sessions, "s-1"),
+  chatSessionKnown(sessions, "s-unknown"),
+  chatSessionKnown([], "s-1"),
+  chatSessionKnown(null, "s-1"),
+  chatSessionKnown(undefined, "s-1"),
+  chatSessionKnown(["s-1"], "s-1"),
+  chatSessionKnown(sessions, ""),
+]));
+"""
+    out = subprocess.run(
+        [shutil.which("node"), "-e", script],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert json.loads(out) == [True, False, False, False, False, True, False]
+
+
+def test_chat_notice_renders_once_at_the_top_of_the_chat_log():
+    block = _between(RENDER, "function renderChatLog", "function syncChatLogs")
+    # consumed on display: copied out, cleared, then drawn at the top —
+    # ahead of both the empty-thread placeholder and the cards.
+    assert "chatNotice" in block
+    assert 'chatNotice = ""' in block
+    assert block.index("chatNotice") < block.index("CHAT.map")
+    assert "esc(" in block
+
+
 # (e) The embed surface stays inert.
 
 def test_embed_draws_no_reverse_link_and_parses_no_chat_route():
@@ -128,3 +213,14 @@ def test_embed_draws_no_reverse_link_and_parses_no_chat_route():
     assert "chatHashWant" not in EMBED
     assert "consumeChatWant" not in EMBED
     assert '"#chat/"' not in EMBED
+
+
+def test_plain_navigation_anywhere_rearms_the_waterfall_jump():
+    # B9 follow-up (verifier catch): wantDone also clears from
+    # main.js render() whenever the hash does not name an
+    # observability turn, so leaving to another view and re-clicking
+    # the same card link jumps again; while segment 3 remains, the
+    # guard keeps polls from re-scrolling.
+    assert "function clearObsWantIfPlain" in MAIN
+    assert 'OBS.wantDone = ""' in MAIN
+    assert "clearObsWantIfPlain()" in MAIN.split("function render()", 1)[1]

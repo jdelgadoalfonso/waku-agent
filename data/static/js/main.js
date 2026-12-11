@@ -34,9 +34,10 @@ const TITLES = {chat:"Chat & watch",
 // poll's renders from re-switching or re-scrolling while the hash
 // still names the turn; a different id is a new jump, and plain
 // navigation without #chat clears the stash (and the done key, so
-// returning to the same link jumps again). A thread that never lands
-// (an unknown session switches to an empty one server-side) simply
-// has no card to scroll to.
+// returning to the same link jumps again). B10: a session this home
+// does not hold (not in the dock menu's D.sessions list) never
+// switches the agent — consumeChatWant leaves the current thread put
+// and shows one notice line in the chat log instead.
 let chatWant = null, chatWantDone = "", chatWantRunning = "";
 function chatHashWant(){
   const seg = (location.hash || "").slice(1).split("/");
@@ -46,6 +47,13 @@ function chatHashWant(){
   if (!session || !turn) return null;
   return {session, turn, key: JSON.stringify([session, turn])};
 }
+// B10: is `id` one of the conversations the dock menu renders
+// (dock.js's toggleSessMenu reads D.sessions the same way)? Pure, so
+// the guard is node-testable without a DOM. Entries are {id, ...}
+// rows; a bare id string counts too.
+function chatSessionKnown(sessions, id){
+  return (sessions || []).some(s => s === id || (s && s.id === id));
+}
 async function consumeChatWant(){
   const want = chatHashWant();
   if (!want){ chatWant = null; chatWantDone = ""; chatWantRunning = ""; return; }
@@ -53,6 +61,13 @@ async function consumeChatWant(){
   if (chatWantDone === want.key || chatWantRunning === want.key) return;
   chatWantRunning = want.key;
   chatWantDone = want.key;
+  if (!chatSessionKnown((D && D.sessions) || [], want.session)){
+    chatNotice = "Conversation " + want.session +
+      " was not found on this home, so Waku stayed in the current chat.";
+    if (chatWantRunning === want.key) chatWantRunning = "";
+    syncChatLogs();
+    return;
+  }
   try { await openConversation(want.session); }
   catch(e){ /* the thread never landed; there is no card to scroll to */ }
   finally { if (chatWantRunning === want.key) chatWantRunning = ""; }
@@ -63,6 +78,17 @@ async function consumeChatWant(){
     const el = document.getElementById(id);
     if (el) el.scrollIntoView({block: "center"});
   }, 0);
+}
+// B9 follow-up: OBS.wantDone (observe.js) must not survive leaving
+// the deep link. VIEWS.observability clears it on plain navigation
+// within the tab, but navigating to another view never renders that
+// view — so the clear also runs here, on every render, whenever the
+// hash does not name an observability turn. Same-hash poll renders
+// keep segment 3, so the scroll-once guard still holds there.
+function clearObsWantIfPlain(){
+  if (typeof OBS === "undefined") return;
+  const seg = (location.hash || "").slice(1).split("/");
+  if (!(seg[0] === "observability" && seg[2])) OBS.wantDone = "";
 }
 function render(){
   if (!D) return;
@@ -98,6 +124,7 @@ function render(){
   }
   document.body.classList.remove("first-run");
   consumeChatWant();   // a #chat/<session>/<turn_id> deep link, once (above)
+  clearObsWantIfPlain();   // leaving the deep link re-arms its jump (B9)
   const view = VIEWS[v] ? v : "overview";
   const subChanged = sub !== activeSub || view !== activeView;
   // Two nav rows can share a view, so a row that names a sub only lights up
