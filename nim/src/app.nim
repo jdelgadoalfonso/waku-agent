@@ -475,6 +475,13 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
         w.reportCell[] = report.body
       notify("report", saved.event)
 
+  # chat-waterfall-link T1: snapshot the turn id BEFORE the meta literal,
+  # like `turnProvider` above — the literal is what `addExchange` persists,
+  # so the id must already be in it. The receipt mutation below re-stamps
+  # the same value; a receipt that raises (or cannot land) then costs the
+  # receipt line only, never the chat card's waterfall link. `endTurn`
+  # has not run yet, so the tracer still names this turn.
+  let metaTurnId = w.tracer.turnId
   let quick = captured.jget("graph_route").jget("target").getStr() ==
     "quick_reply"
   var metaTools = newJArray()
@@ -507,6 +514,7 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
     # say so honestly.
     "model": (if quick: %w.settings.smallModel else: %w.settings.model),
     "provider": w.settings.provider,
+    "turn_id": metaTurnId,
   }
   w.session.addExchange(userMessage, res.reply, toToolCalls(res.toolCalls),
                         source, jsonDumps(meta))

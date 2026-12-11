@@ -535,6 +535,19 @@ suite "spec 011 turn receipt":
     for e in traceLines(home): kinds.add(e["type"].getStr())
     assert kinds[^1] == "turn_end", "the turn still closes"
     assert "receipt" notin kinds, "no receipt line, and the turn survived it"
+    # chat-waterfall-link T1: the turn_id the receipt mutation would have
+    # stamped is in the INITIAL meta, so it survives this failure — the
+    # chat card can still link to the waterfall after a reopen. The
+    # table was renamed away, which is exactly why the mutation failed.
+    let metaRows = db.getAllRows(
+      sql"SELECT meta FROM chat_log_gone WHERE role='assistant'")
+    let failedMeta = parseJson(metaRows[0][0])
+    assert failedMeta["turn_id"].getStr().startsWith("t_")
+    assert failedMeta["turn_id"].getStr() ==
+      traceLines(home)[0]["turn_id"].getStr(),
+      "the persisted meta names the turn the trace opened"
+    assert "receipt" notin keysOf(failedMeta),
+      "only the receipt was lost; the turn_id was not riding on it"
     db.close()
     removeDir(home)
 

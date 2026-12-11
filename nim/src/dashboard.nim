@@ -3494,11 +3494,20 @@ proc ensureWaku*(box: WakuBox) =
 
 proc donePayload*(box: WakuBox, res: LoopResult, gate, cons, route,
                   triageEv: JsonNode, latencyMs: int,
-                  agents: JsonNode = nil): JsonNode =
+                  agents: JsonNode = nil,
+                  turnId: string = ""): JsonNode =
   ## The terminal `done` event both chat doors share (the non-streaming
   ## `chat` keeps the final one — the one-implementation rule from
   ## Python). Tool outputs classify ok/error (the `warn` middle state
   ## has no seam in `app.statusOf`, so warn-ish outputs read ok).
+  ##
+  ## `turn_id` at the top level (chat-waterfall-link T1): the live card's
+  ## "View waterfall" link reads it, so it cannot ride only inside the
+  ## receipt. Precedence: the caller's `turnId` (the stream door passes
+  ## the receipt's id — by emit time `endTurn` has already reset the
+  ## tracer), then a turn still open on the tracer, then the receipt's
+  ## own id. Nowhere named — slash doors, older literals — it reads ""
+  ## and the frontend draws no link.
   let quick = route.kind == JObject and
     route.jget("target").getStr() == "quick_reply"
   var tools = newJArray()
@@ -3524,13 +3533,20 @@ proc donePayload*(box: WakuBox, res: LoopResult, gate, cons, route,
   var consObj: JsonNode = newJNull()
   if cons.kind == JObject:
     consObj = %*{"new_facts": cons.jget("new_facts")}
+  let effTurnId =
+    if turnId.len > 0: turnId
+    elif not box.waku.tracer.isNil and box.waku.tracer.turnId.len > 0:
+      box.waku.tracer.turnId
+    elif res.receipt.kind == JObject:
+      res.receipt.jget("turn_id").getStr()
+    else: ""
   %*{"reply": res.reply, "gate": gateObj, "graph": graphObj,
      "tools": tools, "consolidation": consObj,
      "agents": (if agents != nil: agents else: newJArray()),
      "iterations": res.iterations, "latency_ms": latencyMs,
      "model": (if quick: box.waku.settings.smallModel
                  else: box.waku.settings.model),
-     "receipt": res.receipt}
+     "receipt": res.receipt, "turn_id": effTurnId}
 
 type
   SlashConnectFn* = proc(arg, home: string): string {.closure.}
@@ -3870,9 +3886,15 @@ proc liveChatStreamFn*(box: WakuBox,
     let t0 = now()
     try:
       let res = box.waku.respond(message, observer, "dashboard", true)
+      # chat-waterfall-link T1: `respond` ended the turn, so the tracer's
+      # `turnId` is already reset here — the receipt still carries the id
+      # (the tracer is the fallback for a door that emits mid-turn).
       emit("done", donePayload(box, res, gate, cons, route, triageEv,
         int((now() - t0).inMilliseconds),
-        doneAgents(delegations, completions, costs, failedAgents)))
+        doneAgents(delegations, completions, costs, failedAgents),
+        turnId = (if res.receipt.kind == JObject:
+                    res.receipt.jget("turn_id").getStr()
+                  else: box.waku.tracer.turnId)))
     except CatchableError as exc:
       emit("done", %*{"error": errorText(exc)})
 

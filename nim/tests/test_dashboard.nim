@@ -30,6 +30,7 @@ import factstore_fakes
 import ../src/pricing
 import ../src/providers
 import ../src/receipt
+import ../src/trace
 
 proc freshDir(name: string): string =
   result = getTempDir() / name
@@ -1216,6 +1217,31 @@ suite "phase 8b chat/stream and graph/stream":
       LoopResult(reply: "hi", toolCalls: @[], iterations: 1),
       newJNull(), newJNull(), newJNull(), newJNull(), 5)
     assert bare["receipt"].kind == JNull
+    # chat-waterfall-link T1: the done frame also names its turn at the
+    # top level (the live card's waterfall link reads it; the receipt's
+    # own turn_id stays where it was). A turn still open on the tracer
+    # wins; the receipt's id is the fallback once `endTurn` has reset
+    # the tracer; no turn anywhere reads "".
+    assert done["turn_id"].getStr() == "", "no turn set, no id claimed"
+    assert bare["turn_id"].getStr() == ""
+    var traced = res
+    traced.receipt["turn_id"] = %"t_receipt"
+    let fromReceipt = donePayload(box, traced, newJNull(), newJNull(),
+      newJNull(), newJNull(), 5)
+    assert fromReceipt["turn_id"].getStr() == "t_receipt",
+      "after endTurn the receipt is the only place the id survives"
+    let liveBox = WakuBox(waku: Waku(settings: Settings(
+      provider: "anthropic", model: "m", smallModel: "mini"),
+      tracer: newTracer(getTempDir(), "anthropic", "m")))
+    liveBox.waku.tracer.turnId = "t_live"
+    let fromTracer = donePayload(liveBox, traced, newJNull(), newJNull(),
+      newJNull(), newJNull(), 5)
+    assert fromTracer["turn_id"].getStr() == "t_live",
+      "a turn open on the tracer names itself"
+    let fromParam = donePayload(liveBox, traced, newJNull(), newJNull(),
+      newJNull(), newJNull(), 5, turnId = "t_param")
+    assert fromParam["turn_id"].getStr() == "t_param",
+      "the caller's id (the stream door's receipt stamp) wins outright"
 
   test "the done frame keeps the raw route target next to quick/full":
     # The card reads `route` (quick/full) for the gate chip, but a delegated
