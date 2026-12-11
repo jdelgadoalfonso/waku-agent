@@ -2,7 +2,9 @@
 
 import std/json
 import std/os
+import std/strutils
 import std/times
+import std/unicode
 import std/unittest
 
 import ../src/app
@@ -199,16 +201,20 @@ suite "T3 gather worker internals":
     let t1 = lines[1]["payload"]
     assert lines[1]["type"].getStr() == "event"
     assert lines[1]["agent"].getStr() == "gather"
-    assert t1.len == 4
+    # B4 pin moved: a string output now rides as a capped excerpt
+    # (the judge's evidence); args and call_id still never cross.
+    assert t1.len == 5
     assert t1["kind"].getStr() == "tool"
     assert t1["tool"].getStr() == "echo"
     assert t1["duration_ms"].getInt() == 42
     assert t1["ok"].getBool() == true
     assert not t1.hasKey("args")
-    assert not t1.hasKey("output")
+    assert t1["output"].getStr() == "hi"
     assert not t1.hasKey("call_id")
-    # No `ok` of its own: derived from the output's failure shape.
+    # No `ok` of its own: derived from the output's failure shape,
+    # and the excerpt still rides beside the derived verdict.
     assert lines[2]["payload"]["ok"].getBool() == false
+    assert lines[2]["payload"]["output"].getStr() == "Error: boom"
     assert lines[3]["type"].getStr() == "cost"
     assert lines[4]["type"].getStr() == "done"
 
@@ -275,11 +281,16 @@ suite "T3 gather entrypoint state":
     assert state["tool_events"].kind == JArray
     assert state["tool_events"].len == 1
     let liveTool = state["tool_events"][0]
-    assert liveTool.len == 3
+    # B4: the excerpt rides only on a succeeded web call, so the
+    # live shape keys off its own ok (a failure text carries none).
+    assert liveTool.len == (if liveTool["ok"].getBool(): 4 else: 3)
     assert liveTool["tool"].getStr() == "search_web"
     assert liveTool["duration_ms"].kind == JInt
     assert liveTool["duration_ms"].getInt() >= 0
     assert liveTool["ok"].kind == JBool
+    if liveTool.hasKey("output"):
+      assert liveTool["output"].kind == JString
+      assert liveTool["output"].getStr().toRunes.len <= 4000
     # And through the pure half: one node_end line per recorded step,
     # in the same order, then the tool line, before done.
     let task = makeTaskLine("t_1", "t_2", "morning briefing", "", 30000, 8)
@@ -294,3 +305,94 @@ suite "T3 gather entrypoint state":
     assert lines[^2]["type"].getStr() == "cost"
     assert lines[^1]["type"].getStr() == "done"
     removeDir(home)
+
+## B4 (known-bugs 2026-12-11): the sanitizer carries a bounded
+## output excerpt so grounded_numbers has evidence in the trace.
+## The cap is 4000 RUNES on a rune boundary (B4 follow-up: raised
+## from 1000 so figures deep in worker bodies reach the judge);
+## an over-cap source is marked `output_truncated: true`, and a
+## source at the cap carries no flag. args and summaries still
+## never cross; ok derivation is unchanged (explicit bool wins,
+## else outcome(output) read-only).
+
+suite "B4 sanitizeToolEvent output excerpt":
+
+  test "a string output rides capped at 4000 runes + truncated flag, other keys never cross":
+    var big = repeat($Rune(0xE1), 4500)
+    big.add("SECRET")
+    let san = sanitizeToolEvent(%*{"tool": "echo", "duration_ms": 42,
+      "ok": true, "args": {"secret": "TOPSECRET"},
+      "summary": "SECRET", "output": big})
+    assert san.len == 5
+    assert san.hasKey("tool") and san.hasKey("duration_ms") and
+      san.hasKey("ok") and san.hasKey("output")
+    assert san["output_truncated"].kind == JBool
+    assert san["output_truncated"].getBool() == true
+    assert not san.hasKey("args")
+    assert not san.hasKey("summary")
+    assert san["ok"].getBool() == true
+    let excerpt = san["output"].getStr()
+    assert excerpt.toRunes.len == 4000
+    assert "SECRET" notin excerpt
+    assert "TOPSECRET" notin $san
+
+  test "exactly 4000 runes rides whole with no truncated flag":
+    let san = sanitizeToolEvent(%*{"tool": "echo", "duration_ms": 1,
+      "ok": true, "output": repeat("a", 4000)})
+    assert san.len == 4
+    assert san["output"].getStr().toRunes.len == 4000
+    assert not san.hasKey("output_truncated")
+
+  test "an already-flagged capped source re-sanitizes keeping the flag":
+    let capped = sanitizeToolEvent(%*{"tool": "echo", "duration_ms": 1,
+      "ok": true, "output": repeat("a", 4500)})
+    assert capped["output_truncated"].getBool() == true
+    let again = sanitizeToolEvent(%*{"tool": "echo", "duration_ms": 1,
+      "ok": true, "output": capped["output"].getStr(),
+      "output_truncated": true})
+    assert again["output_truncated"].getBool() == true
+    assert again["output"].getStr().toRunes.len == 4000
+
+  test "the cap never splits a UTF-8 sequence at the boundary":
+    let rocket = $Rune(0x1F680)
+    let text = repeat("a", 3999) & rocket & repeat("b", 10)
+    let san = sanitizeToolEvent(%*{"tool": "echo", "duration_ms": 1,
+      "ok": true, "output": text})
+    let excerpt = san["output"].getStr()
+    assert excerpt.toRunes.len == 4000
+    assert excerpt.len == 4003  # 3999 ascii bytes + one 4-byte rune
+    assert excerpt.endsWith(rocket)
+    assert san["output_truncated"].getBool() == true
+    assert san["ok"].getBool() == true
+
+  test "no string output keeps exactly the old three keys":
+    let bare = sanitizeToolEvent(%*{"tool": "echo", "duration_ms": 1,
+      "ok": false})
+    assert bare.len == 3
+    assert not bare.hasKey("output")
+    let nonString = sanitizeToolEvent(%*{"tool": "echo",
+      "duration_ms": 1, "ok": true, "output": 7})
+    assert nonString.len == 3
+    assert not nonString.hasKey("output")
+    # A carried empty string is still a string output: it rides empty.
+    let empty = sanitizeToolEvent(%*{"tool": "echo", "duration_ms": 1,
+      "ok": true, "output": ""})
+    assert empty.len == 4
+    assert empty["output"].getStr() == ""
+    assert not empty.hasKey("output_truncated")
+
+  test "ok derivation is unchanged beside the excerpt":
+    # Explicit bool wins over an innocent-looking output.
+    let explicit = sanitizeToolEvent(%*{"tool": "echo",
+      "duration_ms": 1, "ok": false, "output": "all fine 123"})
+    assert explicit["ok"].getBool() == false
+    assert explicit["output"].getStr() == "all fine 123"
+    # No ok of its own: derived from the output's failure shape.
+    let derivedBad = sanitizeToolEvent(%*{"tool": "echo",
+      "duration_ms": 1, "output": "Error: boom"})
+    assert derivedBad["ok"].getBool() == false
+    assert derivedBad["output"].getStr() == "Error: boom"
+    let derivedGood = sanitizeToolEvent(%*{"tool": "echo",
+      "duration_ms": 1, "output": "plain answer 456"})
+    assert derivedGood["ok"].getBool() == true
+    assert derivedGood["output"].getStr() == "plain answer 456"

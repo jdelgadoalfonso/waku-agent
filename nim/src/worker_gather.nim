@@ -50,25 +50,83 @@ proc sanitizeNodeStep*(ev: JsonNode): JsonNode =
       errRaw.getStr().len > 0: %errRaw.getStr()
                     else: newJNull()
 
+const outputExcerptRunes* = 4000
+  ## The most runes of a tool output that may cross in a sanitized
+  ## event (B4): enough for the grounded-numbers judge to find the
+  ## figures a reply cites, bounded so a huge body stays out.
+  ## Raised from 1000 (B4 follow-up): figures deep inside a worker
+  ## body sat beyond the old cap where the judge could not see them.
+
+proc outputExcerptAndTruncated*(text: string): tuple[text: string,
+    truncated: bool] =
+  ## `text` capped at `outputExcerptRunes` RUNES, cut on a rune
+  ## boundary, plus whether the source held MORE runes than the
+  ## cap (`truncated` — the caller marks it `output_truncated` so
+  ## the judge knows evidence may sit beyond the excerpt). The
+  ## walk steps by UTF-8 sequence length, so a multi-byte
+  ## character at the cap is kept whole or not at all, never
+  ## split. An incomplete trailing sequence is dropped and does
+  ## not count as a further rune.
+  var runes = 0
+  var i = 0
+  var truncated = false
+  while i < text.len:
+    let b = text[i].ord
+    var step = 1
+    if b >= 0xF0: step = 4
+    elif b >= 0xE0: step = 3
+    elif b >= 0xC0: step = 2
+    if i + step > text.len:
+      break
+    if runes >= outputExcerptRunes:
+      truncated = true
+      break
+    i += step
+    inc runes
+  (text[0 ..< i], truncated)
+
+proc outputExcerpt*(text: string): string =
+  ## The capped text alone (`outputExcerptAndTruncated` without
+  ## the flag) — kept for callers that only need the excerpt.
+  outputExcerptAndTruncated(text).text
+
 proc sanitizeToolEvent*(ev: JsonNode): JsonNode =
   ## The one allowlist a worker tool call may cross with:
-  ## `{tool, duration_ms, ok}` — never args, never output, never a
-  ## summary. `ok` is the one field read from the event's own words:
-  ## an explicit bool wins (an already-sanitized entry), otherwise it
-  ## is derived from the output with `observe.outcome` — the output
-  ## is read only to judge it and is never copied into the result.
+  ## `{tool, duration_ms, ok}` — plus, when the source carried a
+  ## string `output`, that output capped at 4000 runes as an
+  ## excerpt (`outputExcerptAndTruncated`); when the source held
+  ## more runes than the cap the event also carries
+  ## `output_truncated: true`, and an already-flagged source
+  ## keeps its flag on re-sanitization even though the capped
+  ## text no longer exceeds the cap. Never args, never a
+  ## summary, no other key. The excerpt is the judge's evidence (B4): the
+  ## trace already stores whole main-loop outputs, so a bounded
+  ## worker excerpt keeps the same posture through the parent.
+  ## `ok` is the one field read from the event's own words: an
+  ## explicit bool wins (an already-sanitized entry), otherwise it
+  ## is derived from the output with `observe.outcome` — the full
+  ## output is read only to judge it; only the excerpt crosses.
   ## A tool event with no duration reads null, never an invented 0.
+  ## A source with no string output keeps the exact three-key shape.
   if ev.isNil or ev.kind != JObject:
     return %*{"tool": "", "duration_ms": newJNull(), "ok": true}
   let dur = ev.jget("duration_ms")
   let okRaw = ev.jget("ok")
+  let outRaw = ev.jget("output")
   result = newJObject()
   result["tool"] = %ev.jget("tool").getStr()
   result["duration_ms"] = if dur.kind == JInt: copy(dur)
                           elif dur.kind == JFloat: %int(dur.getFloat())
                           else: newJNull()
   result["ok"] = if okRaw.kind == JBool: copy(okRaw)
-                 else: %outcome(ev.jget("output").getStr()).ok
+                 else: %outcome(outRaw.getStr()).ok
+  if outRaw.kind == JString:
+    let (excerpt, truncated) = outputExcerptAndTruncated(
+      outRaw.getStr())
+    result["output"] = %excerpt
+    let srcFlag = ev.jget("output_truncated")
+    if truncated or (srcFlag.kind == JBool and srcFlag.getBool()):
+      result["output_truncated"] = %true
 
 proc stepChildLines*(steps: JsonNode, agent, traceId,
     turnId: string): seq[JsonNode] =
@@ -92,8 +150,9 @@ proc toolChildLines*(events: JsonNode, agent, traceId,
   ## One sanitized `tool` child line per tool event, in order — the
   ## same never-fails rule as `stepChildLines`. The payload kind is
   ## `tool`, so the parent's trace mapping lands it as a tool row
-  ## stamped by agent; the row's own shape carries no args or output
-  ## because the sanitizer never copied them.
+  ## stamped by agent; the row carries no args because the sanitizer
+  ## never copies them, and a string output only as the capped
+  ## excerpt (B4).
   if events.isNil or events.kind != JArray:
     return
   for entry in events:

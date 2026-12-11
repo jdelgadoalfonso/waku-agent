@@ -177,11 +177,13 @@ suite "T2 plugin runner":
     assert not step.hasKey("args")
     assert not step.hasKey("output")
     let tool = lines[2]["payload"]
-    assert tool.len == 4
+    # B4 pin moved: the string output rides as a capped excerpt;
+    # args still never cross.
+    assert tool.len == 5
     assert tool["kind"].getStr() == "tool"
     assert tool["tool"].getStr() == "echo"
+    assert tool["output"].getStr() == "hi"
     assert not tool.hasKey("args")
-    assert not tool.hasKey("output")
     assert lines[3]["type"].getStr() == "cost"
     assert lines[4]["type"].getStr() == "done"
 

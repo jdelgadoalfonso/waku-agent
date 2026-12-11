@@ -8,7 +8,7 @@
 ## synthesis emit nothing. A nil observer emits nothing and every
 ## scan reads byte-identical to before.
 
-import std/[json, strutils, unittest]
+import std/[json, strutils, unicode, unittest]
 
 import ../src/gather
 import ../src/github
@@ -32,12 +32,20 @@ proc toolEvents(log: EventLog): seq[JsonNode] =
 proc assertToolShape(ev: JsonNode, tool: string, ok: bool) =
   ## The source payload: exactly the sanitizer's allowlist, a real
   ## measured duration, and none of the poison a scan touches.
+  ## B4 pin moved: a succeeded call carries its text as a capped
+  ## `output` excerpt (the judge's evidence); a failed call carries
+  ## none, keeping the old three-key shape and its poison pins.
   assert ev["tool"].getStr() == tool
   assert ev["ok"].getBool() == ok
   assert ev["duration_ms"].kind == JInt
   assert ev["duration_ms"].getInt() >= 0
   assert not ev.hasKey("args")
-  assert not ev.hasKey("output")
+  if ok:
+    assert ev.hasKey("output")
+    assert ev["output"].kind == JString
+    assert ev["output"].getStr().toRunes.len <= 4000
+  else:
+    assert not ev.hasKey("output")
   assert not ev.hasKey("argv")
   assert not ev.hasKey("url")
   assert not ev.hasKey("token")
@@ -66,9 +74,11 @@ suite "T2 gather live tool producer: web":
     # Exactly one: calendar, memory and synthesize emit nothing.
     assert events.len == 1
     assertToolShape(events[0], "search_web", true)
+    assert events[0]["output"].getStr() ==
+      "Web results for 'waku-agent' (via Tavily):\n1. A hit"
     # The engine tags node events with node= on the way through; the
-    # source payload itself carries only the three allowlisted keys.
-    assert events[0].len == 4
+    # source payload itself carries the allowlist plus the excerpt.
+    assert events[0].len == 5
     assert events[0]["node"].getStr() == "scan_web"
 
   test "a web failure string emits search_web ok=false":
@@ -115,8 +125,15 @@ proc stubGlOk(): GitlabGetFn =
 
 proc assertExactToolKeys(ev: JsonNode) =
   ## Poison check at the source: a binder-emitted payload carries
-  ## exactly the allowlist — no argv, URL, token or output rode along.
-  assert ev.len == 3
+  ## exactly the allowlist — no argv, URL or token rode along. B4:
+  ## a succeeded call adds only the capped `output` excerpt; a
+  ## failed call keeps the old exact three keys.
+  if ev["ok"].getBool():
+    assert ev.len == 4
+    assert ev.hasKey("output")
+  else:
+    assert ev.len == 3
+    assert not ev.hasKey("output")
   assert ev.hasKey("tool") and ev.hasKey("duration_ms") and ev.hasKey("ok")
 
 suite "T2 gather live tool producer: github":
@@ -131,6 +148,10 @@ suite "T2 gather live tool producer: github":
       assertToolShape(ev, "github_read", true)
       assertExactToolKeys(ev)
       assert "octo/repo" notin $ev
+    # B4: the excerpt is the formatted text the synthesizer saw.
+    assert "#7" in events[0]["output"].getStr()
+    assert "Fix the leak" in events[0]["output"].getStr()
+    assert events[1]["output"].getStr() == "(none open)"
 
   test "ran=false emits ok=false and keeps the unavailable text":
     let log = EventLog(kinds: @[], items: @[])
@@ -205,6 +226,10 @@ suite "T2 gather live tool producer: gitlab":
       assertExactToolKeys(ev)
       assert "sekret-token" notin $ev
       assert "gitlab.example.com" notin $ev
+    # B4: the excerpt is the formatted text the synthesizer saw.
+    assert "!12" in events[0]["output"].getStr()
+    assert "Speed up sync" in events[0]["output"].getStr()
+    assert events[1]["output"].getStr() == "(none open)"
 
   test "unreachable emits ok=false and keeps the unavailable text":
     let log = EventLog(kinds: @[], items: @[])
@@ -282,3 +307,33 @@ suite "T2 gather live tool producer: nil observer":
     let (glCount, glText) = glListScan(stubGlOk(),
       "https://gitlab.example.com/", "sekret-token", "mr list", "group/proj")
     assert glCount == 1 and "Speed up sync" in glText
+
+suite "B4 gather excerpt cap":
+  test "a huge web answer rides capped at 4000 runes + flag, ok unchanged":
+    let log = EventLog(kinds: @[], items: @[])
+    discard gatherWithWeb(repeat($Rune(0xE1), 4500) & "SECRET", log)
+    let events = toolEvents(log)
+    assert events.len == 1
+    assertToolShape(events[0], "search_web", true)
+    assert events[0]["output"].getStr().toRunes.len == 4000
+    assert events[0]["output_truncated"].getBool() == true
+    assert "SECRET" notin events[0]["output"].getStr()
+
+  test "a huge gh title rides capped at 4000 runes + flag, ok unchanged":
+    let log = EventLog(kinds: @[], items: @[])
+    let rows = %*[{"number": 7, "title": repeat($Rune(0xE1), 4500) & "SECRET",
+      "author": {"login": "ana"}, "updatedAt": "2026-12-10T01:02:03Z"}]
+    let body = $rows
+    let run: GhRunner = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      (true, body)
+    let (count, text) = ghListScan(run, "pr list", "octo/repo",
+      collector(log))
+    assert count == 1
+    assert "#7" in text
+    let events = toolEvents(log)
+    assert events.len == 1
+    assertToolShape(events[0], "github_read", true)
+    assert events[0]["output"].getStr().toRunes.len == 4000
+    assert events[0]["output_truncated"].getBool() == true
+    assert "SECRET" notin events[0]["output"].getStr()

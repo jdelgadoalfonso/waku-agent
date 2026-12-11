@@ -44,6 +44,7 @@ import ./search
 import ./trace
 import ./triage
 import ./wire
+import ./worker_gather
 
 export app
 
@@ -137,15 +138,27 @@ proc toolMs(started: float): int =
   max(0, int((epochTime() - started) * 1000))
 
 proc emitToolEvent(notify: Observer, tool: string, durationMs: int,
-                   ok: bool) =
-  ## One live `tool` event, sanitized at the source (T2): exactly
-  ## `{tool, duration_ms, ok}` — never args, output, argv, URLs or
-  ## tokens, even though the downstream sanitizer re-checks. A nil
-  ## observer emits nothing, so a plain scan stays byte-identical.
-  ## Callers notify after the call returns, never before.
+                   ok: bool, output = "", hasOutput = false) =
+  ## One live `tool` event, sanitized at the source (T2):
+  ## `{tool, duration_ms, ok}` — never args, argv, URLs or tokens,
+  ## even though the downstream sanitizer re-checks. B4: a succeeded
+  ## call also carries its text (the formatted gh/gl text or the
+  ## web answer the synthesizer saw) as `output`, capped at the
+  ## sanitizer's 4000-rune excerpt and marked `output_truncated`
+  ## when the source ran past the cap; a failed call carries none, so
+  ## its exact three-key shape and poison pins stand. A nil observer
+  ## emits nothing, so a plain scan stays byte-identical. Callers
+  ## notify after the call returns, never before.
   if notify.isNil:
     return
-  notify("tool", %*{"tool": tool, "duration_ms": durationMs, "ok": ok})
+  var ev = %*{"tool": tool, "duration_ms": durationMs, "ok": ok}
+  if hasOutput:
+    let (excerpt, truncated) =
+      worker_gather.outputExcerptAndTruncated(output)
+    ev["output"] = %excerpt
+    if truncated:
+      ev["output_truncated"] = %true
+  notify("tool", ev)
 
 proc buildGatherGraph*(githubFn: GithubFn, webFn: WebFn, calendarFn: CalFn,
                        memoryFn: MemFn, synthFn: SynthFn,
@@ -175,9 +188,9 @@ proc buildGatherGraph*(githubFn: GithubFn, webFn: WebFn, calendarFn: CalFn,
                  # nothing, and `safeScan` collapses it as before.
                  let started = epochTime()
                  let text = webFn()
-                 emitToolEvent(n, "search_web",
-                   toolMs(started),
-                   not text.startsWith("Web search failed"))
+                 let webOk = not text.startsWith("Web search failed")
+                 emitToolEvent(n, "search_web", toolMs(started), webOk,
+                   text, webOk)
                  %*{"web_text": text}), kind = "tool"))
   g.addNode(newNode("scan_calendar",
     proc(s: JsonNode, n: Observer): JsonNode =
@@ -253,8 +266,9 @@ proc ghListScan*(run: GhRunner, command, repo: string,
   if rows.kind != JArray:
     emitToolEvent(notify, "github_read", ms, false)
     return (0, "unavailable (gh returned something that was not a list)")
-  emitToolEvent(notify, "github_read", ms, true)
-  (rows.len, ghFormat(rows))
+  let formatted = ghFormat(rows)
+  emitToolEvent(notify, "github_read", ms, true, formatted, true)
+  (rows.len, formatted)
 
 proc githubBinder*(repo: string, run: GhRunner = liveGhRun,
                     notify: Observer = nil): GithubFn =
@@ -301,9 +315,10 @@ proc glListScan*(get: GitlabGetFn, baseUrl, token, command,
   if rows.kind != JArray:
     emitToolEvent(notify, "gitlab_read", ms, false)
     return (0, "unavailable (GitLab returned something that was not a list)")
-  emitToolEvent(notify, "gitlab_read", ms, true)
   let kind = if command.startsWith("mr"): "mr" else: "issue"
-  (rows.len, gitlabFormatList(rows, kind))
+  let formatted = gitlabFormatList(rows, kind)
+  emitToolEvent(notify, "gitlab_read", ms, true, formatted, true)
+  (rows.len, formatted)
 
 proc gitlabBinder*(baseUrl, token, project: string,
     get: GitlabGetFn = liveGitlabGet, notify: Observer = nil): GlFn =

@@ -64,6 +64,7 @@ import ../loop
 import ../observe
 import ../tools
 import ../wire
+import ../worker_gather
 
 const
   pluginAbiVersion* = 1'u32
@@ -168,20 +169,31 @@ proc capabilityDenied(handle: uint64, capability: string): cstring =
     " for handle " & $handle)
 
 proc notifyToolEvent(notify: Observer, tool: string, started: float,
-                    ok: bool) =
+                    ok: bool, output = "", hasOutput = false) =
   ## One sanitized `tool` event on the live call's observer — the
   ## same channel `llmComplete` reports through (`call.notify`, the
   ## per-node-call observer `pluginNode` publishes): exactly
   ## `{tool, duration_ms, ok}`, timed with the loop's duration
-  ## formula, never args or output. Callers notify only after an
-  ## execution actually ran (a capability denial or a malformed
-  ## payload emits nothing, like gather's refusals in T2), and a
-  ## nil observer — a router's call carries none — emits nothing.
+  ## formula, never args. B4: when the call produced a text (the
+  ## execute result, the fetched body) it also rides as `output`,
+  ## capped at the sanitizer's 4000-rune excerpt and marked
+  ## `output_truncated` when the source ran past the cap; with no text (a
+  ## transport failure) the exact three-key shape stands. Callers
+  ## notify only after an execution actually ran (a capability
+  ## denial or a malformed payload emits nothing, like gather's
+  ## refusals in T2), and a nil observer — a router's call carries
+  ## none — emits nothing.
   if notify.isNil:
     return
-  notify("tool", %*{"tool": tool,
+  var ev = %*{"tool": tool,
     "duration_ms": max(0, int((epochTime() - started) * 1000)),
-    "ok": ok})
+    "ok": ok}
+  if hasOutput:
+    let (excerpt, truncated) = outputExcerptAndTruncated(output)
+    ev["output"] = %excerpt
+    if truncated:
+      ev["output_truncated"] = %true
+  notify("tool", ev)
 
 proc allowed(handle: uint64, capability: string): bool =
   ## The node-level `needs` check, bounded by the three names the host
@@ -318,9 +330,10 @@ proc hostToolCall(handle: uint64, name, argsJson: cstring): cstring
       # `ok` is derived from the output exactly like
       # `sanitizeToolEvent` derives it downstream: `outcome`'s
       # error-shape reading (an "Error: unknown tool 'x'" answer
-      # therefore reads false) — computed here so the event itself
-      # never carries the output.
-      notifyToolEvent(notify, toolName, started, outcome(output).ok)
+      # therefore reads false). The result text rides beside it as
+      # the capped excerpt (B4), like a main-loop tool event.
+      notifyToolEvent(notify, toolName, started, outcome(output).ok,
+        output, true)
       return envelopeOk(%output)
     except CatchableError as exc:
       return envelopeErr(errorText(exc))
@@ -446,7 +459,8 @@ proc hostFetch(handle: uint64, requestJson: cstring): cstring
           for key, value in resp.headers:
             outHeaders[key] = %value
           let status = fetchedStatus(resp.status)
-          notifyToolEvent(notify, "fetch", started, status < 400)
+          notifyToolEvent(notify, "fetch", started, status < 400,
+            resp.body, true)
           return envelopeOk(%*{"status": status,
                                "headers": outHeaders, "body": resp.body})
         except CatchableError as exc:
