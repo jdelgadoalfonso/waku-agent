@@ -854,6 +854,67 @@ proc serveGraphBuilderA2a*(w: Waku, expectedAgent: string): tuple[bound, termina
   else:
     serveA2a(port, token, card, turn, deadlineMs)
 
+proc gatherWorkerState*(w: var Waku, model, memoryText: string): JsonNode =
+  ## One gather worker turn as state (T3): `runGather` under a
+  ## collecting observer, so the engine's `node_end` steps land in
+  ## `state["steps"]` sanitized {node, ms, error} and any `tool`
+  ## passthrough a node ever emits lands likewise in
+  ## `state["tool_events"]`. The pure half (`runGatherWorker`) turns
+  ## both into child lines; keys with nothing recorded stay absent,
+  ## so a gather that recorded neither reads exactly as before.
+  var steps: seq[JsonNode] = @[]
+  var toolEvents: seq[JsonNode] = @[]
+  proc collect(kind: string, ev: JsonNode) {.closure.} =
+    if kind == "node_end":
+      steps.add(sanitizeNodeStep(ev))
+    elif kind == "tool":
+      toolEvents.add(sanitizeToolEvent(ev))
+  result = runGather(w, collect, writeDraft = false, model = model,
+    memoryText = memoryText)
+  if steps.len > 0:
+    result["steps"] = %steps
+  if toolEvents.len > 0:
+    result["tool_events"] = %toolEvents
+
+proc briefWorkerState*(w: var Waku, model, memoryText: string): JsonNode =
+  ## One brief worker turn as state (T3): the loop run of
+  ## `runBriefHeadless` (`brief.nim`) under a collecting observer, so
+  ## the loop's own llm usage sums into `state["usage"]` — only when
+  ## at least one llm call reported usage, the no-invented-charge
+  ## rule — and its tool calls land sanitized in
+  ## `state["tool_events"]`. The observer drops every `llm` event
+  ## itself: the summed cost line is the one booking, and forwarding
+  ## the events would double-count it in the parent.
+  ##
+  ## This mirrors `runBriefHeadless`'s setup (model override, memory
+  ## snapshot) with the observer added; keep the two in step. The CLI
+  ## brief files its reply to the outbox, this one books its spend.
+  if model.len > 0:
+    w.settings.model = model
+  if memoryText.strip().len > 0:
+    let snapshot = memoryText
+    w.session.retrieve = proc(msg: string, notify: Observer): string =
+      snapshot
+  var totalIn, totalOut = 0
+  var sawLlm = false
+  var toolEvents: seq[JsonNode] = @[]
+  proc collect(kind: string, ev: JsonNode) {.closure.} =
+    if kind == "llm":
+      let u = ev.jget("usage")
+      if u.kind == JObject:
+        totalIn += u.jget("in").getInt(0)
+        totalOut += u.jget("out").getInt(0)
+      sawLlm = true
+    elif kind == "tool":
+      toolEvents.add(sanitizeToolEvent(ev))
+  let reply = w.respond(briefPrompt, collect, source = "brief").reply
+  result = %*{"reply": reply, "draft_path": ""}
+  if sawLlm:
+    result["usage"] = %*{"kind": "brief", "model": w.settings.model,
+      "in": totalIn, "out": totalOut}
+  if toolEvents.len > 0:
+    result["tool_events"] = %toolEvents
+
 proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
   ## `waku --role worker --agent <name>`: the child half of the
   ## delegation contract. Exit 0 whenever a valid child line reached
@@ -877,10 +938,12 @@ proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
   ## as `memoryText`, so the worker uses it as its memory scan without
   ## opening a store. Empty keeps today's unavailable text.
   ##
-  ## T3: `brief` runs headless beside `gather`: `runBriefHeadless`
-  ## answers through the loop without filing the outbox, on the same
-  ## model override and memory snapshot. Both closures stay lazy — only
-  ## the dispatched agent runs.
+  ## T3: `brief` runs headless beside `gather`: `briefWorkerState`
+  ## answers through the loop (the `runBriefHeadless` setup plus a
+  ## collecting observer, so its spend books a cost line) without
+  ## filing the outbox, on the same model override and memory
+  ## snapshot. Both closures stay lazy — only the dispatched agent
+  ## runs.
   ##
   ## T2 graph-builder: `--agent graph-builder:<slug>` reads the `v=2`
   ## parcel and drafts one graph from `goal`, `targets` and
@@ -919,10 +982,8 @@ proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
     taskLine = readTaskLine()
     let model = taskLineModel(taskLine)
     let memoryText = taskLineContext(taskLine)
-    gather = proc(): JsonNode = runGather(w, writeDraft = false,
-      model = model, memoryText = memoryText)
-    brief = proc(): JsonNode = %*{"reply": runBriefHeadless(w, model,
-      memoryText), "draft_path": ""}
+    gather = proc(): JsonNode = gatherWorkerState(w, model, memoryText)
+    brief = proc(): JsonNode = briefWorkerState(w, model, memoryText)
     if isPluginAgent(role.agent):
       # The tested unit owns the whole handoff (parse, wire field,
       # headless run): this stays a one-line bind like gather/brief.

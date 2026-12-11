@@ -145,6 +145,89 @@ suite "T2 plugin runner":
     assert lines[0]["type"].getStr() == "error"
     assert "answered nothing" in lines[0]["payload"]["message"].getStr()
 
+  test "T3: state steps and tool events ride sanitized before done":
+    # The engine's node_end carries `keys` and `workflow`, and a tool
+    # event carries args/output: the allowlist is {node, ms, error} for
+    # steps and {tool, duration_ms, ok} for tools, nothing else crosses.
+    let task = makeTaskLine("t_a", "t_b", "summarize this", "", 1000, 1)
+    let fake: PluginFn = proc(): JsonNode = %*{"reply": "brief digest",
+      "draft_path": "",
+      "steps": [{"node": "summarize", "ms": 9, "error": newJNull(),
+                 "keys": ["reply"], "workflow": "textops",
+                 "args": {"secret": 1}, "output": "SECRET"}],
+      "tool_events": [{"tool": "echo", "duration_ms": 1, "ok": true,
+                       "args": {}, "output": "hi"}],
+      "usage": {"kind": "plugin", "model": "m", "in": 7, "out": 3}}
+    let lines = runPluginWorker("plugin:textops", task, fake)
+    assert lines.len == 5
+    assert lines[0]["type"].getStr() == "event"
+    let step = lines[1]["payload"]
+    assert lines[1]["agent"].getStr() == "plugin:textops"
+    assert step.len == 4
+    assert step["kind"].getStr() == "node_end"
+    assert step["node"].getStr() == "summarize"
+    assert step["ms"].getInt() == 9
+    assert step["error"].kind == JNull
+    assert not step.hasKey("keys")
+    assert not step.hasKey("workflow")
+    assert not step.hasKey("args")
+    assert not step.hasKey("output")
+    let tool = lines[2]["payload"]
+    assert tool.len == 4
+    assert tool["kind"].getStr() == "tool"
+    assert tool["tool"].getStr() == "echo"
+    assert not tool.hasKey("args")
+    assert not tool.hasKey("output")
+    assert lines[3]["type"].getStr() == "cost"
+    assert lines[4]["type"].getStr() == "done"
+
+  test "T3: a failed run emits its steps and tools before cost and error":
+    # Choice, pinned: partial internals ride ahead of the error line so
+    # a crashed run still shows where it spent its time and tokens.
+    let task = makeTaskLine("t_a", "t_b", "summarize this", "", 1000, 1)
+    var err = newException(PluginFailed, "plugin boom")
+    err.usage = %*{"kind": "plugin", "model": "m", "in": 4, "out": 2}
+    err.steps = parseJson("""[{"node": "summarize", "ms": 9,
+      "error": "boom", "keys": ["reply"], "output": "SECRET"}]""")
+    err.toolEvents = parseJson("""[{"tool": "echo", "duration_ms": 2,
+      "ok": false, "args": {"secret": 1}}]""")
+    let boom: PluginFn = proc(): JsonNode = raise err
+    let lines = runPluginWorker("plugin:textops", task, boom)
+    assert lines.len == 4
+    assert lines[0]["type"].getStr() == "event"
+    assert lines[0]["payload"]["kind"].getStr() == "node_end"
+    assert lines[0]["payload"]["error"].getStr() == "boom"
+    assert not lines[0]["payload"].hasKey("keys")
+    assert not lines[0]["payload"].hasKey("output")
+    assert lines[1]["payload"]["kind"].getStr() == "tool"
+    assert not lines[1]["payload"].hasKey("args")
+    assert lines[2]["type"].getStr() == "cost"
+    assert lines[2]["payload"]["in"].getInt() == 4
+    assert lines[3]["type"].getStr() == "error"
+
+  test "T3: a failed run with steps but no usage emits steps then error":
+    let task = makeTaskLine("t_a", "t_b", "summarize this", "", 1000, 1)
+    var err = newException(PluginFailed, "bare boom")
+    err.steps = parseJson("""[{"node": "summarize", "ms": 9,
+      "error": null}]""")
+    let boom: PluginFn = proc(): JsonNode = raise err
+    let lines = runPluginWorker("plugin:textops", task, boom)
+    assert lines.len == 2
+    assert lines[0]["payload"]["kind"].getStr() == "node_end"
+    assert lines[1]["type"].getStr() == "error"
+
+  test "T3: an empty reply emits its steps before cost and error":
+    let task = makeTaskLine("t_a", "t_b", "summarize this", "", 1000, 1)
+    let fake: PluginFn = proc(): JsonNode = %*{"reply": "",
+      "draft_path": "",
+      "steps": [{"node": "summarize", "ms": 9, "error": "empty"}],
+      "usage": {"kind": "plugin", "model": "m", "in": 5, "out": 1}}
+    let lines = runPluginWorker("plugin:textops", task, fake)
+    assert lines.len == 3
+    assert lines[0]["payload"]["kind"].getStr() == "node_end"
+    assert lines[1]["type"].getStr() == "cost"
+    assert lines[2]["type"].getStr() == "error"
+
 proc buildFixture(dir, name, source: string): string =
   let nim = findExe("nim")
   assert nim.len > 0, "nim must be on PATH to build the fixture"
@@ -178,8 +261,24 @@ suite "T2 headless plugin run":
       "", deadClient())
     assert state["reply"].getStr() == "hello: echo hi"
     assert state.jget("usage").kind != JObject  # no llm, no charge
+    # T3: the engine's node_end landed in the state sanitized — the
+    # allowlist {node, ms, error}, so the engine's `keys`/`workflow`
+    # and any state blob never reach a child line.
+    assert state["steps"].kind == JArray
+    assert state["steps"].len == 1
+    let step = state["steps"][0]
+    assert step.len == 3
+    assert step["node"].getStr() == "plugin:workergreet/greet"
+    assert step["error"].kind == JNull
+    assert not step.hasKey("keys")
+    assert not step.hasKey("workflow")
     let lines = runPluginWorker("plugin:workergreet", task,
       proc(): JsonNode = state)
+    assert lines.len == 3
+    assert lines[1]["type"].getStr() == "event"
+    assert lines[1]["payload"]["kind"].getStr() == "node_end"
+    assert lines[1]["payload"]["node"].getStr() ==
+      "plugin:workergreet/greet"
     assert lines[^1]["type"].getStr() == "done"
     assert lines[^1]["payload"]["reply"].getStr() == "hello: echo hi"
     removeDir(dir)

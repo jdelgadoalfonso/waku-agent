@@ -1,9 +1,13 @@
 ## T1.4 RED: gather as a headless worker turn.
 
 import std/json
+import std/os
+import std/times
 import std/unittest
 
+import ../src/app
 import ../src/delegation
+import ../src/waku
 import ../src/worker_gather
 
 suite "worker gather T1.4":
@@ -120,3 +124,158 @@ suite "worker gather T21-D memory context":
     assert taskContext(%*{"context": "memory here"}) == "memory here"
     assert taskContext(%*{"v": 1}) == ""
     assert taskContext(%*{"context": 7}) == ""
+
+## T3 (delegated-turn-visibility): the gather graph's own node timings
+## ride sanitized child lines. The allowlist is {node, ms, error} only:
+## a state step carrying the engine's `keys`/`workflow`, a state blob,
+## args or output must emit none of them. Order: the synthesized
+## whole-turn line stays first (its pins above), then one node_end
+## line per step in visit order, then tool events, then cost, done.
+
+suite "T3 gather worker internals":
+
+  test "state steps ride sanitized node_end lines, poison dropped":
+    let task = makeTaskLine("t_1", "t_2", "morning briefing", "", 30000, 8)
+    let fake: GatherFn = proc(): JsonNode {.closure.} =
+      %*{"digest": "briefing ok", "draft_path": "",
+         "steps": [
+           {"node": "scan_github", "ms": 12, "error": newJNull(),
+            "keys": ["gh_text"], "workflow": "gather",
+            "state": {"digest": "SECRET"}, "args": {"q": 1},
+            "output": "SECRET"},
+           {"node": "synth", "ms": 5, "error": "model boom",
+            "extra": [1, 2]}],
+         "usage": {"kind": "gather", "model": "m", "in": 7, "out": 3}}
+    let lines = runGatherWorker(task, fake)
+    assert lines.len == 5
+    assert lines[0]["payload"]["node"].getStr() == "gather"
+    assert lines[1]["type"].getStr() == "event"
+    assert lines[1]["agent"].getStr() == "gather"
+    assert lines[1]["trace_id"].getStr() == "t_1"
+    assert lines[1]["turn_id"].getStr() == "t_2"
+    let p1 = lines[1]["payload"]
+    assert p1.len == 4
+    assert p1["kind"].getStr() == "node_end"
+    assert p1["node"].getStr() == "scan_github"
+    assert p1["ms"].getInt() == 12
+    assert p1["error"].kind == JNull
+    assert not p1.hasKey("keys")
+    assert not p1.hasKey("workflow")
+    assert not p1.hasKey("state")
+    assert not p1.hasKey("args")
+    assert not p1.hasKey("output")
+    let p2 = lines[2]["payload"]
+    assert p2["node"].getStr() == "synth"
+    assert p2["error"].getStr() == "model boom"
+    assert not p2.hasKey("extra")
+    assert lines[3]["type"].getStr() == "cost"
+    assert lines[4]["type"].getStr() == "done"
+
+  test "empty steps and tool_events keep today's exact sequence":
+    let task = makeTaskLine("t_1", "t_2", "morning briefing", "", 30000, 8)
+    let fake: GatherFn = proc(): JsonNode {.closure.} =
+      %*{"digest": "briefing ok", "draft_path": "",
+         "steps": [], "tool_events": []}
+    let lines = runGatherWorker(task, fake)
+    assert lines.len == 2
+    assert lines[0]["type"].getStr() == "event"
+    assert lines[1]["type"].getStr() == "done"
+
+  test "tool events ride sanitized before the cost line":
+    # No live gather seam emits tool events today (the scans are graph
+    # nodes, not loop calls); the state-to-lines half is pinned here so
+    # a producer that ever fills the key cannot leak args or output.
+    let task = makeTaskLine("t_1", "t_2", "morning briefing", "", 30000, 8)
+    let fake: GatherFn = proc(): JsonNode {.closure.} =
+      %*{"digest": "briefing ok", "draft_path": "",
+         "tool_events": [
+           {"tool": "echo", "duration_ms": 42, "ok": true,
+            "args": {"secret": 1}, "output": "hi", "call_id": "c1"},
+           {"tool": "bad", "duration_ms": 3, "output": "Error: boom",
+            "args": {}}],
+         "usage": {"kind": "gather", "model": "m", "in": 7, "out": 3}}
+    let lines = runGatherWorker(task, fake)
+    assert lines.len == 5
+    let t1 = lines[1]["payload"]
+    assert lines[1]["type"].getStr() == "event"
+    assert lines[1]["agent"].getStr() == "gather"
+    assert t1.len == 4
+    assert t1["kind"].getStr() == "tool"
+    assert t1["tool"].getStr() == "echo"
+    assert t1["duration_ms"].getInt() == 42
+    assert t1["ok"].getBool() == true
+    assert not t1.hasKey("args")
+    assert not t1.hasKey("output")
+    assert not t1.hasKey("call_id")
+    # No `ok` of its own: derived from the output's failure shape.
+    assert lines[2]["payload"]["ok"].getBool() == false
+    assert lines[3]["type"].getStr() == "cost"
+    assert lines[4]["type"].getStr() == "done"
+
+  test "a tool event without a duration reads null, never invented":
+    let task = makeTaskLine("t_1", "t_2", "morning briefing", "", 30000, 8)
+    let fake: GatherFn = proc(): JsonNode {.closure.} =
+      %*{"digest": "briefing ok", "draft_path": "",
+         "tool_events": [{"tool": "echo", "ok": false}]}
+    let lines = runGatherWorker(task, fake)
+    assert lines.len == 3
+    assert lines[1]["payload"]["duration_ms"].kind == JNull
+    assert lines[1]["payload"]["ok"].getBool() == false
+
+## The live seam: `gatherWorkerState` (waku.nim) runs the real gather
+## graph under a collecting observer. Scripted synth, temp home, no
+## sources configured — the scans answer their honest unavailable
+## text (the web scan's live fetch fails soft to text, never a
+## raise), and every engine node_end must land in the state carrying
+## exactly {node, ms, error}.
+
+type
+  GatherScript = ref object
+    items: seq[JsonNode]
+    pos: int
+
+suite "T3 gather entrypoint state":
+
+  test "engine steps land sanitized in the state and ride the lines":
+    let home = getTempDir() / "waku-gather-t3"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    let today = format(now(), "yyyyMMdd")
+    writeFile(home / "calendar.ics",
+      "BEGIN:VEVENT\nSUMMARY:A\nDTSTART:" & today & "T090000\n")
+    let settings = Settings(provider: "openai", apiKey: "", model: "m",
+      home: home, smallModel: "mini", maxIterations: 10,
+      maxTokens: 8192, historyTurns: 12, consolidateEvery: 0)
+    let script = GatherScript(items: @[
+      %*{"stop_reason": "end_turn", "usage": {"in": 7, "out": 3},
+         "content": [{"type": "text", "text": "One meeting."}]}])
+    proc create(req: JsonNode): JsonNode {.closure.} =
+      result = script.items[script.pos]
+      inc script.pos
+    let client = LlmClient(create: create, stream: nil)
+    var w = newWaku(settings, client)
+    w.tracer.silent = true
+    let state = gatherWorkerState(w, "", "")
+    assert state["digest"].getStr() == "One meeting."
+    assert state["steps"].kind == JArray
+    assert state["steps"].len >= 2
+    var names: seq[string] = @[]
+    for entry in state["steps"]:
+      assert entry.len == 3
+      assert not entry.hasKey("keys")
+      assert not entry.hasKey("workflow")
+      names.add(entry["node"].getStr())
+    assert "scan_calendar" in names
+    assert "synthesize" in names
+    # And through the pure half: one node_end line per recorded step,
+    # in the same order, before done.
+    let task = makeTaskLine("t_1", "t_2", "morning briefing", "", 30000, 8)
+    let lines = runGatherWorker(task, proc(): JsonNode = state)
+    assert lines.len == 1 + state["steps"].len + 1 + 1
+    assert lines[0]["payload"]["node"].getStr() == "gather"
+    assert lines[1]["payload"]["node"].getStr() ==
+      state["steps"][0]["node"].getStr()
+    assert lines[^2]["type"].getStr() == "cost"
+    assert lines[^1]["type"].getStr() == "done"
+    removeDir(home)

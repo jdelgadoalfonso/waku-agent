@@ -5,10 +5,11 @@
 ## stays in `waku.nim` so this module and its tests stay offline:
 ## inject `GatherFn`, get back the exact child lines to emit.
 ##
-## - valid task -> `event` (digest ready), a `cost` line when the
-##   synthesis reported token counts (slice 10), then `done` (reply
-##   plus an empty `draft_path`: the worker writes nothing, the parent
-##   files)
+## - valid task -> `event` (digest ready), one sanitized `event` per
+##   graph step and tool event the state carries (T3), a `cost` line
+##   when the synthesis reported token counts (slice 10), then `done`
+##   (reply plus an empty `draft_path`: the worker writes nothing, the
+##   parent files)
 ## - invalid task or gather raising -> single `error`, never raises
 ##
 ## T19: a task line may name the model the worker must run on. The
@@ -24,14 +25,93 @@ import std/json
 import std/strutils
 
 import ./delegation
+import ./observe
 import ./wire
+
+proc sanitizeNodeStep*(ev: JsonNode): JsonNode =
+  ## The one allowlist a worker step may cross with: `{node, ms, error}`
+  ## and nothing else. An engine `node_end` also carries `workflow` and
+  ## the merged `keys`, and a node may attach state or output of its
+  ## own — every extra key is dropped here, never copied, so this
+  ## builder is the privacy boundary T3 pins. Total: a missing or
+  ## misshapen event reads as an unnamed step, never a raise. `ms`
+  ## keeps ints (the engine's shape) and reads floats as ints; anything
+  ## else, and an empty error, reads null.
+  if ev.isNil or ev.kind != JObject:
+    return %*{"node": "", "ms": newJNull(), "error": newJNull()}
+  let msRaw = ev.jget("ms")
+  let errRaw = ev.jget("error")
+  result = newJObject()
+  result["node"] = %ev.jget("node").getStr()
+  result["ms"] = if msRaw.kind == JInt: copy(msRaw)
+                 elif msRaw.kind == JFloat: %int(msRaw.getFloat())
+                 else: newJNull()
+  result["error"] = if errRaw.kind == JString and
+      errRaw.getStr().len > 0: %errRaw.getStr()
+                    else: newJNull()
+
+proc sanitizeToolEvent*(ev: JsonNode): JsonNode =
+  ## The one allowlist a worker tool call may cross with:
+  ## `{tool, duration_ms, ok}` — never args, never output, never a
+  ## summary. `ok` is the one field read from the event's own words:
+  ## an explicit bool wins (an already-sanitized entry), otherwise it
+  ## is derived from the output with `observe.outcome` — the output
+  ## is read only to judge it and is never copied into the result.
+  ## A tool event with no duration reads null, never an invented 0.
+  if ev.isNil or ev.kind != JObject:
+    return %*{"tool": "", "duration_ms": newJNull(), "ok": true}
+  let dur = ev.jget("duration_ms")
+  let okRaw = ev.jget("ok")
+  result = newJObject()
+  result["tool"] = %ev.jget("tool").getStr()
+  result["duration_ms"] = if dur.kind == JInt: copy(dur)
+                          elif dur.kind == JFloat: %int(dur.getFloat())
+                          else: newJNull()
+  result["ok"] = if okRaw.kind == JBool: copy(okRaw)
+                 else: %outcome(ev.jget("output").getStr()).ok
+
+proc stepChildLines*(steps: JsonNode, agent, traceId,
+    turnId: string): seq[JsonNode] =
+  ## One sanitized `node_end` child line per step, in the order the
+  ## state carries them (visit order). A missing key, a non-array, a
+  ## nil failure payload and non-object entries all read as no lines:
+  ## internals are evidence for the trace, never a reason a worker
+  ## turn fails. The parent re-emits each line stamped by agent, so
+  ## the waterfall draws the step under its worker.
+  if steps.isNil or steps.kind != JArray:
+    return
+  for entry in steps:
+    if entry.kind != JObject:
+      continue
+    var payload = sanitizeNodeStep(entry)
+    payload["kind"] = %"node_end"
+    result.add(makeChildLine("event", traceId, turnId, agent, 0, payload))
+
+proc toolChildLines*(events: JsonNode, agent, traceId,
+    turnId: string): seq[JsonNode] =
+  ## One sanitized `tool` child line per tool event, in order — the
+  ## same never-fails rule as `stepChildLines`. The payload kind is
+  ## `tool`, so the parent's trace mapping lands it as a tool row
+  ## stamped by agent; the row's own shape carries no args or output
+  ## because the sanitizer never copied them.
+  if events.isNil or events.kind != JArray:
+    return
+  for entry in events:
+    if entry.kind != JObject:
+      continue
+    var payload = sanitizeToolEvent(entry)
+    payload["kind"] = %"tool"
+    result.add(makeChildLine("event", traceId, turnId, agent, 0, payload))
 
 type
   GatherFn* = proc(): JsonNode {.closure.}
     ## Run one gather and return its final state (`digest`,
     ## `draft_path`, and — slice 10 — `usage` when the synthesis
     ## reported token counts). Tests inject recordings; live code
-    ## passes a closure over `runGather`.
+    ## passes a closure over `runGather`. T3: the state may also carry
+    ## `steps` (sanitized engine node timings) and `tool_events`
+    ## (sanitized tool calls); both ride as child lines before `done`,
+    ## and both are re-sanitized here whatever the state claims.
 
 proc taskModel(task: JsonNode): string =
   ## The model override a task line names (T19), `""` when it names
@@ -99,6 +179,12 @@ proc runGatherWorker*(task: JsonNode, gather: GatherFn): seq[JsonNode] =
       %*{"kind": "node_end", "node": "gather",
           "digest_len": digest.len}),
   ]
+  # T3: the graph's own node timings, one sanitized line per step in
+  # visit order, then any tool events — all before `done`, and absent
+  # state keys keep today's exact sequence byte for byte.
+  result &= stepChildLines(state.jget("steps"), "gather", traceId, turnId)
+  result &= toolChildLines(state.jget("tool_events"), "gather",
+    traceId, turnId)
   # Slice 10: the worker's tracer is silent, so its synthesis spend can
   # only reach the orchestrator as this line — before `done`, with the
   # task's ids, so the parent books it against the same turn. No usage

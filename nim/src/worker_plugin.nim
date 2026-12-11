@@ -5,10 +5,14 @@
 ## write) stays in `waku.nim` so this module and its tests stay
 ## offline: inject `PluginFn`, get back the exact child lines to emit.
 ##
-## - valid task -> `event` (turn ready), a `cost` line when the run
-##   reported token counts, then `done` (reply plus an empty
-##   `draft_path`: the worker writes nothing, the parent files)
-## - invalid task or run raising -> single `error`, never raises
+## - valid task -> `event` (turn ready), one sanitized `event` per
+##   graph step and tool event the run recorded (T3), a `cost` line
+##   when the run reported token counts, any log lines, then `done`
+##   (reply plus an empty `draft_path`: the worker writes nothing,
+##   the parent files)
+## - invalid task or run raising -> `error`, never raises; a run that
+##   raised mid-graph still emits the steps and tools it recorded,
+##   then its cost when it spent, before the error (T3, pinned)
 ##
 ## No usage in the state means no model call happened: no invented
 ## charge — the same rule as slice 10. Only manifests the eligibility
@@ -25,16 +29,26 @@ import ./graph/plugins
 import ./loop
 import ./tools
 import ./wire
+import ./worker_gather
 
 type
   PluginFailed* = object of CatchableError
     usage*: JsonNode
+      ## The partial spend of a run that raised after an llm call.
+    steps*: JsonNode
+      ## The sanitized node steps recorded before the raise (T3):
+      ## `{node, ms, error}` entries, nil when no step finished.
+    toolEvents*: JsonNode
+      ## The sanitized tool events recorded before the raise (T3):
+      ## `{tool, duration_ms, ok}` entries, nil when none happened.
 
   PluginFn* = proc(): JsonNode {.closure.}
     ## Run one plugin turn and return its final state (`reply`,
     ## `draft_path`, and — like slice 10 — `usage` when an `llm` node
     ## reported token counts). Tests inject recordings; live code
-    ## passes a closure over the manifest graph run.
+    ## passes a closure over the manifest graph run. T3: the state may
+    ## also carry `steps` and `tool_events` (sanitized by the pure
+    ## runner whatever they claim before they become child lines).
 
 proc runPluginWorker*(agent: string, task: JsonNode,
     run: PluginFn): seq[JsonNode] =
@@ -54,12 +68,17 @@ proc runPluginWorker*(agent: string, task: JsonNode,
     # S23: a run that spent tokens then raised still books what it spent.
     # The usage field is nil unless the raiser assigns it: guard it, or the
     # nil dereference escapes this never-raises proc as a Defect.
+    # T3, pinned: the steps and tools recorded before the raise ride
+    # ahead of the cost and the error, so a crashed run still shows
+    # where it spent its time. A bare failure (no fields set) keeps
+    # today's one error line exactly.
+    result = stepChildLines(pf.steps, agent, traceId, turnId)
+    result &= toolChildLines(pf.toolEvents, agent, traceId, turnId)
     if not pf.usage.isNil and pf.usage.kind == JObject:
-      return @[makeChildLine("cost", traceId, turnId, agent, 0, pf.usage),
-        makeChildLine("error", traceId, turnId, agent, 0,
-          %*{"message": "plugin failed: " & pf.msg})]
-    return @[makeChildLine("error", traceId, turnId, agent, 0,
-      %*{"message": "plugin failed: " & pf.msg})]
+      result.add(makeChildLine("cost", traceId, turnId, agent, 0, pf.usage))
+    result.add(makeChildLine("error", traceId, turnId, agent, 0,
+      %*{"message": "plugin failed: " & pf.msg}))
+    return result
   except CatchableError as exc:
     return @[makeChildLine("error", traceId, turnId, agent, 0,
       %*{"message": "plugin failed: " & exc.msg})]
@@ -68,19 +87,28 @@ proc runPluginWorker*(agent: string, task: JsonNode,
     # An empty reply would read as success: say so instead, and the
     # parent fails open on the missing claim like any error line.
     # S23: an empty reply that still reports usage books it.
+    # T3: its recorded steps and tools ride ahead of that booking.
+    result = stepChildLines(state.jget("steps"), agent, traceId, turnId)
+    result &= toolChildLines(state.jget("tool_events"), agent, traceId,
+      turnId)
     let usage = state.jget("usage")
     if usage.kind == JObject:
-      return @[makeChildLine("cost", traceId, turnId, agent, 0, copy(usage)),
-        makeChildLine("error", traceId, turnId, agent, 0,
-          %*{"message": "plugin answered nothing"})]
-    return @[makeChildLine("error", traceId, turnId, agent, 0,
-      %*{"message": "plugin answered nothing"})]
+      result.add(makeChildLine("cost", traceId, turnId, agent, 0,
+        copy(usage)))
+    result.add(makeChildLine("error", traceId, turnId, agent, 0,
+      %*{"message": "plugin answered nothing"}))
+    return result
   let draft = state.jget("draft_path").getStr()
   result = @[
     makeChildLine("event", traceId, turnId, agent, 0,
       %*{"kind": "node_end", "node": agent,
           "reply_len": reply.len}),
   ]
+  # T3: one sanitized line per recorded step and tool event, in
+  # order, before the cost line — absent keys keep today's sequence.
+  result &= stepChildLines(state.jget("steps"), agent, traceId, turnId)
+  result &= toolChildLines(state.jget("tool_events"), agent, traceId,
+    turnId)
   let usage = state.jget("usage")
   if usage.kind == JObject:
     var payload = copy(usage)
@@ -110,6 +138,12 @@ proc pluginRunHeadless*(home, pluginName, message, model,
   ## run observer. `tool` and `fetch` are refused twice: the
   ## eligibility gate keeps such manifests out, and `allowed` would
   ## deny an undeclared call at runtime anyway.
+  ##
+  ## T3: the collect also records the engine's `node_end` steps
+  ## (sanitized {node, ms, error}) and any `tool` event (sanitized
+  ## {tool, duration_ms, ok}) into the returned state — and onto a
+  ## `PluginFailed` when the run raises after recording some, so the
+  ## pure runner can emit them ahead of the error line.
   let path = pluginDir(home) / pluginName & ".so"
   let table = newHostTable(client, ToolRegistry(), model)
   let plugin = loadPlugin(path, addr table[])
@@ -121,6 +155,8 @@ proc pluginRunHeadless*(home, pluginName, message, model,
   var totalIn, totalOut = 0
   var sawLlm = false
   var logs: seq[JsonNode] = @[]
+  var steps: seq[JsonNode] = @[]
+  var toolEvents: seq[JsonNode] = @[]
   proc collect(kind: string, ev: JsonNode) {.closure.} =
     if kind == "llm":
       let u = ev.jget("usage")
@@ -131,16 +167,31 @@ proc pluginRunHeadless*(home, pluginName, message, model,
     elif kind == "plugin_log":
       logs.add(%*{"level": ev.jget("level").getStr("info"),
                   "message": ev.jget("message").getStr()})
+    elif kind == "node_end":
+      # T3: the engine's own step timings, sanitized at the door —
+      # `keys` and `workflow` never enter the state.
+      steps.add(sanitizeNodeStep(ev))
+    elif kind == "tool":
+      # No eligible manifest emits tool events today (the gate refuses
+      # tool needs); recorded sanitized if one ever passes through.
+      toolEvents.add(sanitizeToolEvent(ev))
   try:
     discard runGraph(buildPluginGraph(plugin, plugin.nodes, handle),
       state, collect)
   except CatchableError as exc:
     # S23: a run that spent tokens then raised keeps its partial spend.
     # Load/eligibility failures raise before any llm call (no usage).
-    if sawLlm:
+    # T3: a run that merely finished steps before raising keeps those
+    # too — the failure carries whatever the run recorded.
+    if sawLlm or steps.len > 0 or toolEvents.len > 0:
       var pf = newException(PluginFailed, "plugin failed: " & exc.msg)
-      pf.usage = %*{"kind": "plugin", "model": model,
-        "in": totalIn, "out": totalOut}
+      if sawLlm:
+        pf.usage = %*{"kind": "plugin", "model": model,
+          "in": totalIn, "out": totalOut}
+      if steps.len > 0:
+        pf.steps = %steps
+      if toolEvents.len > 0:
+        pf.toolEvents = %toolEvents
       raise pf
     raise exc
   finally:
@@ -154,6 +205,10 @@ proc pluginRunHeadless*(home, pluginName, message, model,
   if sawLlm:
     result["usage"] = %*{"kind": "plugin", "model": model,
       "in": totalIn, "out": totalOut}
+  if steps.len > 0:
+    result["steps"] = %steps
+  if toolEvents.len > 0:
+    result["tool_events"] = %toolEvents
   if logs.len > 0:
     result["logs"] = %logs
 
