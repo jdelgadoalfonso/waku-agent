@@ -285,6 +285,30 @@ suite "grounded numbers":
     let check = checkGroundedNumbers(v)
     assert check["value"].getInt() == 1, check["note"].getStr()
 
+  test "a truncated-evidence miss is n/a, not FAIL, note keeps counts":
+    # B4 follow-up: a figure may sit beyond the 4000-rune worker
+    # excerpt, so a would-be FAIL over truncated evidence is n/a.
+    let reply = "Revenue was $1,200, profit $9,999 and tax $8,888."
+    var v = groundedView("x", reply, @[numSource])
+    v["tools"][0]["output_truncated"] = %true
+    let check = checkGroundedNumbers(v)
+    assert check["value"].kind == JNull, check["note"].getStr()
+    assert "1 of 3" in check["note"].getStr(), check["note"].getStr()
+    assert "9,999" in check["note"].getStr(), check["note"].getStr()
+    assert "truncated" in check["note"].getStr(), check["note"].getStr()
+    # The same miss without the flag still FAILs exactly as before.
+    let bare = checkGroundedNumbers(groundedView("x", reply, @[numSource]))
+    assert bare["value"].getInt() == 0, bare["note"].getStr()
+    assert "truncated" notin bare["note"].getStr(), bare["note"].getStr()
+
+  test "all numbers found despite truncation still passes":
+    let reply = "They earn $1,200 a month, hold $0.04 of share, have 37 " &
+      "staff, grew 12% and launched Oct 5, 2026."
+    var v = groundedView("x", reply, @[numSource])
+    v["tools"][0]["output_truncated"] = %true
+    let check = checkGroundedNumbers(v)
+    assert check["value"].getInt() == 1, check["note"].getStr()
+
   test "a memory-only miss is n/a: history is not traced":
     let mem: seq[string] = @[]
     var v = groundedView("x", "It cost $5.00, took 25 days and 30 tries.",
@@ -299,6 +323,52 @@ suite "grounded numbers":
       @[numSource])
     v["v2"] = %false
     assert checkGroundedNumbers(v)["value"].kind == JNull
+
+  test "the turn's own clock is not wanted when its minutes are the ts minutes":
+    # B4 pin (known-bugs 2026-12-11): the reply opener clock is local
+    # (14:20) while the turn ts is UTC (13:20) — the minutes anchor.
+    # "son las 14:20, hay 11 mensajes" with ts 13:20 must not want
+    # 14 or 20 from the clock: only 11 and 33 remain, below the
+    # three-number floor, so the check is n/a rather than a FAIL
+    # naming the clock.
+    var v = groundedView("x",
+      "son las 14:20, hay 11 mensajes y 33 avisos",
+      @["{\"a\": 11, \"b\": 33}"])
+    v["ts"] = %"2026-12-11T13:20:02Z"
+    let check = checkGroundedNumbers(v)
+    assert check["value"].kind == JNull, check["note"].getStr()
+    assert check["note"].getStr().startsWith("2 number(s)"),
+      check["note"].getStr()
+
+  test "a later email time is still wanted after the clock exclusion":
+    # Only the FIRST HH:MM may be blanked; the email timestamp 14:15
+    # later in the same reply is a claim like any other number.
+    var v = groundedView("x",
+      "son las 14:20, hay 11 mensajes. El correo de las 14:15 " &
+      "menciona 33 cosas y 44 mas.",
+      @["{\"a\": 11, \"b\": 33, \"c\": 44}"])
+    v["ts"] = %"2026-12-11T13:20:02Z"
+    let check = checkGroundedNumbers(v)
+    assert check["value"].getInt() == 0, check["note"].getStr()
+    let missing = check["note"].getStr().split("not found:")[1]
+    assert "15" in missing, check["note"].getStr()
+    assert "20" notin missing, check["note"].getStr()
+
+  test "control: a clock with different minutes (or no ts) is still wanted":
+    let reply = "son las 14:20, hay 11 mensajes y 33 avisos"
+    let src = @["{\"a\": 11, \"b\": 33}"]
+    var v = groundedView("x", reply, src)
+    v["ts"] = %"2026-12-11T13:21:02Z"  # minutes 21 != 20: no exclusion
+    let check = checkGroundedNumbers(v)
+    assert check["value"].getInt() == 0, check["note"].getStr()
+    let missing = check["note"].getStr().split("not found:")[1]
+    assert "14" in missing and "20" in missing, check["note"].getStr()
+    var noTs = groundedView("x", reply, src)
+    noTs["ts"] = %""
+    let bare = checkGroundedNumbers(noTs)
+    assert bare["value"].getInt() == 0, bare["note"].getStr()
+    assert "20" in bare["note"].getStr().split("not found:")[1],
+      bare["note"].getStr()
 
 proc errTool(tool, source: string, ok: bool, provider = "",
     endpoint = ""): JsonNode =

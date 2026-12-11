@@ -74,14 +74,21 @@ proc view*(turn: JsonNode, usd: JsonNode = newJNull(),
       let info = describe(ev, servers)
       let toolName = ev.jget("tool")
       let outNode = ev.jget("output")
-      tools.add(%*{"tool": (if toolName.kind == JString: toolName.getStr() else: ""),
+      var entry = %*{"tool": (if toolName.kind == JString: toolName.getStr() else: ""),
         "args": ev.jget("args"),
         "output": (if outNode.kind == JString: outNode.getStr() else: ""),
         "ok": info.jget("ok"),
         "source": info.jget("source"),
         "cost_usd": info.jget("cost_usd"),
         "endpoint_id": info.jget("endpoint_id").getStr(),
-        "provider": info.jget("provider").getStr()})
+        "provider": info.jget("provider").getStr()}
+      # B4 follow-up: carry a worker excerpt's truncation mark so
+      # grounded_numbers can decline to FAIL over it. Additive:
+      # an unflagged source gains no key.
+      let flag = ev.jget("output_truncated")
+      if flag.kind == JBool and flag.getBool():
+        entry["output_truncated"] = %true
+      tools.add(entry)
   %*{"message": turn.jget("user_message").getStr(),
     "reply": turn.jget("reply").getStr(),
     "tools": tools,
@@ -512,6 +519,9 @@ let
     {reIgnoreCase})
   bareMantissaRe = re(r"\d[\d,]*\.?\d*")
   ordinalRe = re(r"\d+(?:st|nd|rd|th)\b", {reIgnoreCase})
+  hhmmRe = re(r"\b(\d{2}):(\d{2})\b")
+    ## A clock time as written in prose; only the first one in a
+    ## reply may be the turn's own opener clock (see replyNumbers).
   listNumberRe = re(r"^\s*\d+[.)]\s", {reMultiLine})
   scaleSuffixRe = re(r"(thousand|million|billion|bn|mn|[kmb])$",
     {reIgnoreCase})
@@ -566,12 +576,36 @@ type Wanted = object
   decimals: int
   scale: float
 
+proc tsMinutes(ts: string): int =
+  ## The minute of a `yyyy-MM-ddTHH:mm:ss...` turn stamp, or -1 when
+  ## the stamp carries no readable clock. Minutes are the anchor
+  ## for the reply-clock exclusion below: the stamp is UTC and the
+  ## reply's opener clock is local, so the hour may differ by the
+  ## timezone while the minutes match.
+  if ts.len < 16:
+    return -1
+  try:
+    int(parse(ts[0 .. 15], "yyyy-MM-dd'T'HH:mm").minute)
+  except TimeParseError:
+    -1
+
 proc replyNumbers(reply: string, ts: string): seq[Wanted] =
   ## What grounded_numbers looks for: each money amount, percentage, date
   ## and number of two or more digits in the reply's prose. Ordinals, list
   ## numbers and code blocks are skipped, and so is the turn's own date, a
-  ## day either side: it says when, not what was found.
+  ## day either side: it says when, not what was found. B4: so is the
+  ## reply opener's own clock — the FIRST HH:MM in the prose, blanked
+  ## to same-length spaces when its minutes equal the turn ts
+  ## minutes (ts UTC, reply clock local). Later times (an email
+  ## timestamp in a list) are claims and stay wanted.
   var text = replace(dashAscii(prose(reply)), listNumberRe, " ")
+  let clockMinute = tsMinutes(ts)
+  if clockMinute >= 0:
+    var caps = newSeq[string](2)
+    let b = findBounds(text, hhmmRe, caps)
+    if b.first >= 0 and parseInt(caps[1]) == clockMinute:
+      text = text[0 ..< b.first] & repeat(" ", b.last - b.first + 1) &
+        (if b.last + 1 < text.len: text[b.last + 1 .. ^1] else: "")
   var near: seq[string] = @[]
   if ts.len >= 10:
     try:
@@ -724,7 +758,12 @@ proc checkGroundedNumbers*(v: JsonNode): JsonNode =
   ## three that were not. n/a below three numbers, for an older trace whose
   ## tool outputs may have been cut, and when a number is missing from a
   ## turn that ran no tool but Waku Memory: such a reply may quote the
-  ## chat's earlier turns or recalled facts, which the trace does not keep.
+  ## chat's earlier turns or recalled facts, which the trace does not
+  ## keep. B4 follow-up: a would-be FAIL while any source tool is
+  ## marked `output_truncated` is n/a instead — an unfound figure
+  ## may sit beyond the 4000-rune worker excerpt. A pass over
+  ## truncated evidence still passes; unmarked evidence FAILs as
+  ## before.
   if not v.jget("v2").getBool():
     return checkResult("grounded_numbers", newJNull(),
       "older trace: tool outputs may be cut")
@@ -763,6 +802,18 @@ proc checkGroundedNumbers*(v: JsonNode): JsonNode =
       return checkResult("grounded_numbers", newJNull(),
         note & "; answered from memory, and the chat history and " &
         "recalled facts are not traced")
+    # Branch order: the memory-only n/a above keeps its own note;
+    # truncation only converts would-be FAILs, never passes.
+    var anyTruncated = false
+    for t in v.jget("tools"):
+      let flag = t.jget("output_truncated")
+      if flag.kind == JBool and flag.getBool():
+        anyTruncated = true
+        break
+    if anyTruncated:
+      return checkResult("grounded_numbers", newJNull(),
+        note & "; tool evidence truncated in trace " &
+        "(worker excerpt cap), so unfound figures may sit beyond it")
     return checkResult("grounded_numbers", %0, note)
   checkResult("grounded_numbers", %1, note)
 
