@@ -26,7 +26,7 @@ const OBS_WINDOWS = [["today","Today"],["7d","7 days"],["all","All"]];
 // which turns are open. Kept here so the 5s refresh redraws without closing
 // a waterfall someone is reading.
 const OBS = {window: "7d", data: null, at: 0, loading: false, open: new Set(), drawn: new Set(), note: "",
-             judging: new Set(), judged: {}};
+             judging: new Set(), judged: {}, want: "", wantDone: "", miss: ""};
 
 async function loadObservability(background = false){
   if (OBS.loading) return;
@@ -248,6 +248,38 @@ function obsAgents(d){
         <td class="meta">${obsUsd(a.cost)}</td>
         <td class="meta">${a.last_route ? `<code>${esc(a.last_route)}</code>` : "—"}</td></tr>`));
 }
+// A chat card's "View waterfall" link lands on #observability/turns/<id>.
+// main.js reads only view/sub from the hash and drops the rest, so the
+// third segment is read here and stashed in OBS.want until the turns
+// payload is in (the first paint often still shows "reading traces…").
+// obsWantTurn consumes it exactly once: it opens the turn, then scrolls
+// its row to centre after the render lands (the OBS.jumped pattern in
+// VIEWS.evals). OBS.wantDone keeps the 5s poll from re-scrolling, or
+// reopening a turn the reader has closed, while the hash still names
+// it; a different id in the hash is a new jump. A want the payload does
+// not hold is beyond the newest 50 turns (the payload's cut, whatever
+// the window): OBS.miss carries the one line saying so.
+function obsHashTurn(){
+  const seg = (location.hash || "").slice(1).split("/")[2];
+  if (!seg) return "";
+  try { return decodeURIComponent(seg); } catch(e){ return seg; }
+}
+function obsWantTurn(d){
+  if (!OBS.want || OBS.want === OBS.wantDone) return;
+  const turns = (d && d.turns) || [];
+  const i = turns.findIndex(t => t.turn_id === OBS.want);
+  if (i < 0){ OBS.miss = OBS.want; OBS.want = ""; return; }
+  const key = obsTurnKey(turns[i], i);
+  OBS.miss = "";  // a stale payload may have missed first; the turn is here now
+  OBS.open.add(key);
+  OBS.wantDone = OBS.want;
+  OBS.want = "";
+  const id = obsRowId(key, "turn");
+  setTimeout(() => {
+    const el = document.getElementById(id);
+    if (el) el.scrollIntoView({block: "center"});
+  }, 0);
+}
 function obsTurns(d){
   const turns = d.turns || [];
   let h = obsCap("turns");
@@ -268,7 +300,12 @@ function obsTurns(d){
     const row = uiRow(`<span class="meta">${obsWhen(t.ts).slice(5,16)}</span>`,
       `${open ? "&#9662;" : "&#9656;"} ${esc(t.user_message || "(no message)")}`, meta,
       {onclick: `obsToggle('${key}')`, cls: open ? "on" : ""});
-    if (!open) return row;
+    // The row carries the turn's anchor id (derived from its key, never
+    // the raw turn_id) so a deep link can scroll to it; the waterfall
+    // card stays outside, so the anchor stays row-height however long
+    // the waterfall under it runs.
+    const turnRow = `<div id="${obsRowId(key, "turn")}">${row}</div>`;
+    if (!open) return turnRow;
     // A failed step opens its loop the first time the turn is drawn open, so
     // a failure is never behind a closed row; after that, the reader decides.
     if (!OBS.drawn.has(key)){
@@ -276,7 +313,7 @@ function obsTurns(d){
       (t.errors || []).forEach(e => { if (e.phase === "loop") OBS.open.add(`${key}|l${e.loop}`); });
     }
     const total = Math.max(t.latency_ms || 0, ...t.steps.map(s => s.at_ms || 0)) || null;
-    return row + uiCard(obsTurnHead(t, key) + obsWaterfall(t, key, total), {size: "sm", cls: "obs-wf"});
+    return turnRow + uiCard(obsTurnHead(t, key) + obsWaterfall(t, key, total), {size: "sm", cls: "obs-wf"});
   }).join("");
   return h;
 }
@@ -602,6 +639,11 @@ const obsWindowBar = () => `<div class="obs-windows">${OBS_WINDOWS.map(([k,l]) =
     ${OBS.loading ? `<span class="meta">loading…</span>` : ""}</div>`;
 VIEWS.observability = function(D, sub){
   sub = OBS_TABS.some(([k]) => k === sub) ? sub : "turns";
+  // Deep-link stash (obsWantTurn, above): segment 3 names a wanted turn
+  // until the payload lands; plain navigation clears want and notice.
+  const wanted = obsHashTurn();
+  if (wanted){ if (OBS.miss !== wanted) OBS.miss = ""; OBS.want = wanted; }
+  else { OBS.want = ""; OBS.miss = ""; }
   if (!OBS.loading && Date.now() - OBS.at > 5000) deferBg(loadObservability);
   const d = OBS.data;
   let h = `<div class="obs-cap obs-page-cap">${esc(OBS_CAPTION.page)}</div>`;
@@ -613,6 +655,8 @@ VIEWS.observability = function(D, sub){
   if (sub === "tools") return h + obsTools(d);
   if (sub === "memory") return h + obsMemory(d, D);
   if (sub === "spend") return h + obsSpend(d);
+  obsWantTurn(d);
+  if (OBS.miss) h += `<div class="meta">Turn <code>${esc(OBS.miss)}</code> is not among the 50 most recent turns, so it is not shown here.</div>`;
   return h + obsTurns(d);
 };
 // #evals/release (the Overview chart's Release box) opens Evals at "This

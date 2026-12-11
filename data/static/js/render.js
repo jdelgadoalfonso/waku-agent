@@ -85,6 +85,7 @@ function histItem(m){
             report:m.meta.report, used:m.meta.used,
             tools:m.meta.tools, iterations:m.meta.iterations,
             latency_ms:m.meta.latency_ms, model:m.meta.model,
+            turn_id:m.meta.turn_id || (m.meta.receipt||{}).turn_id || "",
             receipt:m.meta.receipt};
   }
   return {role:"waku", reply, historical:true};
@@ -346,6 +347,20 @@ function toggleReceipt(btn){
   if (btn.nextElementSibling) btn.nextElementSibling.hidden = !open;
 }
 
+// The chat card's door into the waterfall: the same turn, opened where
+// it ran (#observability/turns/<turn_id>; observe.js reads the third
+// hash segment). One funnel for the live card (donePayload's top-level
+// turn_id, via Object.assign on `done`) and the reopened one (histItem's
+// meta copy) — either falling back to the receipt's id — so the link
+// draws once, after the receipt block and outside the .tele footer the
+// stats toggle hides. No id (slash doors, rows from before the link)
+// or the embed surface (no Observability tab to open) draws nothing.
+const waterfallLink = t => {
+  const turnId = t.turn_id || (t.receipt || {}).turn_id || "";
+  if (!turnId || document.body.classList.contains("embed")) return "";
+  return `<div class="meta">${uiLink("View waterfall", "#observability/turns/" + encodeURIComponent(turnId))}</div>`;
+};
+
 const chatTurnCard = t => uiCard(`
   ${msgCopy(t.reply)}
   ${(t.gate||t.graph)?`${stagesRow(t, false)}
@@ -359,7 +374,8 @@ const chatTurnCard = t => uiCard(`
   ${usedList(t.used)}
   ${keptList(t.consolidation)}
   ${teleFooter(t)}
-  ${receiptBlock(t.receipt)}`, {cls: "reply"});
+  ${receiptBlock(t.receipt)}
+  ${waterfallLink(t)}`, {cls: "reply"});
 
 // While a turn runs we stream it live: stages light up as the harness reaches
 // them, and the reply text appears token by token (with a blinking caret).
