@@ -175,6 +175,7 @@ proc groupTurns*(events: seq[JsonNode]): seq[JsonNode] =
         result.add(current)
       let msg = ev.jget("user_message")
       current = %*{"turn_id": ev.jget("turn_id").getStr(),
+        "session_id": ev.jget("session_id").getStr(),
         "ts": ev.jget("ts"),
         "user_message": (if msg.kind == JString: msg.getStr() else: ""),
         "events": newJArray()}
@@ -453,6 +454,12 @@ proc stepRow*(ev: JsonNode, servers: openArray[string] = [],
     result["source"] = %src
     result["args"] = preview(ev.jget("args"), argsChars)
     result["output"] = preview(ev.jget("output"), outputChars)
+    # B4 follow-up: a worker excerpt's truncation mark rides the
+    # row additively (absent stays absent) so the waterfall can
+    # show the excerpt was cut.
+    let truncFlag = ev.jget("output_truncated")
+    if truncFlag.kind == JBool and truncFlag.getBool():
+      result["output_truncated"] = %true
     result["ok"] = copy(info.jget("ok"))
     if info.hasKey("error"):
       result["error"] = copy(info.jget("error"))
@@ -708,6 +715,13 @@ proc graphOf*(events: JsonNode): JsonNode =
   ## The graph workflow a turn ran through, when it ran through one.
   if events.kind != JArray:
     return newJNull()
+  # The ROOT segment wins: a turn can run a second graph after the
+  # first ends (fail-open loop launching gather, run_graph), and
+  # overwriting start/finish on every graph event let that later
+  # segment steal the headline (live 2026-12-11: a delegated turn
+  # headed `graph gather` over triage rows). Only the first
+  # graph_start opens the segment; only its matching graph_end
+  # closes it; node_starts count only inside it.
   var start = newJNull()
   var finish = newJNull()
   var path: seq[string] = @[]
@@ -716,13 +730,20 @@ proc graphOf*(events: JsonNode): JsonNode =
       continue
     case e.jget("type").getStr()
     of "graph_start":
-      start = e
+      if start.kind == JNull:
+        start = e
     of "graph_end":
-      finish = e
+      if start.kind != JNull and finish.kind == JNull and
+          e.jget("workflow").getStr() ==
+            start.jget("workflow").getStr():
+        finish = e
     of "node_start":
-      let node = e.jget("node").getStr()
-      if node.len > 0:
-        path.add(node)
+      if start.kind != JNull and finish.kind == JNull and
+          e.jget("workflow").getStr() ==
+            start.jget("workflow").getStr():
+        let node = e.jget("node").getStr()
+        if node.len > 0:
+          path.add(node)
     else:
       discard
   if start.kind == JNull:
@@ -934,6 +955,25 @@ proc buildTurn*(turn: JsonNode, servers: openArray[string] = [],
       let row = stepRow(ev, servers, provider, model)
       if row.kind != JNull:
         steps.add(row)
+  # A worker's synthesized completion echo lands as an agent-stamped
+  # node_end with no ms; the orchestrator engine emits its own timed
+  # node_end for the same node. Keep the timed row only (live
+  # 2026-12-11: delegate_agent drew twice at 31.2s).
+  block:
+    var timedNodes: seq[string] = @[]
+    for s in steps:
+      if s.jget("kind").getStr() == "node_end" and
+          s.jget("duration_ms").kind == JInt:
+        timedNodes.add(s.jget("node").getStr())
+    if timedNodes.len > 0:
+      var kept: seq[JsonNode] = @[]
+      for s in steps:
+        if s.jget("kind").getStr() == "node_end" and
+            s.jget("duration_ms").kind == JNull and
+            s.jget("node").getStr() in timedNodes:
+          continue
+        kept.add(s)
+      steps = kept
   let (okStart, startMs) = parseTsMs(turn.jget("ts").getStr())
   var endMs = startMs
   var hasEnd = false
@@ -1096,9 +1136,11 @@ proc buildTurn*(turn: JsonNode, servers: openArray[string] = [],
         tokensOut += int(oo.getBiggestInt())
     else:
       discard
+  let sessionId = turn.jget("session_id").getStr()
   result = %*{"scores": runChecks(turn, usd = %round6(total),
       research = research, servers = servers) & storedScores(turn, extraScores),
     "turn_id": turn.jget("turn_id").getStr(),
+    "session_id": (if sessionId.len > 0: %sessionId else: newJNull()),
     "ts": turn.jget("ts"),
     "user_message": turn.jget("user_message").getStr(),
     "unfinished": turn.jget("unfinished").kind == JBool and

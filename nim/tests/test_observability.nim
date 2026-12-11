@@ -70,6 +70,29 @@ suite "group turns":
     assert turns[0]["turn_id"].getStr() == ""
     assert turns[0]["events"].len == 1
 
+  test "session_id is copied from turn_start, empty when absent":
+    # waterfall-chat-reverse T2: groupTurns reads turn fields only
+    # from turn_start, so the session id threads through there.
+    let events = @[
+      %*{"type": "turn_start", "turn_id": "t_1", "session_id": "s-1",
+          "ts": "2026-10-05T10:00:00.000+00:00", "user_message": "hi"},
+      %*{"type": "llm", "turn_id": "t_1"},
+      %*{"type": "turn_end", "turn_id": "t_1",
+          "ts": "2026-10-05T10:00:01.000+00:00", "reply": "yo",
+          "iterations": 1},
+      %*{"type": "turn_start", "turn_id": "t_2",
+          "ts": "2026-10-05T10:00:02.000+00:00", "user_message": "old"},
+      %*{"type": "turn_end", "turn_id": "t_2",
+          "ts": "2026-10-05T10:00:03.000+00:00", "reply": "done",
+          "iterations": 1}]
+    let turns = groupTurns(events)
+    assert turns.len == 2
+    assert turns[0].hasKey("session_id")
+    assert turns[0]["session_id"].getStr() == "s-1"
+    assert turns[1].hasKey("session_id")
+    assert turns[1]["session_id"].getStr() == "",
+      "an old trace without the key groups with an empty id"
+
 suite "windows":
   test "today, 7d and all, garbage falls back at the route":
     proc tsOf(ms: int64): string =
@@ -164,6 +187,81 @@ suite "built turns":
     assert built["hotspots"]["slowest"].getInt() == 2
     assert built["story"][0]["part"].getStr() == "question"
     assert built["scores"].kind == JArray
+
+  test "session_id rides the payload, null on an old-shape turn":
+    # waterfall-chat-reverse T2: buildTurn emits the string when the
+    # grouped turn carries one and null when it does not, mirroring
+    # delegate_agent/triage_route; every other field is unchanged.
+    let withSession = groupTurns(@[
+      %*{"type": "turn_start", "turn_id": "t_1", "session_id": "s-1",
+          "ts": "2026-10-05T10:00:00.000+00:00", "user_message": "hi"},
+      %*{"type": "llm", "turn_id": "t_1",
+          "usage": {"in": 10, "out": 2},
+          "ts": "2026-10-05T10:00:01.000+00:00"},
+      %*{"type": "turn_end", "turn_id": "t_1",
+          "ts": "2026-10-05T10:00:01.000+00:00", "reply": "yo",
+          "iterations": 1}])[0]
+    let built = buildTurn(withSession, @[], "", "")
+    assert built.hasKey("session_id")
+    assert built["session_id"].getStr() == "s-1"
+    assert built["turn_id"].getStr() == "t_1"
+    assert built["user_message"].getStr() == "hi"
+    assert built["tokens_in"].getInt() == 10
+    let plain = %*{"turn_id": "t_9", "ts": "2026-10-05T10:00:00.000+00:00",
+      "user_message": "hi", "events": [
+        {"type": "llm", "usage": {"in": 10, "out": 2},
+         "stop_reason": "end_turn",
+         "ts": "2026-10-05T10:00:01.000+00:00"}]}
+    let builtPlain = buildTurn(plain, @[], "", "")
+    assert builtPlain.hasKey("session_id")
+    assert builtPlain["session_id"].kind == JNull,
+      "no session on the turn means null, like delegate_agent"
+    assert builtPlain["turn_id"].getStr() == "t_9"
+    assert builtPlain["tokens_in"].getInt() == 10
+
+  test "output_truncated rides buildTurn and turns a grounded miss n/a":
+    # B4 follow-up: a trace tool event flagged truncated keeps the
+    # flag on the buildTurn step row (absent stays absent), the
+    # view feeds it to grounded_numbers (would-be FAIL -> n/a),
+    # and traceRecord copies it through (args/call_id still leave).
+    let rec = traceRecord(%*{"type": "tool", "tool": "gmail_read",
+      "args": {"secret": "x"}, "call_id": "c1", "output": "body",
+      "output_truncated": true}, "t_trunc")
+    assert rec["output_truncated"].getBool() == true
+    assert rec["output"].getStr() == "body"
+    assert not rec.hasKey("call_id")
+    let turn = %*{"turn_id": "t_trunc",
+      "ts": "2026-12-11T13:20:02+00:00", "user_message": "brief",
+      "reply": "Revenue was $1,200, profit $9,999 and tax $8,888.",
+      "events": [
+        {"type": "tool", "tool": "gmail_read", "output": "rev 1200",
+         "output_truncated": true,
+         "ts": "2026-12-11T13:20:03+00:00"}]}
+    let built = buildTurn(turn, @[], "", "")
+    var toolStep = newJNull()
+    for s in built["steps"]:
+      if s["kind"].getStr() == "tool":
+        toolStep = s
+    assert toolStep.kind == JObject
+    assert toolStep["output_truncated"].getBool() == true
+    var grounded = newJNull()
+    for sc in built["scores"]:
+      if sc["name"].getStr() == "grounded_numbers":
+        grounded = sc
+    assert grounded.kind == JObject
+    assert grounded["value"].kind == JNull, grounded["note"].getStr()
+    assert "truncated" in grounded["note"].getStr(),
+      grounded["note"].getStr()
+    # Absent flag stays absent on the step row.
+    let plain = %*{"turn_id": "t_plain",
+      "ts": "2026-12-11T13:20:02+00:00", "user_message": "brief",
+      "reply": "hi", "events": [
+        {"type": "tool", "tool": "gmail_read", "output": "body",
+         "ts": "2026-12-11T13:20:03+00:00"}]}
+    let builtPlain = buildTurn(plain, @[], "", "")
+    for s in builtPlain["steps"]:
+      if s["kind"].getStr() == "tool":
+        assert not s.hasKey("output_truncated")
 
 suite "delegated waterfall":
   test "delegation, nodes, worker and cost rows in trace order, money once":
@@ -364,6 +462,58 @@ suite "delegated waterfall":
       "duration_ms": 4, "output": "hi"})
     assert plain["kind"].getStr() == "tool"
     assert not plain.hasKey("agent")
+
+  test "a worker completion echo does not duplicate the engine node row":
+    # Live shape (2026-12-11): the worker's synthesized completion line
+    # lands as an agent-stamped node_end with no ms, and the
+    # orchestrator engine emits its own timed node_end for the same
+    # delegate node. One row survives: the engine's timed one.
+    let turn = %*{"turn_id": "t_dup", "ts": "2026-10-05T10:00:00.000+00:00",
+      "user_message": "brief me", "events": [
+        {"type": "delegation", "workflow": "brief",
+         "router": "orchestrator", "target": "brief",
+         "turn_id": "t_dup", "ts": "2026-10-05T10:00:01.000+00:00"},
+        {"type": "node_end", "node": "delegate_agent", "reply_len": 3104,
+         "agent": "brief", "turn_id": "t_dup",
+         "ts": "2026-10-05T10:00:30.000+00:00"},
+        {"type": "worker_done", "agent": "brief", "turn_id": "t_dup",
+         "route": "brief", "path": ["brief"],
+         "ts": "2026-10-05T10:00:30.500+00:00"},
+        {"type": "node_end", "workflow": "triage", "node": "delegate_agent",
+         "ms": 31219, "error": newJNull(),
+         "ts": "2026-10-05T10:00:31.000+00:00"}]}
+    let built = buildTurn(turn, @[], "", "")
+    var kinds: seq[string] = @[]
+    for s in built["steps"]:
+      kinds.add(s["kind"].getStr())
+    assert kinds == @["delegation", "worker_done", "node_end"]
+    let nodeRow = built["steps"][2]
+    assert nodeRow["node"].getStr() == "delegate_agent"
+    assert nodeRow["duration_ms"].getInt() == 31219
+
+  test "graphOf keeps the root segment when a later graph runs in the turn":
+    # Live shape: triage ends, then a gather graph runs inside the
+    # fail-open loop — the headline must stay triage's segment, not
+    # the last graph_end in the window.
+    let events = %*[
+      {"type": "graph_start", "workflow": "triage"},
+      {"type": "node_start", "workflow": "triage", "node": "classify"},
+      {"type": "node_start", "workflow": "triage", "node": "gather"},
+      {"type": "node_start", "workflow": "triage",
+       "node": "delegate_agent"},
+      {"type": "graph_end", "workflow": "triage", "ms": 4082,
+       "path": ["classify", "check_calendar", "gather", "delegate_agent"],
+       "steps": 4},
+      {"type": "graph_start", "workflow": "gather"},
+      {"type": "node_start", "workflow": "gather", "node": "scan_github"},
+      {"type": "node_start", "workflow": "gather", "node": "synthesize"},
+      {"type": "graph_end", "workflow": "gather", "ms": 11482,
+       "path": ["scan_github", "synthesize"], "steps": 2}]
+    let g = graphOf(events)
+    assert g["workflow"].getStr() == "triage"
+    assert g["ms"].getInt() == 4082
+    assert g["path"].len == 4
+    assert g["path"][3].getStr() == "delegate_agent"
 
 suite "turn-eval wiring":
   test "build_turn runs the five code checks, then stored scores":
