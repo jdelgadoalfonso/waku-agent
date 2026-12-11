@@ -7,6 +7,7 @@
 import std/json
 import std/os
 import std/strutils
+import std/unicode
 import std/unittest
 
 import ../src/app
@@ -49,7 +50,7 @@ suite "T3 brief worker spend and tools":
     assert lines[0]["type"].getStr() == "event"
     assert lines[1]["type"].getStr() == "done"
 
-  test "tool events ride sanitized, args and output never cross":
+  test "tool events ride sanitized, args never cross, output rides capped":
     let task = makeTaskLine("t_a", "t_b", "brief me", "", 1000, 1)
     let fake: BriefFn = proc(): JsonNode = %*{"reply": "week ahead",
       "draft_path": "",
@@ -66,16 +67,18 @@ suite "T3 brief worker spend and tools":
     assert lines[1]["agent"].getStr() == "brief"
     assert lines[1]["trace_id"].getStr() == "t_a"
     assert lines[1]["turn_id"].getStr() == "t_b"
-    assert t1.len == 4
+    # B4 pin moved: a string output rides as a capped excerpt;
+    # args still never cross.
+    assert t1.len == 5
     assert t1["kind"].getStr() == "tool"
     assert t1["tool"].getStr() == "echo"
     assert t1["duration_ms"].getInt() == 42
     assert t1["ok"].getBool() == true
     assert not t1.hasKey("args")
-    assert not t1.hasKey("output")
+    assert t1["output"].getStr() == "hi"
     # No `ok` of its own: derived from the output's failure shape.
     assert lines[2]["payload"]["ok"].getBool() == false
-    assert not lines[2]["payload"].hasKey("output")
+    assert lines[2]["payload"]["output"].getStr() == "Error: boom"
     assert lines[3]["type"].getStr() == "done"
 
   test "tools ride before cost, done last":
@@ -138,12 +141,13 @@ suite "T3 brief entrypoint state":
     assert state["tool_events"].kind == JArray
     assert state["tool_events"].len == 1
     let ev = state["tool_events"][0]
-    assert ev.len == 3
+    # B4: the loop event's output rides as the capped excerpt.
+    assert ev.len == 4
     assert ev["tool"].getStr() == "echo"
     assert ev["duration_ms"].kind == JInt
     assert ev["ok"].getBool() == false
     assert not ev.hasKey("args")
-    assert not ev.hasKey("output")
+    assert ev["output"].getStr() == "Error: unknown tool 'echo'"
     # And through the pure half: tool line, cost line, done.
     let task = makeTaskLine("t_a", "t_b", "brief me", "", 1000, 1)
     let lines = runBriefWorker(task, proc(): JsonNode = state)
@@ -218,12 +222,13 @@ suite "T3 brief live subset":
     assert state["reply"].getStr() == "briefed"
     assert state["tool_events"].len == 1
     let ev = state["tool_events"][0]
-    assert ev.len == 3
+    # B4: the live result text rides as the capped excerpt.
+    assert ev.len == 4
     assert ev["tool"].getStr() == "search_web"
     assert ev["duration_ms"].kind == JInt
     assert ev["ok"].getBool() == true
     assert not ev.hasKey("args")
-    assert not ev.hasKey("output")
+    assert "StubTitle" in ev["output"].getStr()
     # The bound subset, sourced from this app's settings (gmail off).
     assert w.tools.hasTool("search_web")
     assert w.tools.hasTool("fetch_url")
@@ -266,3 +271,180 @@ suite "T3 brief live subset":
     assert w.tools.hasTool("gmail_read")
     assert not w.tools.hasTool("gmail_send")
     removeDir(home)
+
+## B5+B6 (known-bugs 2026-12-11): one transient provider error
+## must not kill the brief worker. `briefWorkerState` retries
+## respond ONCE when the failure recorded no llm usage and no tool
+## event; a failure after spending raises the partial channel so
+## the runner books tool line, cost line, then the error line.
+
+suite "B5/B6 brief retry and partial booking":
+
+  test "raises before any llm/tool: retried once, succeeds, one final state":
+    let home = getTempDir() / "waku-brief-retry"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    var calls = 0
+    proc create(req: JsonNode): JsonNode {.closure.} =
+      inc calls
+      if calls == 1:
+        raise newException(CatchableError, "Provider returned error")
+      result = %*{"stop_reason": "end_turn", "usage": {"in": 2, "out": 5},
+        "content": [{"type": "text", "text": "week ahead"}]}
+    let settings = Settings(provider: "openai", apiKey: "", model: "m",
+      home: home, smallModel: "mini", maxIterations: 10, maxTokens: 8192,
+      historyTurns: 12, consolidateEvery: 0)
+    var w = newWaku(settings, LlmClient(create: create, stream: nil))
+    w.tracer.silent = true
+    let state = briefWorkerState(w, "", "")
+    assert calls == 2  # the transient error, then exactly one retry
+    assert state["reply"].getStr() == "week ahead"
+    assert state["usage"]["in"].getInt() == 2
+    assert state["usage"]["out"].getInt() == 5
+    assert state.jget("tool_events").kind != JArray
+    removeDir(home)
+
+  test "raises after a tool event and usage: no retry, partial books in order":
+    let home = getTempDir() / "waku-brief-partial"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    var calls = 0
+    proc create(req: JsonNode): JsonNode {.closure.} =
+      inc calls
+      if calls == 1:
+        result = %*{"stop_reason": "tool_use", "usage": {"in": 3, "out": 7},
+          "content": [{"type": "tool_use", "id": "t1", "name": "echo",
+                       "input": {"secret": "x"}}]}
+      else:
+        raise newException(CatchableError, "Provider returned error")
+    let settings = Settings(provider: "openai", apiKey: "", model: "m",
+      home: home, smallModel: "mini", maxIterations: 10, maxTokens: 8192,
+      historyTurns: 12, consolidateEvery: 0)
+    var w = newWaku(settings, LlmClient(create: create, stream: nil))
+    w.tracer.silent = true
+    let task = makeTaskLine("t_a", "t_b", "brief me", "", 1000, 1)
+    let lines = runBriefWorker(task,
+      proc(): JsonNode = briefWorkerState(w, "", "", briefStubFetch))
+    assert calls == 2  # spent already: no retry
+    assert lines.len == 3
+    assert lines[0]["type"].getStr() == "event"
+    assert lines[0]["payload"]["kind"].getStr() == "tool"
+    assert lines[0]["payload"]["tool"].getStr() == "echo"
+    assert lines[0]["payload"]["ok"].getBool() == false
+    assert lines[0]["payload"]["output"].getStr() ==
+      "Error: unknown tool 'echo'"
+    assert lines[1]["type"].getStr() == "cost"
+    assert lines[1]["payload"]["in"].getInt() == 3
+    assert lines[1]["payload"]["out"].getInt() == 7
+    assert lines[2]["type"].getStr() == "error"
+    assert lines[2]["payload"]["message"].getStr() ==
+      "brief failed: Provider returned error"
+    removeDir(home)
+
+  test "raises twice with nothing recorded: one retry, single error line":
+    let home = getTempDir() / "waku-brief-twice"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    var calls = 0
+    proc create(req: JsonNode): JsonNode {.closure.} =
+      inc calls
+      raise newException(CatchableError, "Provider returned error")
+    let settings = Settings(provider: "openai", apiKey: "", model: "m",
+      home: home, smallModel: "mini", maxIterations: 10, maxTokens: 8192,
+      historyTurns: 12, consolidateEvery: 0)
+    var w = newWaku(settings, LlmClient(create: create, stream: nil))
+    w.tracer.silent = true
+    let task = makeTaskLine("t_a", "t_b", "brief me", "", 1000, 1)
+    let lines = runBriefWorker(task,
+      proc(): JsonNode = briefWorkerState(w, "", "", briefStubFetch))
+    assert calls == 2  # first attempt plus the one retry, no more
+    assert lines.len == 1
+    assert lines[0]["type"].getStr() == "error"
+    assert lines[0]["payload"]["message"].getStr() ==
+      "brief failed: Provider returned error"
+    removeDir(home)
+
+  test "retry spends then raises: partials are the second attempt's":
+    let home = getTempDir() / "waku-brief-retry-partial"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    var calls = 0
+    proc create(req: JsonNode): JsonNode {.closure.} =
+      inc calls
+      if calls == 1:
+        raise newException(CatchableError, "Provider returned error")
+      elif calls == 2:
+        result = %*{"stop_reason": "tool_use", "usage": {"in": 4, "out": 6},
+          "content": [{"type": "tool_use", "id": "t1", "name": "echo",
+                       "input": {"secret": "x"}}]}
+      else:
+        raise newException(CatchableError, "Provider returned error")
+    let settings = Settings(provider: "openai", apiKey: "", model: "m",
+      home: home, smallModel: "mini", maxIterations: 10, maxTokens: 8192,
+      historyTurns: 12, consolidateEvery: 0)
+    var w = newWaku(settings, LlmClient(create: create, stream: nil))
+    w.tracer.silent = true
+    let task = makeTaskLine("t_a", "t_b", "brief me", "", 1000, 1)
+    let lines = runBriefWorker(task,
+      proc(): JsonNode = briefWorkerState(w, "", "", briefStubFetch))
+    assert calls == 3  # failed first attempt, then the retry's two calls
+    assert lines.len == 3
+    assert lines[0]["payload"]["kind"].getStr() == "tool"
+    assert lines[1]["type"].getStr() == "cost"
+    assert lines[1]["payload"]["in"].getInt() == 4
+    assert lines[1]["payload"]["out"].getInt() == 6
+    assert lines[2]["type"].getStr() == "error"
+    removeDir(home)
+
+  test "excerpt poison: args and beyond-cap output never appear whole":
+    let task = makeTaskLine("t_a", "t_b", "brief me", "", 1000, 1)
+    let big = repeat($Rune(0xE1), 4500)
+    let fake: BriefFn = proc(): JsonNode = %*{"reply": "week ahead",
+      "draft_path": "",
+      "tool_events": [
+        {"tool": "echo", "duration_ms": 1, "ok": true,
+         "args": {"secret": "TOPSECRET"}, "output": big & "SECRET"}]}
+    let lines = runBriefWorker(task, fake)
+    assert lines.len == 3
+    let payload = lines[1]["payload"]
+    assert payload["output"].getStr().toRunes.len == 4000
+    assert payload["output_truncated"].getBool()
+    assert "SECRET" notin $payload
+    assert "TOPSECRET" notin $payload
+    assert big notin $payload
+
+  test "BriefFailed with partials books tool, cost, error in that order":
+    let task = makeTaskLine("t_a", "t_b", "brief me", "", 1000, 1)
+    var err = newException(BriefFailed, "partial boom")
+    err.usage = %*{"kind": "brief", "model": "m", "in": 9, "out": 4}
+    err.toolEvents = %*[{"tool": "echo", "duration_ms": 2, "ok": false,
+      "args": {"secret": 1},
+      "output": repeat($Rune(0xE1), 4500) & "SECRET"}]
+    let boom: BriefFn = proc(): JsonNode = raise err
+    let lines = runBriefWorker(task, boom)
+    assert lines.len == 3
+    assert lines[0]["type"].getStr() == "event"
+    assert lines[0]["payload"]["kind"].getStr() == "tool"
+    assert not lines[0]["payload"].hasKey("args")
+    assert lines[0]["payload"]["output"].getStr().toRunes.len == 4000
+    assert lines[0]["payload"]["output_truncated"].getBool()
+    assert "SECRET" notin $lines[0]["payload"]
+    assert lines[1]["type"].getStr() == "cost"
+    assert lines[1]["payload"]["in"].getInt() == 9
+    assert lines[2]["type"].getStr() == "error"
+    assert lines[2]["payload"]["message"].getStr() ==
+      "brief failed: partial boom"
+
+  test "a bare BriefFailed still answers one error line, no invented charge":
+    let task = makeTaskLine("t_a", "t_b", "brief me", "", 1000, 1)
+    let boom: BriefFn = proc(): JsonNode =
+      raise newException(BriefFailed, "bare boom")
+    let lines = runBriefWorker(task, boom)
+    assert lines.len == 1
+    assert lines[0]["type"].getStr() == "error"
+    assert lines[0]["payload"]["message"].getStr() ==
+      "brief failed: bare boom"

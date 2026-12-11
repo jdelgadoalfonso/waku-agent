@@ -895,6 +895,14 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
   ## snapshot) with the observer added; keep the two in step. The CLI
   ## brief files its reply to the outbox, this one books its spend.
   ##
+  ## B5+B6: when `respond` raises before any llm usage or tool event
+  ## was recorded, sleep one second and retry respond ONCE (a second
+  ## failure propagates the same way, with whatever it accumulated);
+  ## when it raises after recording some, raise `BriefFailed`
+  ## carrying the partial usage (only when sawLlm) and tool events
+  ## so the runner books them ahead of the error line. No retry
+  ## anywhere else; llm events are still never forwarded.
+  ##
   ## worker-live-tools T3: the worker binds the read-only subset
   ## (`buildWorkerTools`, gmail gated on this app's `settings.gmail`)
   ## as its tools before responding — here only: `buildWorkerApp`
@@ -924,7 +932,36 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
       sawLlm = true
     elif kind == "tool":
       toolEvents.add(sanitizeToolEvent(ev))
-  let reply = w.respond(briefPrompt, collect, source = "brief").reply
+  let briefModel = w.settings.model
+  proc failBrief(exc: ref CatchableError) {.closure.} =
+    ## B6: a run that raised after recording usage or tool calls
+    ## keeps its partials on the `BriefFailed` channel (usage only
+    ## when an llm call reported counts), msg preserved — the
+    ## runner books tool line, cost line, then the error line.
+    var bf = newException(BriefFailed, exc.msg)
+    if sawLlm:
+      bf.usage = %*{"kind": "brief", "model": briefModel,
+        "in": totalIn, "out": totalOut}
+    if toolEvents.len > 0:
+      bf.toolEvents = %toolEvents
+    raise bf
+  var reply: string
+  try:
+    reply = w.respond(briefPrompt, collect, source = "brief").reply
+  except CatchableError as exc:
+    if sawLlm or toolEvents.len > 0:
+      failBrief(exc)
+    # B5: nothing was spent or recorded, so the failure bought no
+    # work — one transient upstream error must not kill the worker.
+    # Sleep a second and respond once more; a second failure takes
+    # this same path with whatever the second attempt accumulated.
+    sleep(1000)
+    try:
+      reply = w.respond(briefPrompt, collect, source = "brief").reply
+    except CatchableError as exc2:
+      if sawLlm or toolEvents.len > 0:
+        failBrief(exc2)
+      raise exc2
   result = %*{"reply": reply, "draft_path": ""}
   if sawLlm:
     result["usage"] = %*{"kind": "brief", "model": w.settings.model,

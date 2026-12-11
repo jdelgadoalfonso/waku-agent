@@ -10,7 +10,9 @@
 ##   per tool event the state carries (T3), a `cost` line when the
 ##   state carries summed loop usage, then `done` (reply plus an
 ##   empty `draft_path`: the worker writes nothing, the parent files)
-## - invalid task or brief raising -> single `error`, never raises
+## - invalid task -> single `error`; brief raising -> the error
+##   line, preceded by its partial tool/cost lines when it raised
+##   after recording them (B6, `BriefFailed`); never raises
 ##
 ## T3: the loop's spend books exactly like gather's and plugin's —
 ## the headless state carries `usage` only when at least one llm call
@@ -26,6 +28,16 @@ import ./wire
 import ./worker_gather
 
 type
+  BriefFailed* = object of CatchableError
+    ## A brief run that raised after recording spend or tool calls
+    ## (B6): the partials ride here, mirroring `PluginFailed`, so
+    ## the runner can book them ahead of the error line instead of
+    ## discarding work already paid for. Fields stay nil unless the
+    ## raiser assigns them: usage only when an llm call reported
+    ## counts, toolEvents only when a tool call ran.
+    usage*: JsonNode
+    toolEvents*: JsonNode
+
   BriefFn* = proc(): JsonNode {.closure.}
     ## Run one briefing and return its final state (`reply`, an
     ## empty `draft_path`, and — T3 — `usage` when a loop llm call
@@ -46,6 +58,18 @@ proc runBriefWorker*(task: JsonNode, brief: BriefFn): seq[JsonNode] =
   var state: JsonNode
   try:
     state = brief()
+  except BriefFailed as bf:
+    # B6, pinned: the partial tool lines ride first, then the cost
+    # line when usage was recorded, then the one error line — the
+    # same order a successful turn books tools and cost. A bare
+    # BriefFailed (no fields set) keeps the one error line exactly.
+    result = toolChildLines(bf.toolEvents, "brief", traceId, turnId)
+    if not bf.usage.isNil and bf.usage.kind == JObject:
+      result.add(makeChildLine("cost", traceId, turnId, "brief", 0,
+        copy(bf.usage)))
+    result.add(makeChildLine("error", traceId, turnId, "brief", 0,
+      %*{"message": "brief failed: " & bf.msg}))
+    return result
   except CatchableError as exc:
     return @[makeChildLine("error", traceId, turnId, "brief", 0,
       %*{"message": "brief failed: " & exc.msg})]
