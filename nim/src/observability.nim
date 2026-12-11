@@ -1013,7 +1013,9 @@ proc buildTurn*(turn: JsonNode, servers: openArray[string] = [],
   # rows a reader can add up are the dollars the total carries. A
   # `delegation_error` is a failure annotation, never the counted
   # charge (app keeps it out of completions the same way). A receipt
-  # below still replaces the whole total, as it always has.
+  # below still replaces the model/tool total, as it always has — B11:
+  # the counted delegated dollars (agent/cost spans, after the zeroing
+  # above) are added back on top, since no receipt prices a worker.
   block:
     proc pricedOf(s: JsonNode): tuple[present: bool, usd: float] =
       let p = s.jget("priced_usd")
@@ -1072,8 +1074,21 @@ proc buildTurn*(turn: JsonNode, servers: openArray[string] = [],
   var total = stepsUsd
   let rt = receiptRow.jget("total_usd")
   if receiptRow.kind != JNull and (rt.kind == JInt or rt.kind == JFloat):
-    total = if rt.kind == JFloat: rt.getFloat()
-            else: float(rt.getBiggestInt())
+    # B11: receipt total + counted delegated dollars. Superseded rows
+    # carry counted usd=0 after the precedence above, so summing the
+    # agent/cost spans here never double-counts a completion and its
+    # cost row. No receipt (or a non-numeric one) leaves `stepsUsd`,
+    # which already counted the same rows, unchanged.
+    var delegatedUsd = 0.0
+    for s in steps:
+      if s.jget("span").getStr() in ["agent", "cost"]:
+        let u = s.jget("usd")
+        if u.kind == JFloat:
+          delegatedUsd += u.getFloat()
+        elif u.kind == JInt:
+          delegatedUsd += float(u.getBiggestInt())
+    total = (if rt.kind == JFloat: rt.getFloat()
+             else: float(rt.getBiggestInt())) + delegatedUsd
   var memory: JsonNode = newJNull()
   if events.kind == JArray:
     for ev in events:

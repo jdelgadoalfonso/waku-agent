@@ -338,6 +338,52 @@ suite "delegated waterfall":
     assert steps[storyPart("delegation")["step"].getInt()]["kind"].getStr() ==
       "delegation"
 
+  test "a receipt total adds back the counted delegated dollars":
+    # B11: the receipt replaces the model/tool total wholesale, but the
+    # delegated dollars the precedence counted (completion 0.5 over a
+    # superseded cost 0.25) ride on top, never inside the receipt.
+    let turn = %*{"turn_id": "t_b11", "ts": "2026-10-05T10:00:00.000+00:00",
+      "user_message": "brief me", "events": [
+        {"type": "cost", "agent": "brief", "turn_id": "t_b11",
+         "model": "m", "cost_usd": 0.25, "usage": {"in": 100, "out": 10},
+         "ts": "2026-10-05T10:00:05.000+00:00"},
+        {"type": "worker_done", "agent": "brief", "turn_id": "t_b11",
+         "route": "brief", "path": ["brief"], "cost_usd": 0.5,
+         "ts": "2026-10-05T10:00:06.000+00:00"},
+        {"type": "receipt", "turn_id": "t_b11", "total_usd": 0.5,
+         "ts": "2026-10-05T10:00:07.000+00:00"}]}
+    let built = buildTurn(turn, @[], "", "")
+    assert built["usd"].getFloat() == 1.0,
+      "receipt 0.5 plus the counted completion 0.5"
+    assert built["steps"][0]["usd"].getFloat() == 0.0,
+      "the superseded cost still counts 0, so nothing double-counts"
+    assert built["steps"][1]["usd"].getFloat() == 0.5
+
+    # Cost-only delegation: the cost row is the counted charge.
+    let costOnly = %*{"turn_id": "t_b11c",
+      "ts": "2026-10-05T10:00:00.000+00:00", "user_message": "gather",
+      "events": [
+        {"type": "cost", "agent": "brief", "turn_id": "t_b11c",
+         "cost_usd": 0.25, "ts": "2026-10-05T10:00:01.000+00:00"},
+        {"type": "worker_done", "agent": "brief", "turn_id": "t_b11c",
+         "route": "brief", "path": ["brief"],
+         "ts": "2026-10-05T10:00:02.000+00:00"},
+        {"type": "receipt", "turn_id": "t_b11c", "total_usd": 0.5,
+         "ts": "2026-10-05T10:00:03.000+00:00"}]}
+    assert buildTurn(costOnly, @[], "", "")["usd"].getFloat() == 0.75,
+      "receipt 0.5 plus the counted cost 0.25"
+
+    # A receipt with no delegation is unchanged.
+    let plain = %*{"turn_id": "t_b11p",
+      "ts": "2026-10-05T10:00:00.000+00:00", "user_message": "hi",
+      "events": [
+        {"type": "llm", "usage": {"in": 10, "out": 2},
+         "stop_reason": "end_turn",
+         "ts": "2026-10-05T10:00:01.000+00:00"},
+        {"type": "receipt", "turn_id": "t_b11p", "total_usd": 0.5,
+         "ts": "2026-10-05T10:00:02.000+00:00"}]}
+    assert buildTurn(plain, @[], "", "")["usd"].getFloat() == 0.5
+
   test "cost dollars count when the completion carries none":
     # The live gather/brief shape: the worker's cost line is the only
     # charge and its done line carries no dollars.
