@@ -91,6 +91,22 @@ suite "T2 gather live tool producer: web":
     assert events.len == 1
     assertToolShape(events[0], "search_web", false)
 
+  test "a web no-results string emits search_web ok=false and no output":
+    # B12: search.nim's blocked/empty answers are failures too, not
+    # successes with empty hits. Both exact forms read ok=false, and a
+    # failed call still carries no output excerpt.
+    for webText in [
+        "No results — DuckDuckGo's free endpoint often blocks automated " &
+          "requests. For reliable search set a free TAVILY_API_KEY.",
+        "No results found. Try a more specific query."]:
+      let log = EventLog(kinds: @[], items: @[])
+      let state = gatherWithWeb(webText, log)
+      assert state["web_text"].getStr() == webText
+      let events = toolEvents(log)
+      assert events.len == 1
+      assertToolShape(events[0], "search_web", false)
+      assert not events[0].hasKey("output")
+
   test "a raising web fn collapses via safeScan and emits nothing":
     # Notify happens after the call returns; a call that raised never
     # returned, so no event — and the honest unavailable text is

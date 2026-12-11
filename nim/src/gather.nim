@@ -188,7 +188,14 @@ proc buildGatherGraph*(githubFn: GithubFn, webFn: WebFn, calendarFn: CalFn,
                  # nothing, and `safeScan` collapses it as before.
                  let started = epochTime()
                  let text = webFn()
-                 let webOk = not text.startsWith("Web search failed")
+                 # B12: search.nim's failure answers read ok=false —
+                 # the "Web search failed" prefix and both no-results
+                 # forms ("No results found..." and the blocked
+                 # DuckDuckGo "No results — ..."), matched exactly.
+                 # A failed call carries no output excerpt (emitToolEvent).
+                 let webOk = not text.startsWith("Web search failed") and
+                   not text.startsWith("No results found") and
+                   not text.startsWith("No results —")
                  emitToolEvent(n, "search_web", toolMs(started), webOk,
                    text, webOk)
                  %*{"web_text": text}), kind = "tool"))
