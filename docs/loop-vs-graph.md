@@ -179,7 +179,7 @@ prints the wait rather than hiding it.
 |---|---|---|
 | Trigger | every message, automatically | you — `make gather` |
 | Frequency | every turn | once a morning |
-| `WAKU_GRAPH_WORKFLOWS` | gated by it | **ignores it** |
+| Enabled by a flag | **always on** | **ignores it** |
 
 Worth stating plainly, because two charts on one page look like two options you
 choose between. They aren't.

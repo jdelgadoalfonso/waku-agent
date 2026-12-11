@@ -127,13 +127,12 @@ flowchart LR
   end
 ```
 
-**The shipped example: triage.** Set `WAKU_GRAPH_WORKFLOWS=1` (in `.env`, or
-the dashboard's Settings) and *every* message enters the triage graph first —
-you never choose a mode, the harness decides. A small model classifies the
+**The shipped example: triage.** *Every* message enters the triage graph
+first — you never choose a mode, the harness decides. A small model classifies the
 message **while** today's calendar loads in parallel; *"thanks!"* gets a fast
 small-model reply and never wakes the big model; *"schedule a swim Saturday"*
 routes into the exact same loop as before, running as one node. Any failure
-anywhere **fails open** to the plain loop, so the flag can only ever save time
+anywhere **fails open** to the plain loop, so triage can only ever save time
 and tokens. A graph is *not* a swarm of chatting agents: the edges decide
 everything, deterministically, which is why it can be traced and eval'd like
 everything else here. The longer argument is in

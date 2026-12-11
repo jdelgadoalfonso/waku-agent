@@ -200,8 +200,8 @@ per spawn, then mTLS if it ever leaves loopback. Transport option: with
 in a per-spawn 0700 private dir (`$XDG_RUNTIME_DIR`, else TMPDIR)
 instead of loopback TCP; the one-shot token still guards it, and
 bind/connect failure falls back to the phase-1 stdio turn exactly like
-TCP today. Dashboards and gateways reuse `reselectGraphTurn` and per-turn reassignment
-(`dashboard.nim:2985-3036,3500-3511,4563-4578`).
+TCP today. Dashboards and gateways reuse `bindTriageTurn` and its per-turn
+rebinding on every door.
 
 ## 7. Evals and docs
 
