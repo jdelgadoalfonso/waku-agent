@@ -1105,6 +1105,9 @@ main h3{font-family:var(--face-mono);font-size:var(--text-xs);color:var(--text-f
 .wf-fill.wf-tool{background:var(--chart-2)}
 .wf-fill.wf-retrieval,.wf-fill.wf-memory_write{background:var(--chart-3)}
 .wf-fill.wf-gate,.wf-fill.wf-route{background:var(--chart-4)}
+.wf-fill.wf-node{background:var(--chart-4)}
+.wf-fill.wf-agent{background:var(--chart-1)}
+.wf-fill.wf-cost{background:var(--chart-3)}
 .wf-detail{padding:calc(var(--spacing) * 1) 0 var(--space-2);font-size:var(--text-xs);color:var(--text-muted);
   line-height:var(--leading-normal);overflow-wrap:anywhere}
 .wf-detail-body{min-width:0;padding-left:var(--space-8)}

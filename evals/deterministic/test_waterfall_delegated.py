@@ -98,3 +98,18 @@ def test_the_story_line_renders_a_delegation_part_generically():
     assert "(t.story || [])" in head
     assert "p.text" in head
     assert "delegated to <code>" in _step_name_body()
+
+
+def test_new_spans_have_chart_token_fills():
+    # node/agent/cost rows used to fall back to the default fill;
+    # each span now has its own rule on the chart token ramp.
+    css = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "data"
+        / "static"
+        / "style.css"
+    ).read_text(encoding="utf-8")
+    for span in ("node", "agent", "cost"):
+        rule = f".wf-fill.wf-{span}"
+        assert rule in css
+        assert "var(--chart-" in css[css.index(rule):]
