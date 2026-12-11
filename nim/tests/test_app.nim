@@ -548,6 +548,11 @@ suite "spec 011 turn receipt":
       "the persisted meta names the turn the trace opened"
     assert "receipt" notin keysOf(failedMeta),
       "only the receipt was lost; the turn_id was not riding on it"
+    # B8: the live result carries the same snapshot the meta stamped,
+    # so the live card links even though no receipt ever landed.
+    assert res.turnId == traceLines(home)[0]["turn_id"].getStr(),
+      "res.turnId is the turn_start id even though the receipt is absent"
+    assert res.turnId == failedMeta["turn_id"].getStr()
     db.close()
     removeDir(home)
 

@@ -453,6 +453,14 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
       w.tracer.endTurn("", 0)
       raise
 
+  # B8 (chat-waterfall-link): stamp the result with this turn's id right
+  # away, from the tracer while the turn is still open — the same
+  # snapshot the meta below persists as metaTurnId. A receipt that later
+  # raises then costs the receipt line only, never the live card's
+  # "View waterfall" link; a graph stub that named no turn gains the
+  # real one here.
+  res.turnId = w.tracer.turnId
+
   # Spec 007: a reply holding a research report saves it whole to memory
   # and keeps only its first sentences in the chat. No backend, or a
   # failed send, leaves the reply whole and emits nothing.
@@ -479,9 +487,10 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
   # like `turnProvider` above — the literal is what `addExchange` persists,
   # so the id must already be in it. The receipt mutation below re-stamps
   # the same value; a receipt that raises (or cannot land) then costs the
-  # receipt line only, never the chat card's waterfall link. `endTurn`
-  # has not run yet, so the tracer still names this turn.
-  let metaTurnId = w.tracer.turnId
+  # receipt line only, never the chat card's waterfall link. The
+  # snapshot is the one stamped on `res` above (B8), so the persisted
+  # meta and the live result always name the same turn.
+  let metaTurnId = res.turnId
   let quick = captured.jget("graph_route").jget("target").getStr() ==
     "quick_reply"
   var metaTools = newJArray()

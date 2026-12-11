@@ -1242,6 +1242,25 @@ suite "phase 8b chat/stream and graph/stream":
       newJNull(), newJNull(), 5, turnId = "t_param")
     assert fromParam["turn_id"].getStr() == "t_param",
       "the caller's id (the stream door's receipt stamp) wins outright"
+    # B8: `res.turnId` (stamped by respond from the meta snapshot) sits
+    # between the live tracer and the receipt: it names the turn when
+    # the receipt never landed, and beats a different receipt id.
+    var resNamed = traced
+    resNamed.turnId = "t_res"
+    let fromResOnly = donePayload(box,
+      LoopResult(reply: "hi", toolCalls: @[], iterations: 1,
+                 turnId: "t_res"),
+      newJNull(), newJNull(), newJNull(), newJNull(), 5)
+    assert fromResOnly["turn_id"].getStr() == "t_res",
+      "receipt null: res.turnId alone names the turn"
+    let resBeatsReceipt = donePayload(box, resNamed, newJNull(), newJNull(),
+      newJNull(), newJNull(), 5)
+    assert resBeatsReceipt["turn_id"].getStr() == "t_res",
+      "res.turnId beats the receipt's different id"
+    let tracerBeatsRes = donePayload(liveBox, resNamed, newJNull(),
+      newJNull(), newJNull(), newJNull(), 5)
+    assert tracerBeatsRes["turn_id"].getStr() == "t_live",
+      "a turn still open on the tracer beats res.turnId"
 
   test "the done frame keeps the raw route target next to quick/full":
     # The card reads `route` (quick/full) for the gate chip, but a delegated

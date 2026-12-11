@@ -40,6 +40,12 @@ type
       ## True when the turn hit max_iterations and the reply came
       ## from the one tools-off call after it (guardrail 2), not
       ## from a natural end. Port of `LoopResult.limit_reached`.
+    turnId*: string = ""
+      ## The turn this result answers, stamped by `app.respond` from the
+      ## same snapshot it writes into the chat meta — receipt-independent,
+      ## so the live card can link to the waterfall even when building
+      ## the receipt fails. Empty until respond stamps it (slash doors,
+      ## older literals): no id claimed, no link drawn.
     receipt*: JsonNode = newJNull()
     readFirst*: seq[JsonNode] = @[]
     used*: seq[JsonNode] = @[]

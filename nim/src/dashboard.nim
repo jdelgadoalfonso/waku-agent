@@ -3510,9 +3510,11 @@ proc donePayload*(box: WakuBox, res: LoopResult, gate, cons, route,
   ## "View waterfall" link reads it, so it cannot ride only inside the
   ## receipt. Precedence: the caller's `turnId` (the stream door passes
   ## the receipt's id — by emit time `endTurn` has already reset the
-  ## tracer), then a turn still open on the tracer, then the receipt's
-  ## own id. Nowhere named — slash doors, older literals — it reads ""
-  ## and the frontend draws no link.
+  ## tracer), then a turn still open on the tracer, then `res.turnId`
+  ## (B8: stamped by `respond` from the meta snapshot, so it survives a
+  ## receipt that never landed), then the receipt's own id. Nowhere
+  ## named — slash doors, older literals — it reads "" and the
+  ## frontend draws no link.
   let quick = route.kind == JObject and
     route.jget("target").getStr() == "quick_reply"
   var tools = newJArray()
@@ -3542,6 +3544,7 @@ proc donePayload*(box: WakuBox, res: LoopResult, gate, cons, route,
     if turnId.len > 0: turnId
     elif not box.waku.tracer.isNil and box.waku.tracer.turnId.len > 0:
       box.waku.tracer.turnId
+    elif res.turnId.len > 0: res.turnId
     elif res.receipt.kind == JObject:
       res.receipt.jget("turn_id").getStr()
     else: ""
