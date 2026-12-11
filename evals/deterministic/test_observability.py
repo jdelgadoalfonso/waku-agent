@@ -838,8 +838,10 @@ def test_every_failed_step_is_in_the_error_list_with_its_loop():
 # ---- spec 016 (b): the Overview chart's LLM Ops panel -------------------------
 
 # sha256 of archSVG from its first line up to the LLM Ops panel's comment.
-# Spec 016 changed the panel only; everything before it is byte-frozen.
-ARCH_OUTSIDE_PANEL = "f3eaf60cde3f9fcb8bf30bc772f17a441300130b0e5f20bc545246182c7e6fb2"
+# Spec 016 changed the panel only; dashboard-turn-photo T7 later redrew the
+# front door (a triage group feeding working memory, quick/delegate
+# branches) — the byte freeze now covers that new outside-panel shape.
+ARCH_OUTSIDE_PANEL = "829d115b946e16a249914ef13513e75a8d358c889ffdee44f0d7fbe1344f35b6"
 
 
 def _arch_svg() -> str:
@@ -869,9 +871,9 @@ def test_the_llm_ops_panel_names_observability_and_evals_and_closes_the_loop():
     nodes = set(re.findall(r'data-node="([^"]+)"', svg))
     edges = set(re.findall(r'data-edge="([^"]+)"', svg))
     before = {"gateway", "wm", "llm", "tools", "reply", "gate", "procedural", "semantic", "episodic",
-              "consolidation", "trace"}
+              "consolidation", "trace", "triage", "quick_reply", "delegate_agent"}
     assert nodes == before | {"observe", "evals", "release"}
-    assert {"e-gw-wm", "e-wm-loop", "e-reply-gw", "e-reply-save", "e-gate-wm", "e-gate-proc", "e-gate-sem",
+    assert {"e-gw-triage", "e-triage-wm", "e-triage-quick", "e-triage-delegate", "e-wm-loop", "e-reply-gw", "e-reply-save", "e-gate-wm", "e-gate-proc", "e-gate-sem",
             "e-gate-epi", "e-consol-sem", "e-reply-trace", "e-release-loop"} <= edges
     assert "LLM OPS — watch, judge, ship" in svg
     assert "release gate: det pass · judge skipped" in svg and "214 file(s) · always on" in svg

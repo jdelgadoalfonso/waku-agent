@@ -542,7 +542,7 @@ const VIEWS = {
   // show a shape the engine doesn't run. Nothing here is a mode switch —
   // the harness routes every message itself; this tab just tells the story.
   graph(d){
-    const g = d.graph || {enabled:false, workflows:[], stats:{quick:0, full:0}};
+    const g = d.graph || {enabled:false, workflows:[], stats:{quick:0, full:0, delegated:0}};
     let h = `<div class="meta" style="margin-bottom:var(--space-3)">The loop is one agent turn: the model picks tools until
       it stops. Some work has <b>shape</b> — steps that can run at the same time, and explicit "if this, go
       there" routing. A <b>graph workflow</b> makes that shape first-class: nodes (each does one job) connected
@@ -570,9 +570,10 @@ const VIEWS = {
     (g.workflows || []).forEach(w => {
       if (!w) return;
       h += `<h2>${esc(w.name)} — live topology <span class="arch-status"></span></h2>`;
-      const tot = g.stats.quick + g.stats.full;
+      const delegated = g.stats.delegated || 0;
+      const tot = g.stats.quick + g.stats.full + delegated;
       const extra = w.name === "triage" && tot
-        ? ` · ${g.stats.quick} quick / ${g.stats.full} full so far` : "";
+        ? ` · ${g.stats.quick} quick / ${g.stats.full} full / ${delegated} delegated so far` : "";
       h += uiCard(`${graphSVG(w)}
         <div class="meta" style="margin-top:var(--space-2)">${NOTE[w.name] || ""}${extra} ·
         drawn from the engine's own <code>describe()</code>, so this picture cannot drift from the code</div>`);

@@ -73,7 +73,8 @@ function histItem(m){
   if (m.role === "user") return {role:"user", text:m.content};
   const reply = stripToolNote(m.content);
   if (m.meta) return {role:"waku", reply, gate:m.meta.gate, slot:m.meta.slot,
-                      graph:m.meta.graph, report:m.meta.report, used:m.meta.used,
+                      graph:m.meta.graph, agents:m.meta.agents,
+                      report:m.meta.report, used:m.meta.used,
                       tools:m.meta.tools, iterations:m.meta.iterations,
                       latency_ms:m.meta.latency_ms, model:m.meta.model,
                       receipt:m.meta.receipt};
@@ -106,16 +107,27 @@ const table = (heads, rows) => uiTable(heads, rows.map(rowCells), {empty: "nothi
 
 // Two figures over a thin bar in the chart ramp. Shared by the retrieval gate
 // (skip / retrieve) and the graph panel (quick / full); a and b are counts.
-// With no turns yet the figures read "—" over an empty bar.
-function splitFigures(aLabel, a, bLabel, b, ofText){
-  const tot = a + b;
-  const aPct = tot ? Math.round(a / tot * 100) : 0, bPct = tot ? 100 - aPct : 0;
+// With no turns yet the figures read "—" over an empty bar. The graph panel
+// passes a third count (delegated) and label: three figures, three segments
+// (quick chart-1, delegated chart-2, full chart-3), percentages over all.
+function splitFigures(aLabel, a, bLabel, b, ofText, cLabel, c){
+  const hasC = cLabel !== undefined;
+  const tot = a + b + (hasC ? c : 0);
+  let aPct = tot ? Math.round(a / tot * 100) : 0;
+  let bPct = 0, cPct = 0;
+  if (tot && hasC){
+    bPct = Math.round(b / tot * 100);
+    cPct = 100 - aPct - bPct;
+    if (cPct < 0){ bPct += cPct; cPct = 0; }  // rounding pushed the sum over
+  } else if (tot){
+    bPct = 100 - aPct;
+  }
   const fig = (label, pct) =>
     `<div><span class="stat-label">${label}</span><b class="gate-fig">${tot ? pct + "%" : "—"}</b></div>`;
-  return `<div class="gate-figs">${fig(aLabel, aPct)}${fig(bLabel, bPct)}${
+  return `<div class="gate-figs">${fig(aLabel, aPct)}${fig(bLabel, bPct)}${hasC ? fig(cLabel, cPct) : ""}${
       tot && ofText ? `<span class="gate-of">${ofText}</span>` : ""}</div>`
     + `<div class="thinbar">${tot
-      ? `<i style="flex:${aPct};background:var(--chart-1)"></i><i style="flex:${bPct};background:var(--chart-3)"></i>`
+      ? `<i style="flex:${aPct};background:var(--chart-1)"></i>${hasC ? `<i style="flex:${cPct};background:var(--chart-2)"></i>` : ""}<i style="flex:${bPct};background:var(--chart-3)"></i>`
       : ""}</div>`;
 }
 
@@ -143,7 +155,9 @@ function stagesRow(t, live){
   // graph chip first — the front door. A quick graph turn has NO gate stage
   // (memory retrieval never ran), so the gate chip is honest and disappears.
   const graph = (t.graph && t.graph.route)
-    ? uiBadge("graph · " + esc(t.graph.route), "ok") : "";
+    ? uiBadge("graph · " + esc(t.graph.route
+        + (t.graph.target && !["quick_reply", "full_agent"].includes(t.graph.target)
+           ? " · " + t.graph.target : "")), "ok") : "";
   const gate = (t.graph && t.graph.route === "quick") ? ""
     : uiBadge(`gate${t.gate?` · ${esc(t.gate.decision)}`:""}`, gateVariant);
   return `<div class="stages${live?"":" tele"}">`
@@ -329,6 +343,7 @@ const chatTurnCard = t => uiCard(`
     <div class="meta tele" style="margin:0 0 calc(var(--spacing) * 1.5)">${esc((t.gate&&t.gate.reason)||(t.graph&&t.graph.reason)||"")}</div>`:""}
   ${t.slot?`<div class="meta tele" style="margin:0 0 calc(var(--spacing) * 1.5)">Jev kept ${esc(String(t.slot.kept))} of ${esc(String(t.slot.total))} memories</div>`:""}
   ${nodesRow(t)}
+  ${agentsRow(t)}
   ${(t.tools||[]).length?`<div class="tele">${(t.tools||[]).map(toolRow).join("")}</div>`:""}
   <div class="r" style="margin-top:var(--space-2)">${renderMarkdown(t.reply)}</div>
   ${reportCard(t.report)}
@@ -352,9 +367,32 @@ const nodesRow = m => {
   }).join("") + `</div>`;
 };
 
+// One line per subagent this turn delegated to, from the rows the backend
+// shapes (done.agents live, meta.agents on reload): agent, the route it
+// answered, its path and its cost. state "error" draws bad; a live one
+// with no path yet draws live/running.
+const agentsRow = (t, live) => {
+  const rows = (t.agents || []).filter(a => a && a.agent);
+  if (!rows.length) return "";
+  return rows.map(a => {
+    const failed = a.state === "error" || a.error;
+    const path = a.path || [];
+    const variant = failed ? "bad" : live && !path.length ? "live" : "ok";
+    const bits = [];
+    if (a.route) bits.push(a.route);
+    if (path.length) bits.push(path.join(" \u2192 "));
+    const cost = a.cost || 0;
+    if (cost > 0) bits.push(money(cost));
+    if (failed) bits.push("failed");
+    else if (live && !path.length) bits.push("running");
+    return `<div class="meta${live?"":" tele"}" style="margin:0 0 calc(var(--spacing) * 1.5)">${uiBadge("agent \u00b7 " + esc(a.agent), variant)}${bits.length?` ${esc(bits.join(" \u00b7 "))}`:""}</div>`;
+  }).join("");
+};
+
 const streamingCard = m => uiCard(`
   ${stagesRow(m, true)}
   ${nodesRow(m)}
+  ${agentsRow(m, true)}
   ${m.gate&&m.gate.reason?`<div class="meta" style="margin:0 0 calc(var(--spacing) * 1.5)">${esc(m.gate.reason)}</div>`:""}
   ${(m.tools||[]).map(toolRow).join("")}
   ${reportCard(m.report)}
@@ -415,8 +453,32 @@ function applyStreamEvent(pending, ev){
   else if (ev.kind === "gate") pending.gate = {decision: ev.decision, reason: ev.reason};
   else if (ev.kind === "route")
     pending.graph = {route: ev.target === "quick_reply" ? "quick" : "full",
+                     target: ev.target,
                      reason: (pending.graph || {}).reason};
   else if (ev.kind === "triage") (pending.graph = pending.graph || {}).reason = ev.reason;
+  else if (ev.kind === "delegation")
+    (pending.agents = pending.agents || []).push(
+      {agent: ev.workflow, route: ev.target, reason: ev.reason, path: [], cost: 0});
+  else if (ev.kind === "worker_done" || ev.kind === "worker_error"){
+    const a = (pending.agents || []).find(x => x.agent === ev.agent);
+    if (a){
+      if (Array.isArray(ev.path)) a.path = ev.path;
+      if (ev.route || ev.target) a.route = ev.route || ev.target;
+      if (ev.reason) a.reason = ev.reason;
+      const c = typeof ev.cost_usd === "number" ? ev.cost_usd
+        : typeof ev.cost === "number" ? ev.cost : 0;
+      if (c > 0) a.cost = c;
+      if (ev.kind === "worker_error") a.state = "error";
+    }
+  } else if (ev.kind === "delegation_error"){
+    const a = (pending.agents || []).find(x => x.agent === ev.agent);
+    if (a) a.state = "error";
+  } else if (ev.kind === "cost" && ev.agent){
+    const a = (pending.agents || []).find(x => x.agent === ev.agent);
+    const c = typeof ev.cost_usd === "number" ? ev.cost_usd
+      : typeof ev.cost === "number" ? ev.cost : 0;
+    if (a && c > 0 && !a.cost) a.cost = c;
+  }
   else if (ev.kind === "text") pending.stream = (pending.stream || "") + (ev.delta || "");
   else if (ev.kind === "tool"){
     (pending.tools = pending.tools || []).push({

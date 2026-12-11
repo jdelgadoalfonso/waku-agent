@@ -3,9 +3,12 @@
 // step, no modules). Load order + rules: static/README.md.
 
 // --- Architecture: a calm live SVG that mirrors the whiteboard's structure
-// (Harness wraps the ephemeral run · Loop is a cycle · memory feeds up through
-// the gate · LLM Ops is a separate loop). Deliberately few arrows + lots of
-// air — the detail lives in each tab. Every node is live and clickable.
+// (Harness wraps the ephemeral run · Gateway feeds the triage front door,
+// which branches to quick_reply / delegate_agent / full_agent — the LOOP
+// group below, inside whose path alone the retrieval gate runs · memory
+// feeds up through the gate · LLM Ops is a separate loop). Deliberately
+// few arrows + lots of air — the detail lives in each tab. Every node is
+// live and clickable.
 // DO NOT rewrite this chart. The data-node/data-edge ids each box emits drive
 // the live animation via the STAGE map below — keep the two in sync.
 function archSVG(d){
@@ -30,13 +33,19 @@ function archSVG(d){
     <rect class="container" x="12" y="10" width="1020" height="638" rx="16"/>
     ${lbl(16,-2,"HARNESS — runs on your laptop · the turn inside is ephemeral")}
 
-    <!-- the turn: gateway → working memory → loop → reply -->
+    <!-- the turn: gateway → triage (classify) → working memory → loop → reply.
+         The quick_reply and delegate_agent branches off triage sit in the
+         left column below; only the full_agent branch (through working
+         memory into the LOOP group) ever reaches the retrieval gate. -->
     ${box(32,72,128,56,"Gateway","cli · voice · web","chat","","gateway")}
-    ${flow("M160 100 L192 100","","e-gw-wm")}
+    ${flow("M96 128 L96 148","","e-gw-triage")}
+    ${box(32,148,160,56,"Triage","classify · small model","graph","","triage")}
     ${box(192,72,144,56,"Working memory","assembled per turn","memory/overview","","wm")}
+    ${flow("M192 176 C222 176 232 158 232 128","","e-triage-wm")}
+    ${flowLbl(198,192,"full_agent")}
 
     <rect class="loopbox" x="370" y="56" width="168" height="166" rx="12"/>
-    ${lbl(384,48,"LOOP")}
+    ${lbl(384,48,"LOOP — full_agent (the loop as a node)")}
     ${box(384,72,140,50,"LLM agent","reason","loop","","llm")}
     ${box(384,152,140,52,"Tools","create_event…","tools","","tools")}
     ${flow("M448 122 L448 152")}${flow("M470 152 L470 122")}
@@ -54,11 +63,22 @@ function archSVG(d){
     <path class="flow dash" data-edge="e-reply-save" d="M650 136 C660 150 660 200 660 600 L430 600" marker-end="url(#arr)"/>
     ${flowLbl(668,214,"save chats",'start')}
 
-    <!-- retrieval gate feeding working memory (the hero) -->
+    <!-- triage branches: the classify step above routes here instead of the
+         loop. quick_reply is one small-model call (no working memory, no
+         gate); delegate_agent hands the turn to a worker subagent. Both
+         answer back out the same gateway as every other turn. -->
+    ${box(32,232,160,52,"quick_reply","small model only","graph","","quick_reply")}
+    ${box(32,312,160,52,"delegate_agent","worker subagent","graph","","delegate_agent")}
+    ${flow("M64 204 L64 232","dash","e-triage-quick")}
+    ${flow("M32 176 C22 176 20 186 20 200 L20 318 C20 336 24 338 32 338","dash","e-triage-delegate")}
+
+    <!-- retrieval gate feeding working memory (the hero) — inside the
+         full_agent path only: quick_reply never wakes it, and a delegated
+         worker retrieves (or not) on its own turn, not through this gate -->
     <path class="gate node" data-node="gate" onclick="location.hash='memory/overview'" d="M264 250 L340 296 L264 342 L188 296 Z"/>
     <text class="nt" x="264" y="292" text-anchor="middle" style="pointer-events:none">Retrieval gate</text>
     <text class="ns" x="264" y="310" text-anchor="middle" style="pointer-events:none">${s.gate_skips} skip · ${s.gate_retrieves} retrieve</text>
-    ${flow("M264 250 L264 128","dash","e-gate-wm")}${flowLbl(274,196,"only if needed")}
+    ${flow("M264 250 L264 128","dash","e-gate-wm")}${flowLbl(358,190,"only if needed","end")}${flowLbl(358,204,"full_agent path only","end")}
 
     <!-- MEMORY: grouped section with a direct link from the gate to each pillar -->
     ${lbl(40,404,"MEMORY — three pillars")}
@@ -129,7 +149,7 @@ function archEvalsLine(d){
 // this file). test_static_assets.py won't catch a mismatch here; the animation
 // just silently stops lighting a box.
 const STAGE = {
-  turn_start:    {nodes:["gateway","wm"],            edges:["e-gw-wm"],                 label:"message in"},
+  turn_start:    {nodes:["gateway","triage","wm"],   edges:["e-gw-triage","e-triage-wm"], label:"message in"},
   gate:          {nodes:["gate"],                    edges:["e-gate-wm"],               label:"retrieval gate"},
   llm:           {nodes:["llm"],                     edges:["e-wm-loop"],               label:"agent reasons"},
   tool:          {nodes:["tools"],                   edges:[],                          label:"tool runs"},

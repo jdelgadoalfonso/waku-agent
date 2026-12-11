@@ -91,7 +91,7 @@ let GRAPH_SHOWN = null;
 
 // --- the compact Overview panel: the harness auto-decides, this reflects it.
 function graphPanel(d){
-  const g = d.graph || {enabled: false, workflows: [], runs: [], stats: {quick: 0, full: 0}};
+  const g = d.graph || {enabled: false, workflows: [], runs: [], stats: {quick: 0, full: 0, delegated: 0}};
   // Overview is a STATUS surface — "what just happened" — while the Graph tab
   // is a reference one: "what shapes exist". So this shows the workflow that
   // most recently RAN, from the trace. Pinning it to workflows[0] meant Overview
@@ -103,12 +103,17 @@ function graphPanel(d){
   const last = (g.runs || [])[0];
   const wf = (g.workflows || []).find(w => w && w.name === showing)
              || (g.workflows || [])[0];
-  const tot = g.stats.quick + g.stats.full;
-  // The same figures-over-bar as the retrieval gate (render.js splitFigures).
-  const split = splitFigures("Quick", g.stats.quick, "Full", g.stats.full, `of ${tot} graph turns`)
+  // `delegated` is additive: an older cached payload has no such key,
+  // so read it as 0 rather than NaN-ing the split.
+  const delegated = g.stats.delegated || 0;
+  const tot = g.stats.quick + g.stats.full + delegated;
+  // The same figures-over-bar as the retrieval gate (render.js splitFigures),
+  // three ways: delegated turns went to a subagent, so they belong in the
+  // split — and in its denominator — beside quick and full.
+  const split = splitFigures("Quick", g.stats.quick, "Full", g.stats.full, `of ${tot} graph turns`, "Delegated", delegated)
     + `<div class="meta" style="margin:calc(var(--spacing) * 1.5) 0 var(--space-2)">${!tot
       ? "no graph turns yet — every message will route here once it's on"
-      : `${g.stats.quick} answered by the small model alone — the loop never woke`}</div>`;
+      : `${g.stats.quick} answered by the small model alone — the loop never woke · ${g.stats.full} ran the full loop${delegated ? ` · ${delegated} went to a subagent (delegate_agent) — a worker ran its own turn` : ""}`}</div>`;
   // The flag gates TRIAGE — the per-message door — and nothing else. `waku
   // gather` is a routine you start yourself and runs regardless, so the old
   // copy ("off = every turn runs the classic loop") was quietly false the

@@ -86,7 +86,8 @@ function render(){
   document.getElementById("n-gw").textContent = (D.chat_log||[]).length || "";
   document.getElementById("n-loop").textContent = D.stats.turns || "";
   document.getElementById("n-graph").textContent =
-    (D.graph && (D.graph.stats.quick + D.graph.stats.full)) || "";
+    (D.graph && (D.graph.stats.quick + D.graph.stats.full +
+                 (D.graph.stats.delegated || 0))) || "";
   document.getElementById("n-mem").textContent = (D.facts.length + D.episodes.length) || "";
   document.getElementById("n-tools").textContent = (D.calendar.length + D.outbox.length) || "";
   document.getElementById("n-db").textContent = (D.db && D.db.all_tables.length) || "";
