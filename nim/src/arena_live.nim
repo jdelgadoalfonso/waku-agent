@@ -280,6 +280,12 @@ proc makeLiveTurnJudge*(deps: ArenaDeps,
     %*{"text": textOf(resp.jget("content")),
       "in": usage.jget("in"), "out": usage.jget("out")}
 
+const skillGraphDraftReasoningMaxTokens* = 1024
+  ## S15 bounded reasoning budget for the draft (obs 850): thinking
+  ## allowed, capped far below the 8192 total so it cannot starve
+  ## the manifest text to empty. Same bound as generated llm nodes
+  ## (skillgen.skillLlmReasoningMaxTokens); pins lock both.
+
 const skillGraphDraftMaxTokens* = 8192
   ## Output ceiling for one drafted graph, the same ceiling a turn call
   ## has. It was 2000, and a reasoning model spent that whole budget on
@@ -318,15 +324,18 @@ proc makeLiveSkillGraphDraft*(deps: ArenaDeps,
     # A fresh tracer per call: a draft belongs to no turn (its `turn_id` is
     # empty in both rows), and one press of "Propose a graph" is one line.
     let notify = tracerEvent(newTracer(deps.home, provider, model))
-    # Reasoning off for the draft only: the model must emit manifest
-    # text, and a reasoning model can burn the whole output budget
-    # thinking (live smoke: out=8192, stop_reason=max_tokens, empty
-    # content). OpenRouter normalizes `reasoning.enabled` across
-    # providers; the OpenAI-wire payload builder forwards it, and
-    # other wires never see it (Anthropic thinking is off by default).
+    # Bounded reasoning for the draft (S15): the model must emit
+    # manifest text, and a reasoning model can burn the whole
+    # output budget thinking (live smoke: out=8192, stop_reason=
+    # max_tokens, empty content). A separate reasoning cap leaves
+    # the manifest its headroom while keeping the deliberation a
+    # multi-node draft benefits from. OpenRouter normalizes the
+    # unified `reasoning` object across providers; the OpenAI-wire
+    # payload builder forwards it, and other wires never see it
+    # (Anthropic thinking is off by default).
     let resp = meteredClient(client, "skill_graph", model, notify).create(
       %*{"model": model, "max_tokens": skillGraphDraftMaxTokens,
-         "reasoning": %*{"enabled": false},
+         "reasoning": %*{"max_tokens": skillGraphDraftReasoningMaxTokens},
          "messages": @[%*{"role": "user", "content": prompt}]})
     let usage = resp.jget("usage")
     %*{"text": textOf(resp.jget("content")),

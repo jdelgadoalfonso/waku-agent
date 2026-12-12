@@ -663,3 +663,44 @@ suite "S13a generated next edges":
     assert state["b1out1"].getStr() == "branch A step1"
     assert state["reply"].getStr() == "branch A step2"
     removeDir(dir)
+
+suite "S15 bounded reasoning in generated llm calls":
+
+  proc occurrences(haystack, needle: string): int =
+    var start = 0
+    while true:
+      let idx = haystack.find(needle, start)
+      if idx < 0:
+        break
+      inc result
+      start = idx + needle.len
+
+  test "generated llm nodes carry a bounded reasoning budget":
+    let graph = validateSkillGraph(%*{
+      "name": "bounded", "abi": 1, "nodes": [
+        {"name": "only", "kind": "llm", "inKeys": ["message"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Do it: {{message}}"}]})
+    let source = generateSkillNim(graph)
+    assert source.contains("\"reasoning\": {\"max_tokens\": 1024}")
+    assert not source.contains("\"enabled\": false")
+    assert source.contains("\"max_tokens\": 4096")
+
+  test "the router fallback choice stays reasoning-off":
+    let graph = validateSkillGraph(%*{
+      "name": "branch", "abi": 1, "nodes": [
+        {"name": "summarize", "kind": "llm", "inKeys": ["message"],
+         "outKey": "summary", "needs": ["llm"],
+         "prompt": "Summarize: {{message}}"},
+        {"name": "route", "kind": "router", "inKeys": ["summary"],
+         "needs": ["llm"],
+         "routes": [{"label": "long", "dst": "translate",
+                     "when": {"key": "summary", "op": "len_gt",
+                              "value": 120}},
+                    {"label": "short", "dst": "END"}]},
+        {"name": "translate", "kind": "llm", "inKeys": ["summary"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Translate: {{summary}}"}]})
+    let source = generateSkillNim(graph)
+    assert occurrences(source, "\"reasoning\": {\"max_tokens\": 1024}") == 2
+    assert occurrences(source, "\"enabled\": false") == 1

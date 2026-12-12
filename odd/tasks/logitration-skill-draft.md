@@ -156,6 +156,19 @@ message: `distilled` ("distilled from successful executions"),
 its model claim ("Drafting a graph…") since distillation asks no
 model. Presentation only: same payload keys, same approve flow.
 
+S15: Bounded reasoning budget for generated llm calls and the
+graph draft (obs 850 implemented). Reasoning is no longer turned
+fully off where the model must produce text: generated llm nodes
+(total cap unchanged at 4096) and the skill-graph draft (total
+unchanged at 8192) send `reasoning: {"max_tokens": 1024}` instead
+of `"enabled": false`, so thinking is allowed but capped well
+below the answer budget and cannot starve the reply to empty.
+The router fallback choice (32 tokens, mechanical classification)
+stays reasoning-off. Template version bumps (cache key folds it).
+Per-model live measurement (empty-text rate, quality vs the
+off baseline) remains a live follow-up on the user's models;
+the deterministic pins cover the emitted requests.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -175,6 +188,7 @@ T9: S10 consensus->manifest translation — arg-key capture + intersection (`ski
 T10: S11 propose wiring — trace harvest + body-section prompts (`skilldistill.nim`), `skillBodyOf`/`fnv1a64Hex` exported from `memory_live.nim`, distilled-first branch in `skillGraphPropose` (`dashboard.nim`), pins in `test_skilldistill.nim` + `test_dashboard.nim` — route: parent inline — commit: 06f1248
 T11: S12 subsequence alignment — pairwise-LCS candidates + support ranking + aligned fallback in `distilledManifestFor` (`skilldistill.nim`), pins in `test_skilldistill.nim` — route: parent inline — commit: 22f8686
 T12: S13a `next` edge infrastructure — `SkillNode.next` + adjacency/parse refusals (`skillgraph.nim`), manifest emission (`skillgen.nim`), decl parse + `buildPluginGraph` edges (`plugins.nim`), pins in `test_skillgraph.nim`/`test_skillgen.nim`/`test_plugin_graphs.nim` — route: parent inline — commit: 2580927
+T15: S15 bounded reasoning budget — `skillgen.nim` template (llm nodes, version bump), `arena_live.nim` draft request, pins in `test_skillgen.nim`/`test_arena_live.nim`/`test_skillcache.nim` — route: parent inline — commit: pending
 T14: S14 draft-source label — status message in `proposeSkillGraph` (`data/static/js/memory.js`), pin in `test_dashboard.nim` — route: parent inline — commit: 6a0b81b
 T13: S13b router induction — `ExecutionRecord.message` + harvest capture, token guards + `routerManifestFor` + precedence in `distilledManifestFor` (`skilldistill.nim`), pins in `test_skilldistill.nim` + `test_dashboard.nim` — route: parent inline — commit: 3628797
 
@@ -199,3 +213,4 @@ L16: T12 committed 2580927 (S13a). One shared edge model now lives in `skillgrap
 L17: T13 committed 3628797 (S13b). `ExecutionRecord.message` captured at harvest; `routerManifestFor` induces over the top-4 translatable exact clusters: route router first, branches renamed `b<N>_`/`b<N>out<K>` chained by `next` to `END`, guards induced as discriminating tokens (in >=half the branch's messages, absent from other selected branches; coverage desc, token asc; none -> unconditional route). `distilledManifestFor` serves the induced manifest only when `skillGraphProblems` is clean, else falls through to the single-cluster flow; one translatable cluster keeps S10/S11 behaviour. 6 pins in test_skilldistill + 1 dashboard pin (propose serves the router, zero model calls). Neighbor suites green (167 OK, worker-run); full `make nim-test` EXIT=0, 2491 OK / 0 FAILED (worker-run). RDD workspace assess: medium/under_budget, reviewDue=false. The distillation outline from L4/L5 is now fully built (attribution, harvest, consensus, alignment, translation, wiring, router induction); live falsification on the user's dashboard still pending.
 L18: User: "de las decisiones opcionales aparcadas diría que las que tienen sentido son todas excepto la de run_graph, para acotar recursividades y llamar a otro waku desde un waku hijo, al menos por ahora" — ruling recorded; asked for priority, user selected the UI draft_source label first (S14/T14). run_graph stays out of any worker/skill subset.
 L19: T14 committed 6a0b81b (S14). `proposeSkillGraph` composes the status message from `r.draft_source` (distilled/skeleton/model draft) and the pending text is now "Drafting a graph…" (distillation asks no model). Pin in test_dashboard reads memory.js (RED observed, then GREEN; `node --check` clean; test_dashboard EXIT=0). RDD workspace assess: medium/under_budget, reviewDue=false. No rebuild needed to see it from a checkout (staticDir serves disk); a bare binary embeds at build time. Remaining welcomed parked items, in no committed order: read-only loop-only tools into the worker subset (run_graph excluded by L18 ruling), bounded reasoning budget (obs 850). Live falsification still pending.
+L20: User selected the bounded reasoning budget from the parked items (ask_user_choice, after the L18 ruling that all parked items make sense except run_graph). Scoped as S15/T15: bounded `reasoning.max_tokens` on generation calls, router classification stays off, per-model live measurement deferred to the user's dashboard.

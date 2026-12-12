@@ -26,6 +26,11 @@ import std/json
 
 import ./skillgraph
 
+const skillLlmReasoningMaxTokens* = 1024
+  ## S15: per-call reasoning budget for generated llm nodes, well
+  ## below their 4096 total cap. The graph draft (arena_live) uses
+  ## the same bound; pins in test_skillgen/test_arena_live lock both.
+
 proc escapeNimString(s: string): string =
   ## Escape a string for embedding in Nim source as a string literal.
   result = "\""
@@ -92,17 +97,20 @@ proc genLlmNode(n: SkillNode, isLast: bool): string =
   for key in n.inKeys:
     result.add("    prompt = prompt.replace(\"{{" & key & "}}\", state{" &
       escapeNimString(key) & "}.getStr(\"\"))\n")
-  # Reasoning off in every generated llm call: a reasoning model can
-  # spend the whole output budget thinking and emit no text at all
-  # (live: plan-prep got no text from the model), and a compiled step
-  # node needs the manifest text, not a chain of thought. Raising the
-  # cap alone did not save the draft (8192 burned twice); the cap
-  # raise to 4096 here is headroom for legitimately long step output
-  # (a multi-section plan), free when the model stops at its natural
-  # end. The host forwards `reasoning` on the OpenAI wire; other
-  # wires ignore it.
+  # Bounded reasoning in every generated llm call (S15, obs 850):
+  # reasoning is allowed but capped at skillLlmReasoningMaxTokens
+  # of the 4096 total, so a reasoning model can think without
+  # spending the whole output budget and emitting no text at all
+  # (live: plan-prep got no text from the model). Turning reasoning
+  # fully off fixed the empty answers but degraded quality (live:
+  # short, shallow replies), and raising the cap alone did not save
+  # the draft (8192 burned twice) — bounding it separately is the
+  # middle path. The host forwards `reasoning` on the OpenAI wire;
+  # other wires ignore it. (The router fallback below stays off:
+  # one-label classification at 32 tokens is mechanical.)
   result.add("    let request = %*{\"model\": \"\", \"max_tokens\": 4096,\n")
-  result.add("                     \"reasoning\": {\"enabled\": false},\n")
+  result.add("                     \"reasoning\": {\"max_tokens\": " &
+    $skillLlmReasoningMaxTokens & "},\n")
   result.add("                     \"messages\": [%*{\"role\": \"user\", \"content\": prompt}]}\n")
   result.add("    let answer = readEnvelope(h.llmComplete(handle, ($request).cstring))\n")
   result.add("    if not answer{\"ok\"}.getBool(false):\n")
@@ -222,7 +230,7 @@ proc genRouterNode(n: SkillNode): string =
   result.add("      return errEnvelope(\"" & n.name &
     " fallback returned unknown route label '\" & label & \"'\")\n")
 
-const skillTemplateVersion* = 2
+const skillTemplateVersion* = 3
   ## Bump whenever the generated Nim template changes. The value lives
   ## beside the template it versions and is folded into the compile
   ## cache key (`skillCacheHash` in skillcache.nim), so a template

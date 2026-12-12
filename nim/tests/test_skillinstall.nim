@@ -72,11 +72,12 @@ suite "skill install":
     let state = pluginRunHeadless(home, "skillsum", "texto largo", "m", "",
       client)
     assert state["reply"].getStr() == "resumen"
-    # Generated llm calls carry reasoning off: a reasoning model can
-    # burn the node's whole budget thinking and emit no text. The
-    # 4096 ceiling is headroom for long step output (a full plan),
-    # not a target: non-reasoning calls stop at their natural end.
-    assert seenReq["reasoning"]["enabled"].getBool() == false
+    # Generated llm calls carry a bounded reasoning budget (S15):
+    # a reasoning model can think, but capped at 1024 of the 4096
+    # ceiling (headroom for long step output, not a target), so it
+    # cannot burn the node's whole budget and emit no text.
+    assert seenReq["reasoning"]["max_tokens"].getInt() == 1024
+    assert not seenReq["reasoning"].hasKey("enabled")
     assert seenReq["max_tokens"].getInt() == 4096
     assert state["usage"]["in"].getInt() == 4
     removeDir(home)
