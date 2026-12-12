@@ -3350,6 +3350,17 @@ suite "skill graph propose distillation (S11)":
     assert skillGraphProblems(graph).len == 0
     removeDir(root)
 
+  test "the propose UI labels the draft source (S14)":
+    let jsDir = normalizedPath(currentSourcePath().parentDir / ".." / ".." /
+      "data" / "static" / "js")
+    if not dirExists(jsDir):
+      skip()
+    let js = readFile(jsDir / "memory.js")
+    assert "draft_source" in js, "the UI never reads draft_source"
+    assert "distilled from successful executions" in js
+    assert "deterministic skeleton" in js
+    assert "model draft" in js
+
 suite "cold dashboard plugin registration":
 
   proc buildChainFixture(target: string) =

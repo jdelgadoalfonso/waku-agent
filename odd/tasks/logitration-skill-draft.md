@@ -149,6 +149,13 @@ LLM fallback decides). The induced manifest is served only when
 through to the single-cluster flow. One translatable cluster
 keeps the S10/S11 behaviour; aligned fallback unchanged.
 
+S14: The propose result names its draft source in the status
+message: `distilled` ("distilled from successful executions"),
+`skeleton` ("deterministic skeleton"), or the model path when
+`draft_source` is absent ("model draft"). The pending text drops
+its model claim ("Drafting a graph…") since distillation asks no
+model. Presentation only: same payload keys, same approve flow.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -168,6 +175,7 @@ T9: S10 consensus->manifest translation — arg-key capture + intersection (`ski
 T10: S11 propose wiring — trace harvest + body-section prompts (`skilldistill.nim`), `skillBodyOf`/`fnv1a64Hex` exported from `memory_live.nim`, distilled-first branch in `skillGraphPropose` (`dashboard.nim`), pins in `test_skilldistill.nim` + `test_dashboard.nim` — route: parent inline — commit: 06f1248
 T11: S12 subsequence alignment — pairwise-LCS candidates + support ranking + aligned fallback in `distilledManifestFor` (`skilldistill.nim`), pins in `test_skilldistill.nim` — route: parent inline — commit: 22f8686
 T12: S13a `next` edge infrastructure — `SkillNode.next` + adjacency/parse refusals (`skillgraph.nim`), manifest emission (`skillgen.nim`), decl parse + `buildPluginGraph` edges (`plugins.nim`), pins in `test_skillgraph.nim`/`test_skillgen.nim`/`test_plugin_graphs.nim` — route: parent inline — commit: 2580927
+T14: S14 draft-source label — status message in `proposeSkillGraph` (`data/static/js/memory.js`), pin in `test_dashboard.nim` — route: parent inline — commit: pending
 T13: S13b router induction — `ExecutionRecord.message` + harvest capture, token guards + `routerManifestFor` + precedence in `distilledManifestFor` (`skilldistill.nim`), pins in `test_skilldistill.nim` + `test_dashboard.nim` — route: parent inline — commit: 3628797
 
 ## Log
@@ -189,3 +197,4 @@ L14: T11 committed 22f8686 (S12). `alignedClusters` builds pairwise-LCS candidat
 L15: User: "vamos con la inducción del router" — the last deferred distillation item. Engine exploration found post-router decls are jump-only today (every existing router fixture uses single-node branches), so induction lands on explicit `next` edges (S13a/T12) shared by validator and engine, then token-guard induction (S13b/T13).
 L16: T12 committed 2580927 (S13a). One shared edge model now lives in `skillgraph.buildAdjacency` and `plugins.buildPluginGraph`: sequential chain before the first router, routes from a router, explicit `next` only after it (`END`/absent terminal). `SkillNode.next`/`PluginNodeDecl.next` parse with named refusals (router-next, non-string/empty, unknown target); `buildManifestJson` carries `next` into generated describes. Legacy manifests without `next` unchanged. Pins: 5 validator pins (multi-step branches validate, three refusals, branch-isolation dataflow) + 1 compiled-plugin engine pin (guarded branch runs its full 2-step chain, other branch never executes, 2 llm calls). Suites green: skillgraph/skillgen/plugin_graphs/skillinstall.
 L17: T13 committed 3628797 (S13b). `ExecutionRecord.message` captured at harvest; `routerManifestFor` induces over the top-4 translatable exact clusters: route router first, branches renamed `b<N>_`/`b<N>out<K>` chained by `next` to `END`, guards induced as discriminating tokens (in >=half the branch's messages, absent from other selected branches; coverage desc, token asc; none -> unconditional route). `distilledManifestFor` serves the induced manifest only when `skillGraphProblems` is clean, else falls through to the single-cluster flow; one translatable cluster keeps S10/S11 behaviour. 6 pins in test_skilldistill + 1 dashboard pin (propose serves the router, zero model calls). Neighbor suites green (167 OK, worker-run); full `make nim-test` EXIT=0, 2491 OK / 0 FAILED (worker-run). RDD workspace assess: medium/under_budget, reviewDue=false. The distillation outline from L4/L5 is now fully built (attribution, harvest, consensus, alignment, translation, wiring, router induction); live falsification on the user's dashboard still pending.
+L18: User: "de las decisiones opcionales aparcadas diría que las que tienen sentido son todas excepto la de run_graph, para acotar recursividades y llamar a otro waku desde un waku hijo, al menos por ahora" — ruling recorded; asked for priority, user selected the UI draft_source label first (S14/T14). run_graph stays out of any worker/skill subset.

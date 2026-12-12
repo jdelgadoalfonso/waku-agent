@@ -105,7 +105,7 @@ async function proposeSkillGraph(i){
   const ta = document.getElementById("sk-"+i);
   const slug = ta ? skillSlugFromPath(ta.dataset.path) : "";
   const st = skillGraphUi[i] || (skillGraphUi[i] = {});
-  st.pending = "Asking the model to draft a graph…";
+  st.pending = "Drafting a graph…";
   st.t0 = Date.now();
   st.msg = "";
   paintSkillGraphUi(i);
@@ -117,7 +117,12 @@ async function proposeSkillGraph(i){
   if (r.error){ st.msg = "Error: "+r.error; st.draft = null; paintSkillGraphUi(i); return; }
   skillGraphDrafts[i] = r.graph;
   st.draft = r.graph;
-  st.msg = "Draft ready — review it, then approve to compile and install.";
+  // S14: name where the draft came from. The distilled and skeleton
+  // paths say so in `draft_source`; the model path sends no key.
+  const source = r.draft_source === "distilled"
+    ? "distilled from successful executions"
+    : r.draft_source === "skeleton" ? "deterministic skeleton" : "model draft";
+  st.msg = "Draft ready (" + source + ") — review it, then approve to compile and install.";
   paintSkillGraphUi(i);
 }
 // A tasks mismatch is the one approve failure the human can repair inline:
