@@ -408,3 +408,122 @@ suite "skill distillation subsequence alignment (S12)":
     assert not ok
     assert problems.len >= 1
     assert "no consensus" in problems[0]
+
+suite "skill distillation router induction (S13b)":
+
+  proc rTool(name: string, args: JsonNode): JsonNode =
+    %*{"type": "tool", "tool": name, "ok": true, "args": args}
+
+  proc rRec(events: seq[JsonNode], msg: string): ExecutionRecord =
+    let (ok, r) = executionRecord("greeter", events, replied = true)
+    assert ok
+    result = r
+    result.message = msg
+
+  let catsRun = @[llmEv(), rTool("search_web", %*{"query": "x"}), llmEv()]
+  let dogsRun = @[llmEv(), rTool("fetch_url", %*{"url": "u"}), llmEv()]
+  let catMsgs = @["cats are fluffy", "tell me about cats"]
+  let dogMsgs = @["dogs bark loudly", "my dog barks"]
+
+  proc branchExecs(): seq[ExecutionRecord] =
+    @[rRec(catsRun, catMsgs[0]), rRec(catsRun, catMsgs[1]),
+      rRec(dogsRun, dogMsgs[0]), rRec(dogsRun, dogMsgs[1])]
+
+  test "two branches induce a router manifest with token guards":
+    let execs = branchExecs()
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 2
+    let (ok, manifest, problems) = routerManifestFor(clusters, execs,
+      prompts = @["Plan.", "Answer."])
+    assert ok, $problems
+    discard validateSkillGraph(manifest)
+    let nodes = manifest.jget("nodes")
+    assert nodes[0].jget("name").getStr() == "route"
+    assert nodes[0].jget("kind").getStr() == "router"
+    let routes = nodes[0].jget("routes")
+    assert routes.len == 2
+    # Vote tie -> signature ascending: fetch_url branch is b1.
+    assert routes[0].jget("label").getStr() == "b1"
+    assert routes[0].jget("dst").getStr() == "b1_llm1"
+    assert routes[0].jget("when") ==
+      %*{"key": "message", "op": "contains", "value": "bark"}
+    assert routes[1].jget("label").getStr() == "b2"
+    assert routes[1].jget("dst").getStr() == "b2_llm1"
+    assert routes[1].jget("when").jget("value").getStr() == "cats"
+    # Branch chains: renamed nodes/keys, next wired, END at branch ends.
+    assert nodes[1].jget("name").getStr() == "b1_llm1"
+    assert nodes[1].jget("next").getStr() == "b1_tool_fetch_url_2"
+    assert nodes[1].jget("outKey").getStr() == "b1out1"
+    assert nodes[2].jget("inKeys") == %*["b1out1"]
+    assert nodes[2].jget("args") == %*{"url": "{{b1out1}}"}
+    assert nodes[3].jget("next").getStr() == "END"
+    assert nodes[3].jget("outKey").getStr() == "reply"
+    assert "{{b1out2}}" in nodes[3].jget("prompt").getStr()
+    assert nodes[4].jget("name").getStr() == "b2_llm1"
+    assert nodes[4].jget("next").getStr() == "b2_tool_search_web_2"
+    assert nodes[6].jget("next").getStr() == "END"
+
+  test "a branch with no discriminating token gets an unconditional route":
+    let execs = @[
+      rRec(@[llmEv()], "same words here"), rRec(@[llmEv()], "same words here"),
+      rRec(catsRun, "same words here"), rRec(catsRun, "same words here")]
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 2
+    let (ok, manifest, problems) = routerManifestFor(clusters, execs)
+    assert ok, $problems
+    discard validateSkillGraph(manifest)
+    for route in manifest.jget("nodes")[0].jget("routes"):
+      assert not route.hasKey("when")
+
+  test "router induction needs at least two branches":
+    let execs = @[rRec(catsRun, catMsgs[0]), rRec(catsRun, catMsgs[1])]
+    let (ok, _, problems) = routerManifestFor(consensusClusters(execs), execs)
+    assert not ok
+    assert "at least 2" in problems[0]
+
+  test "induction is capped at the top 4 branches":
+    let tools = ["search_web", "fetch_url", "gmail_search", "gmail_read"]
+    let words = ["alpha", "bravo", "charlie", "delta", "echo"]
+    var execs: seq[ExecutionRecord] = @[]
+    for wi, w in words:
+      let run = if wi == 0: @[llmEv()]
+        else: @[llmEv(), rTool(tools[wi - 1], %*{"query": "x"}), llmEv()]
+      execs.add(rRec(run, "please " & w & " now"))
+      execs.add(rRec(run, w & " again please"))
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 5
+    let (ok, manifest, problems) = routerManifestFor(clusters, execs)
+    assert ok, $problems
+    assert manifest.jget("nodes")[0].jget("routes").len == 4
+    discard validateSkillGraph(manifest)
+
+  proc rTurn(msg: string, mid: seq[JsonNode]): seq[JsonNode] =
+    result = @[%*{"type": "turn_start", "turn_id": "t",
+      "user_message": msg, "skills": ["greeter@abc123"]}]
+    result.add(mid)
+    result.add(%*{"type": "turn_end", "reply": "done"})
+
+  test "distilledManifestFor induces the router from stamped turns":
+    var events: seq[JsonNode] = @[]
+    for m in catMsgs:
+      events.add(rTurn(m, catsRun))
+    for m in dogMsgs:
+      events.add(rTurn(m, dogsRun))
+    let (ok, manifest, problems) = distilledManifestFor(events,
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert ok, $problems
+    assert manifest.jget("nodes")[0].jget("kind").getStr() == "router"
+    discard validateSkillGraph(manifest)
+
+  test "one translatable cluster plus a loop-only one stays single-branch":
+    let loopRun = @[llmEv(), toolEv("self_inventory"), llmEv()]
+    var events: seq[JsonNode] = @[]
+    for m in catMsgs:
+      events.add(rTurn(m, catsRun))
+    for m in dogMsgs:
+      events.add(rTurn(m, loopRun))
+    let (ok, manifest, problems) = distilledManifestFor(events,
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert ok, $problems
+    assert manifest.jget("nodes")[0].jget("kind").getStr() != "router"
+    assert manifest.jget("nodes").len == 3

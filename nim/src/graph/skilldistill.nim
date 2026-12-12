@@ -62,6 +62,10 @@ type
     steps*: seq[StepDesc]
       ## Normalized (consecutive llm steps collapsed).
     signature*: string
+    message*: string
+      ## S13b: the turn's user message. The harvest sets it from
+      ## `turn_start`; direct records may set it too. "" when
+      ## unknown — token-guard induction then finds nothing.
 
   ConsensusCluster* = object
     skill*: string
@@ -460,6 +464,179 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
       dec j
     result[j + 1] = key
 
+proc messageWords(text: string): seq[string] =
+  ## Lowercase `[a-z0-9]{3,}` runs, deduplicated, like the skill
+  ## scorer's words — the guard-induction vocabulary (S13b).
+  var cur = ""
+  for c in text.toLower():
+    if c in {'a' .. 'z', '0' .. '9'}:
+      cur.add(c)
+    else:
+      if cur.len >= 3 and cur notin result:
+        result.add(cur)
+      cur = ""
+  if cur.len >= 3 and cur notin result:
+    result.add(cur)
+
+proc discriminatingToken(branchMsgs, otherMsgs: seq[string]): string =
+  ## S13b: the best guard token for one branch — present in at
+  ## least half of its messages, absent from every message of the
+  ## other selected branches. Ranked coverage desc, token asc.
+  ## "" when no word discriminates (the route then goes
+  ## unconditional and the router's LLM fallback decides).
+  if branchMsgs.len == 0:
+    return ""
+  var otherWords: seq[string] = @[]
+  for m in otherMsgs:
+    for w in messageWords(m):
+      if w notin otherWords:
+        otherWords.add(w)
+  var tokens: seq[string] = @[]
+  var counts: seq[int] = @[]
+  for m in branchMsgs:
+    for w in messageWords(m):
+      var idx = -1
+      for i, t in tokens:
+        if t == w:
+          idx = i
+          break
+      if idx < 0:
+        tokens.add(w)
+        counts.add(1)
+      else:
+        inc counts[idx]
+  for i in 1 ..< tokens.len:
+    let t = tokens[i]
+    let c = counts[i]
+    var j = i - 1
+    while j >= 0 and (counts[j] < c or
+        (counts[j] == c and tokens[j] > t)):
+      tokens[j + 1] = tokens[j]
+      counts[j + 1] = counts[j]
+      dec j
+    tokens[j + 1] = t
+    counts[j + 1] = c
+  for i, t in tokens:
+    if 2 * counts[i] < branchMsgs.len:
+      continue
+    if t notin otherWords:
+      return t
+  ""
+
+proc renamePlaceholders(s: string,
+    keyMap: seq[tuple[oldKey, newKey: string]]): string =
+  result = s
+  for (o, n) in keyMap:
+    result = result.replace("{{" & o & "}}", "{{" & n & "}}")
+
+proc renameArgs(node: JsonNode,
+    keyMap: seq[tuple[oldKey, newKey: string]]): JsonNode =
+  case node.kind
+  of JString:
+    result = %renamePlaceholders(node.getStr(), keyMap)
+  of JObject:
+    result = newJObject()
+    for k, v in node.pairs:
+      result[k] = renameArgs(v, keyMap)
+  of JArray:
+    result = newJArray()
+    for v in node:
+      result.add(renameArgs(v, keyMap))
+  else:
+    result = node
+
+proc branchKey(k, prefix: string): string =
+  if k in ["message", "mem_text", "reply"]:
+    k
+  else:
+    prefix & k
+
+proc routerManifestFor*(clusters: seq[ConsensusCluster],
+    executions: seq[ExecutionRecord], tasks: seq[string] = @[],
+    prompts: seq[string] = @[]):
+    tuple[ok: bool, manifest: JsonNode, problems: seq[string]] =
+  ## S13b: induce ONE multi-branch manifest from >=2 clusters that
+  ## each translate on their own: a `route` router first, then
+  ## every branch's nodes renamed (`b<N>_` names, `b<N>out<K>`
+  ## keys, `reply` preserved) and chained by explicit `next`
+  ## ending `END`. At most the top 4 clusters by vote become
+  ## branches. Route guards are induced tokens (see
+  ## `discriminatingToken`); a branch without one routes
+  ## unconditional. Callers gate the result on
+  ## `skillGraphProblems` before serving it.
+  if clusters.len < 2:
+    return (false, newJObject(), @["router induction needs at " &
+      "least 2 branches, got " & $clusters.len])
+  let branches = clusters[0 ..< min(4, clusters.len)]
+  var nodes: seq[JsonNode] = @[]
+  var routes: seq[JsonNode] = @[]
+  for bi, cluster in branches:
+    let prefix = "b" & $(bi + 1)
+    let (okT, bManifest, problems) = consensusToManifest(cluster,
+      tasks, prompts)
+    if not okT:
+      return (false, newJObject(), problems)
+    let bNodes = bManifest.jget("nodes")
+    var keyMap: seq[tuple[oldKey, newKey: string]] = @[]
+    for n in bNodes:
+      let okRaw = n.jget("outKey").getStr("")
+      if okRaw.len > 0 and okRaw != "reply":
+        keyMap.add((okRaw, prefix & okRaw))
+    var firstName = ""
+    for ni in 0 ..< bNodes.len:
+      let n = bNodes[ni]
+      let kind = n.jget("kind").getStr()
+      let newName = prefix & "_" & n.jget("name").getStr()
+      if ni == 0:
+        firstName = newName
+      var node = newJObject()
+      node["name"] = %newName
+      node["kind"] = %kind
+      var inKeys = newJArray()
+      for k in n.jget("inKeys"):
+        inKeys.add(%branchKey(k.getStr(), prefix))
+      node["inKeys"] = inKeys
+      let okRaw = n.jget("outKey").getStr("")
+      node["outKey"] = %branchKey(okRaw, prefix)
+      node["needs"] = n.jget("needs")
+      if kind == "llm":
+        node["prompt"] = %renamePlaceholders(
+          n.jget("prompt").getStr(), keyMap)
+      if kind == "tool":
+        node["tool"] = n.jget("tool")
+        node["args"] = renameArgs(n.jget("args"), keyMap)
+      node["next"] = if ni < bNodes.len - 1:
+        %(prefix & "_" & bNodes[ni + 1].jget("name").getStr())
+      else:
+        %"END"
+      nodes.add(node)
+    var branchMsgs: seq[string] = @[]
+    var otherMsgs: seq[string] = @[]
+    for ex in executions:
+      var inSelected = false
+      for bc in branches:
+        if bc.skill == ex.skill and bc.signature == ex.signature:
+          inSelected = true
+          break
+      if not inSelected:
+        continue
+      if ex.signature == cluster.signature and ex.skill == cluster.skill:
+        branchMsgs.add(ex.message)
+      else:
+        otherMsgs.add(ex.message)
+    let token = discriminatingToken(branchMsgs, otherMsgs)
+    var route = %*{"label": prefix, "dst": firstName}
+    if token.len > 0:
+      route["when"] = %*{"key": "message", "op": "contains",
+        "value": token}
+    routes.add(route)
+  var allNodes: seq[JsonNode] = @[%*{"name": "route", "kind": "router",
+    "inKeys": ["message"], "outKey": "", "needs": ["llm"],
+    "routes": routes}]
+  allNodes.add(nodes)
+  (true, %*{"name": branches[0].skill, "abi": skillAbiVersion,
+    "tasks": tasks, "nodes": allNodes}, @[])
+
 proc distilledManifestFor*(events: seq[JsonNode], stampName,
     manifestName, bodyHash: string, tasks: seq[string] = @[],
     prompts: seq[string] = @[]):
@@ -479,6 +656,7 @@ proc distilledManifestFor*(events: seq[JsonNode], stampName,
   let wantedStamp = stampName & "@" & bodyHash
   var executions: seq[ExecutionRecord] = @[]
   var current: seq[JsonNode] = @[]
+  var currentMessage = ""
   var attributed = false
   var inTurn = false
   for ev in events:
@@ -487,6 +665,7 @@ proc distilledManifestFor*(events: seq[JsonNode], stampName,
     let kind = ev.jget("type").getStr()
     if kind == "turn_start":
       current = @[]
+      currentMessage = ev.jget("user_message").getStr("")
       inTurn = true
       attributed = false
       let stamps = ev.jget("skills")
@@ -499,17 +678,34 @@ proc distilledManifestFor*(events: seq[JsonNode], stampName,
         let reply = ev.jget("reply")
         if attributed and reply.kind == JString and
             reply.getStr().strip().len > 0:
-          let (okRec, rec) = executionRecord(manifestName, current,
+          let (okRec, rec0) = executionRecord(manifestName, current,
             replied = true)
           if okRec:
+            var rec = rec0
+            rec.message = currentMessage
             executions.add(rec)
         inTurn = false
         current = @[]
         attributed = false
       elif kind != "text":
         current.add(ev)
+  # S13b first: >=2 translatable exact clusters are divergent
+  # branches of one procedure — induce the router over them
+  # instead of dropping every branch but the most voted. Only a
+  # validator-clean induced manifest is served; anything else
+  # falls through to the single-cluster flow below.
+  let exactClusters = consensusClusters(executions)
+  var translatable: seq[ConsensusCluster] = @[]
+  for c in exactClusters:
+    if consensusToManifest(c, tasks, prompts).ok:
+      translatable.add(c)
+  if translatable.len >= 2:
+    let (routerOk, routerManifest, _) = routerManifestFor(translatable,
+      executions, tasks, prompts)
+    if routerOk and skillGraphProblems(routerManifest).len == 0:
+      return (true, routerManifest, @[])
   var firstProblems: seq[string] = @[]
-  for cluster in consensusClusters(executions):
+  for cluster in exactClusters:
     let (okT, manifest, problems) = consensusToManifest(cluster,
       tasks, prompts)
     if okT:

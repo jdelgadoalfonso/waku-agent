@@ -3315,6 +3315,41 @@ suite "skill graph propose distillation (S11)":
     assert "Plan carefully." in graph["nodes"][2]["prompt"].getStr()
     removeDir(root)
 
+  proc writeRouterTraces(root, stamp: string) =
+    createDir(root / "traces")
+    var lines: seq[string] = @[]
+    for (msg, tool) in [("cats are great", "search_web"),
+        ("tell me about cats", "search_web"),
+        ("dogs bark loudly", "fetch_url"),
+        ("my dog barks", "fetch_url")]:
+      lines.add($(%*{"type": "turn_start", "turn_id": msg,
+        "user_message": msg, "skills": [stamp]}))
+      lines.add($(%*{"type": "llm", "iteration": 1}))
+      lines.add($(%*{"type": "tool", "tool": tool, "ok": true,
+        "args": {"query": "x"}}))
+      lines.add($(%*{"type": "llm", "iteration": 2}))
+      lines.add($(%*{"type": "turn_end", "reply": "done"}))
+    writeFile(root / "traces" / "2026-01-01.jsonl", lines.join("\n") & "\n")
+
+  test "propose serves an induced router manifest over both branches":
+    let root = skillHome("waku-dash-graphpropose-router")
+    writeRouterTraces(root, tidyStamp(root))
+    var d = testDeps(root, root / "static")
+    var calls = 0
+    d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
+      inc calls
+      %*{"text": tidyDraft, "in": 1, "out": 1}
+    let node = parseJson(handlePost(d, "/api/memory",
+      """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node.jget("draft_source").getStr() == "distilled"
+    assert calls == 0
+    let graph = parseJson(node["graph"].getStr())
+    assert graph["nodes"][0]["kind"].getStr() == "router"
+    assert graph["nodes"][0]["routes"].len == 2
+    assert skillGraphProblems(graph).len == 0
+    removeDir(root)
+
 suite "cold dashboard plugin registration":
 
   proc buildChainFixture(target: string) =
