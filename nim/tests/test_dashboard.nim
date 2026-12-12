@@ -32,6 +32,7 @@ import ../src/pricing
 import ../src/providers
 import ../src/receipt
 import ../src/trace
+import ../src/wire  # jget, for the propose-response pins below
 
 proc freshDir(name: string): string =
   result = getTempDir() / name
@@ -2913,43 +2914,55 @@ suite "T7a the graph draft and its prompt":
     assert node["graph"].getStr() == tidyDraft
     removeDir(root)
 
-  test "propose names the stop reason when the model answers empty":
+  test "propose falls back to the skeleton when the model answers empty":
+    # S4 (Logitration complete-pattern): an empty answer carries no
+    # facts, so the deterministic skeleton is the draft — never an
+    # error a readable skill cannot recover from.
     let root = skillHome("waku-dash-graphpropose-empty")
     var d = testDeps(root, root / "static")
     d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
       %*{"text": "", "in": 909, "out": 8192, "stop_reason": "max_tokens"}
     let node = parseJson(handlePost(d, "/api/memory",
       """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
-    assert not node["ok"].getBool()
-    assert "without a graph" in node["error"].getStr()
-    assert "max_tokens" in node["error"].getStr()
-    assert "8192" in node["error"].getStr()
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node.jget("draft_source").getStr() == "skeleton"
+    let graph = parseJson(node["graph"].getStr())
+    assert graph["name"].getStr() == "tidy"
+    assert "Tidy any text." in graph["nodes"][0]["prompt"].getStr()
+    assert "{{message}}" in graph["nodes"][0]["prompt"].getStr()
     removeDir(root)
 
-  test "propose carries the validator's refusal verbatim":
+  test "propose redrafts with validator reasons, then falls back to the skeleton":
     let root = skillHome("waku-dash-graphpropose-refused")
     var d = testDeps(root, root / "static")
+    var calls = 0
+    var prompts: seq[string] = @[]
     d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
+      inc calls
+      prompts.add(prompt)
       %*{"text": toolDraft, "in": 900, "out": 200}
     let node = parseJson(handlePost(d, "/api/memory",
       """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
-    assert not node["ok"].getBool()
-    assert node["error"].getStr() == validatorMessage(toolDraft)
-    assert "forbidden kind" in node["error"].getStr()
-    assert not node.hasKey("graph"),
-      "a refused draft must not travel as if it were valid"
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert calls == 3, "expected initial draft + 2 bounded redrafts, got " & $calls
+    assert "forbidden kind" in prompts[1],
+      "the validator reason never reached the redraft prompt"
+    assert node.jget("draft_source").getStr() == "skeleton"
+    let graph = parseJson(node["graph"].getStr())
+    assert graph["nodes"][0]["kind"].getStr() == "llm"
+    assert "{{message}}" in graph["nodes"][0]["prompt"].getStr()
     assert pluginFiles(root) == @["<no plugins folder>"]
     removeDir(root)
 
-  test "propose refuses a draft that is not JSON, without compiling":
+  test "propose falls back to the skeleton when the draft is never JSON":
     let root = skillHome("waku-dash-graphpropose-notjson")
     var d = testDeps(root, root / "static")
     d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
       %*{"text": "Sure! Here is your graph: sorry, no.", "in": 900, "out": 20}
     let node = parseJson(handlePost(d, "/api/memory",
       """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
-    assert not node["ok"].getBool()
-    assert "not JSON" in node["error"].getStr()
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node.jget("draft_source").getStr() == "skeleton"
     assert not dirExists(root / "skills-compiled")
     removeDir(root)
 
@@ -2995,6 +3008,68 @@ suite "T7a the graph draft and its prompt":
     assert seen == @["small-1", "test-model"], $seen
     removeDir(small)
     removeDir(bare)
+
+  test "propose overwrites invented name and tasks with the frontmatter facts":
+    # S1: name/abi/tasks are derived, never model-translated. The tidy
+    # fixture declares no tasks, so an invented tasks list is dropped.
+    let root = skillHome("waku-dash-graphpropose-inject")
+    var d = testDeps(root, root / "static")
+    d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
+      %*{"text": """{"name": "other", "abi": 1, "tasks": ["bogus"], "nodes": [
+        {"name": "tidy", "kind": "llm", "inKeys": ["message"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Tidy this text: {{message}}"}]}""", "in": 1, "out": 1}
+    let node = parseJson(handlePost(d, "/api/memory",
+      """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    let graph = parseJson(node["graph"].getStr())
+    assert graph["name"].getStr() == "tidy"
+    assert not graph.hasKey("tasks"),
+      "invented tasks survived injection on a skill that declares none"
+    removeDir(root)
+
+  test "propose accepts a corrected draft on the second attempt":
+    let root = skillHome("waku-dash-graphpropose-redraft")
+    var d = testDeps(root, root / "static")
+    var calls = 0
+    var prompts: seq[string] = @[]
+    d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
+      inc calls
+      prompts.add(prompt)
+      if calls == 1:
+        %*{"text": """{"name": "tidy", "abi": 1, "nodes": [
+          {"name": "tidy", "kind": "llm", "inKeys": ["message"],
+           "outKey": "question", "needs": ["llm"],
+           "prompt": "Tidy this text: {{message}}"}]}""", "in": 1, "out": 1}
+      else:
+        %*{"text": tidyDraft, "in": 1, "out": 1}
+    let node = parseJson(handlePost(d, "/api/memory",
+      """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert calls == 2, "expected one redraft, got " & $calls & " calls"
+    assert "question" in prompts[1],
+      "the dead-outKey reason never reached the redraft prompt"
+    assert node["graph"].getStr() == tidyDraft
+    removeDir(root)
+
+  test "the skeleton derives name and tasks from the frontmatter":
+    let doc = "---\nname: sluggy\ndescription: does things\n" &
+      "tasks: [research, brief]\n---\n\nDo the thing step by step.\n"
+    let m = skillSkeletonManifest("sluggy", doc)
+    assert m["name"].getStr() == "sluggy"
+    assert m["abi"].getInt() == 1
+    assert m["tasks"][0].getStr() == "research"
+    assert m["tasks"][1].getStr() == "brief"
+    assert m["nodes"][0]["outKey"].getStr() == "reply"
+    assert "Do the thing step by step." in m["nodes"][0]["prompt"].getStr()
+    assert "{{message}}" in m["nodes"][0]["prompt"].getStr()
+    discard validateSkillGraph(m)
+
+  test "the skeleton has no tasks key when the skill declares none":
+    let doc = "---\nname: tidy\ndescription: tidies text\n---\n\nTidy any text.\n"
+    let m = skillSkeletonManifest("tidy", doc)
+    assert not m.hasKey("tasks")
+    discard validateSkillGraph(m)
 
   test "approve never asks the model: the submitted JSON is the whole input":
     let root = skillHome("waku-dash-graphapprove-nomodel")

@@ -2118,11 +2118,89 @@ proc firstJsonObject*(text: string): string =
       discard
   text[openAt .. ^1]
 
+proc skillBodyOf(doc: string): string =
+  ## The SKILL.md body with the frontmatter block removed, or the whole
+  ## document when it carries none. The skeleton's prompt is built from
+  ## the body only: frontmatter is card data, not instructions.
+  if doc.startsWith("---\n"):
+    let close = doc.find("\n---\n", 4)
+    if close >= 0:
+      return doc[close + 5 .. ^1].strip()
+  doc.strip()
+
+proc derivedSkillName(slug, skillDoc: string): string =
+  ## The manifest name a draft must carry (S1): the frontmatter `name`,
+  ## or the folder slug when the skill declares none. Derived here,
+  ## never taken from the model's answer.
+  let n = frontmatterValue(frontmatterOf(skillDoc), "name")
+  if n.len > 0: n else: slug
+
+proc skillSkeletonManifest*(slug, skillDoc: string): JsonNode =
+  ## The deterministic fallback graph (S2): one llm node reading
+  ## `message`, writing `reply`, prompt built from the skill body plus
+  ## the user request. Name, abi and tasks come from the frontmatter
+  ## (S1) — this graph needs zero model calls and always validates for
+  ## a readable skill, so propose can fall back to it instead of
+  ## answering with an error when a draft cannot be salvaged (S4).
+  var promptText = skillBodyOf(skillDoc)
+  if promptText.len == 0:
+    promptText = frontmatterValue(frontmatterOf(skillDoc), "description")
+  if promptText.len == 0:
+    promptText = "Follow the skill instructions."
+  if "{{message}}" notin promptText:
+    promptText.add("\n\nUser request: {{message}}")
+  result = %*{"name": derivedSkillName(slug, skillDoc), "abi": 1, "nodes": [
+    {"name": "answer", "kind": "llm", "inKeys": ["message"],
+     "outKey": "reply", "needs": ["llm"], "prompt": promptText}]}
+  let parsed = skillTasks(frontmatterOf(skillDoc))
+  if parsed.ok and parsed.items.len > 0:
+    result["tasks"] = %parsed.items
+
+proc injectSkillFacts(graph: var JsonNode, name: string,
+                      tasks: seq[string]): bool =
+  ## Overwrite the derived facts (S1) on a parsed draft: `name`, `abi`
+  ## and `tasks` always come from the frontmatter, so a model that
+  ## invents tasks or renames the skill cannot smuggle either past
+  ## propose (approve's strict equality stays as the assert behind it).
+  ## Returns true when anything changed — the caller then re-serializes
+  ## instead of returning the model's verbatim slice.
+  if graph.jget("name").getStr() != name:
+    graph["name"] = %name
+    result = true
+  if graph.jget("abi").kind != JInt or graph.jget("abi").getInt() != 1:
+    graph["abi"] = %1
+    result = true
+  if tasks.len == 0:
+    if graph.hasKey("tasks"):
+      graph.delete("tasks")
+      result = true
+  else:
+    var current: seq[string] = @[]
+    let arr = graph.jget("tasks")
+    if arr.kind == JArray:
+      for item in items(arr):
+        current.add(item.getStr())
+    if current != tasks:
+      graph["tasks"] = %tasks
+      result = true
+
+proc skillRedraftPrompt(skillDoc: string, reasons: seq[string]): string =
+  ## The bounded-redraft prompt (S4): the original ask, the validator's
+  ## named reasons, and the skill again — the model fixes its own draft
+  ## against the reasons instead of the human re-pressing Propose and
+  ## hoping for a different roll.
+  result = skillGraphDraftPrompt & skillDoc &
+    "\n\nYour previous draft was refused by the validator. Fix these " &
+    "problems and answer with ONE JSON object and nothing else:\n"
+  for reason in reasons:
+    result.add("- " & reason & "\n")
+
 proc skillGraphPropose*(d: DashboardDeps, payload: JsonNode): JsonNode =
   ## S14a: draft a skill graph from `<home>/skills/<slug>/SKILL.md`.
-  ## The model writes the graph and `validateSkillGraph` — the same
-  ## boundary compilation runs — decides whether the draft is shown, so a
-  ## refused draft carries the validator's own sentence back to the human.
+  ## The model writes the graph and `skillGraphProblems` — the same
+  ## boundary compilation runs — decides whether the draft is shown;
+  ## its named reasons feed a bounded redraft (S4), and a draft that
+  ## still refuses falls back to the deterministic skeleton.
   ## Nothing here compiles or writes a plugin: the plugin comes from
   ## `skill_graph_approve` and the JSON a human submitted there.
   let slug = jsonStr(payload.jget("skill")).strip()
@@ -2143,41 +2221,59 @@ proc skillGraphPropose*(d: DashboardDeps, payload: JsonNode): JsonNode =
   # Read outside the call: a SKILL.md that cannot be read is not a model
   # failure, and it must not be reported as one.
   let skillDoc = readFile(doc)
-  var answer: JsonNode
+  # S4: skeleton first, model second. The deterministic skeleton is
+  # built before any model call, the draft's derived facts are
+  # overwritten from the frontmatter (S1), and validator reasons feed
+  # a bounded redraft (initial attempt + 2). A backend failure still
+  # errors honestly — that is not a draft problem — but an empty,
+  # unparseable or still-refused draft falls back to the skeleton
+  # instead of leaving the human with nothing to review.
+  let skeleton = skillSkeletonManifest(slug, skillDoc)
+  let derivedName = derivedSkillName(slug, skillDoc)
+  let parsedTasks = skillTasks(frontmatterOf(skillDoc))
+  let derivedTasks = if parsedTasks.ok: parsedTasks.items else: @[]
+  var promptText = skillGraphDraftPrompt & skillDoc
+  for attempt in 0 ..< 3:
+    var answer: JsonNode
+    try:
+      answer = d.skillGraphDraftFn(promptText, model)
+    except CatchableError as exc:
+      return %*{"ok": false, "error": "the graph draft failed: " &
+        errorText(exc)}
+    let draft = jsonStr(answer.jget("text"))
+    if draft.strip().len == 0:
+      break
+    # Models wrap the JSON in fences or prose despite instructions
+    # (live free-model drafts did): extract the first balanced
+    # {...} span (string-aware, so prose braces after the object do
+    # not poison the parse).
+    let objectText = firstJsonObject(draft)
+    var graph: JsonNode
+    try:
+      graph = parseJson(objectText)
+    except JsonParsingError as exc:
+      promptText = skillRedraftPrompt(skillDoc,
+        @["the draft is not JSON: " & exc.msg])
+      continue
+    let changed = injectSkillFacts(graph, derivedName, derivedTasks)
+    let problems = skillGraphProblems(graph)
+    if problems.len == 0:
+      # Unchanged drafts travel back as extracted — a verbatim slice
+      # of what the model wrote, never re-serialized: the human
+      # reviews that text, and `approve` compiles that text (its
+      # strict parse would die on the fence/prose wrapper the
+      # extraction removed). A draft whose derived facts had to be
+      # corrected travels re-serialized instead, saying so honestly.
+      return %*{"ok": true, "skill": slug,
+        "graph": (if changed: $graph else: objectText)}
+    promptText = skillRedraftPrompt(skillDoc, problems)
   try:
-    answer = d.skillGraphDraftFn(skillGraphDraftPrompt & skillDoc, model)
-  except CatchableError as exc:
-    return %*{"ok": false, "error": "the graph draft failed: " &
-      errorText(exc)}
-  let draft = jsonStr(answer.jget("text"))
-  if draft.strip().len == 0:
-    let stop = jsonStr(answer.jget("stop_reason"))
-    let why = if stop.len > 0:
-      " (stop_reason=" & stop & ", out=" & $answer.jget("out").getInt() &
-        ")"
-    else:
-      ""
-    return %*{"ok": false, "error": "the model answered without a graph" &
-      why}
-  var graph: JsonNode
-  # Models wrap the JSON in fences or prose despite instructions
-  # (live free-model drafts did): extract the first balanced
-  # {...} span (string-aware, so prose braces after the object do
-  # not poison the parse).
-  let objectText = firstJsonObject(draft)
-  try:
-    graph = parseJson(objectText)
-  except JsonParsingError as exc:
-    return %*{"ok": false, "error": "the draft is not JSON: " & exc.msg}
-  try:
-    discard validateSkillGraph(graph)
+    discard validateSkillGraph(skeleton)
   except SkillGraphError as exc:
-    return %*{"ok": false, "error": exc.msg}
-  # The object travels back as extracted — a verbatim slice of what
-  # the model wrote, never re-serialized: the human reviews that
-  # text, and `approve` compiles that text (its strict parse would
-  # die on the fence/prose wrapper the extraction removed).
-  %*{"ok": true, "skill": slug, "graph": objectText}
+    return %*{"ok": false, "error": "the deterministic skeleton for '" &
+      slug & "' does not validate: " & exc.msg}
+  %*{"ok": true, "skill": slug, "graph": $skeleton,
+    "draft_source": "skeleton"}
 
 proc skillGraphInstallFailure(message: string): JsonNode =
   ## The approve failure shape: the same keys a success carries, so the
