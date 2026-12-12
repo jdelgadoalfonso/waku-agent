@@ -45,6 +45,15 @@ instead of leaving a skill that answers nothing. With no client
 available to rehearse with, rehearsal is skipped (fail-open, logged),
 never faked.
 
+S8: Bounded loop instrumentation for later distillation. `turn_start`
+records `skills: ["name@bodyhash"]` for the prompt-loaded skills
+(top-2, same scorer as the prompt) — absent when none match or the
+seam is unwired, so the old record shape is preserved. Each loop
+`llm` span gains `prompt_hash`/`prompt_len` over the exact prompt
+material sent, a 1000-rune bounded `reply_excerpt` when the iteration
+produced text, and `tool_calls` names in order when it decided tool
+calls. No prompt bodies are recorded; excerpts are text blocks only.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -58,6 +67,7 @@ T3: S1/S2/S4 skeleton + inject + bounded redraft with skeleton fallback — `nim
 T4: S6 rehearsal at approve — `nim/src/dashboard.nim`, tests — route: parent inline — commit: 11f9389
 T5: Full `make nim-test` + docs (`docs/status.md` skills line if it goes false) — route: parent — commit: 413c6e8 (docs)
 T6: Distillation experiment — step signatures + consensus clustering core (`nim/src/graph/skilldistill.nim`, `nim/tests/test_skilldistill.nim`) and an offline report over `.waku/traces` — route: parent inline — commit: f4e6137
+T7: S8 bounded instrumentation — skill attribution stamp (`trace.nim`, `session.nim`, `app.nim`, `memory_live.nim`) + per-iteration llm capture (`loop.nim`) + tests — route: parent inline — commit: d73fa21
 
 ## Log
 
@@ -65,3 +75,5 @@ L1: User verbatim 2026-12-12: "ok, crea una rama específica para probar todo es
 L2: Scope from the problem-by-problem mapping (Engram obs 849 rev. 6): strong fits A2/A3/A4/A8/B3/B6, partial A1/B4/B10 via skeleton + deterministic-first routing. Explicitly out: Prolog engine, Logitration code/deps, fork/JS/hyphen/path fixes (already landed), bounded reasoning budget (obs 850, separate experiment).
 L3: T1+T2 worker slice committed 8131682 (semantic rules last + raise-first so existing error strings are unchanged; `skillTemplateVersion=1` in cache hash, golden `A61042460D75F987`; parent fixed `test_skillgen` fixtures outside the worker surface). T3 committed ee19c0b (skeleton/injection/redraft; propose error pins for empty/refused/not-JSON intentionally became skeleton-fallback pins). T4 committed 11f9389 (rehearsal at approve; nil client = logged skip). Docs: `docs/skill-compiler-design.md` propose/approve paragraphs rewritten to the new contract in the T5 docs slice.
 L4: Direction change (user): formal-logic corroboration dropped; learning from successful loop executions chosen. T6 experiment (f4e6137): offline consensus over real traces found `self-knowledge` fragments with consensus (`llm` x2 tool-free; `run_graph`/`self_inventory` tool signatures x4/x2/x2 tool-blocked), `weekly-brief` long procedures singletons under exact signatures, and step-free turns signing empty (now refused by the harvest filter). No loop instrumentation yet: attribution stamping and per-iteration capture are the next build decision, gated on whether tool steps ever enter the manifest kinds.
+L5: User: "si, vamos a implementar la instrumentación acotada primero" — T7 implements S8 only (stamps + bounded capture). Tool-kinds decision remains open and separate; capture records tool_call names and existing tool events already carry args/output, so no new value-level recording is added here.
+L6: T7 committed d73fa21. Suites green: test_trace, test_loop (capture pins: fingerprint/excerpt/tool_calls, 1000-rune bound, hash determinism), test_memory_live (stamp pin), test_session, test_dashboard, test_app. Live effect: from the next dashboard start on this branch, turn_start carries `skills` stamps on wired turns and loop llm spans carry the bounded capture fields; distillation can now attribute executions without read-side keyword recomputation.
