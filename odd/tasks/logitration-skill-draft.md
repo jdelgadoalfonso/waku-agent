@@ -56,10 +56,12 @@ T1: S3 validator semantic rules + `skillGraphProblems` — `nim/src/graph/skillg
 T2: S5 `skillTemplateVersion` folded into `skillCacheHash` — `nim/src/graph/skillgen.nim`, `nim/src/graph/skillcache.nim`, tests — route: worker (same unit as T1) — commit: 8131682
 T3: S1/S2/S4 skeleton + inject + bounded redraft with skeleton fallback — `nim/src/dashboard.nim`, tests in `nim/tests/test_dashboard.nim` — route: parent inline — commit: ee19c0b
 T4: S6 rehearsal at approve — `nim/src/dashboard.nim`, tests — route: parent inline — commit: 11f9389
-T5: Full `make nim-test` + docs (`docs/status.md` skills line if it goes false) — route: parent — commit: pending
+T5: Full `make nim-test` + docs (`docs/status.md` skills line if it goes false) — route: parent — commit: 413c6e8 (docs)
+T6: Distillation experiment — step signatures + consensus clustering core (`nim/src/graph/skilldistill.nim`, `nim/tests/test_skilldistill.nim`) and an offline report over `.waku/traces` — route: parent inline — commit: f4e6137
 
 ## Log
 
 L1: User verbatim 2026-12-12: "ok, crea una rama específica para probar todo esto e implementa las mejoras que hemos aprendido de logitration en nuestro sistema" — branch `feat/logitration-skill-draft` off main at 8eeab47.
 L2: Scope from the problem-by-problem mapping (Engram obs 849 rev. 6): strong fits A2/A3/A4/A8/B3/B6, partial A1/B4/B10 via skeleton + deterministic-first routing. Explicitly out: Prolog engine, Logitration code/deps, fork/JS/hyphen/path fixes (already landed), bounded reasoning budget (obs 850, separate experiment).
 L3: T1+T2 worker slice committed 8131682 (semantic rules last + raise-first so existing error strings are unchanged; `skillTemplateVersion=1` in cache hash, golden `A61042460D75F987`; parent fixed `test_skillgen` fixtures outside the worker surface). T3 committed ee19c0b (skeleton/injection/redraft; propose error pins for empty/refused/not-JSON intentionally became skeleton-fallback pins). T4 committed 11f9389 (rehearsal at approve; nil client = logged skip). Docs: `docs/skill-compiler-design.md` propose/approve paragraphs rewritten to the new contract in the T5 docs slice.
+L4: Direction change (user): formal-logic corroboration dropped; learning from successful loop executions chosen. T6 experiment (f4e6137): offline consensus over real traces found `self-knowledge` fragments with consensus (`llm` x2 tool-free; `run_graph`/`self_inventory` tool signatures x4/x2/x2 tool-blocked), `weekly-brief` long procedures singletons under exact signatures, and step-free turns signing empty (now refused by the harvest filter). No loop instrumentation yet: attribution stamping and per-iteration capture are the next build decision, gated on whether tool steps ever enter the manifest kinds.
