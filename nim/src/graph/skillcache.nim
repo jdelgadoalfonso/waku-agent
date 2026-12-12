@@ -1,9 +1,12 @@
 ## Skill compile cache (T4): content-hashed .so reuse.
 ##
 ## The cache key is a canonical form of the graph (object keys sorted
-## recursively), so two manifests that say the same thing share one
-## compiled .so. A cache hit never invokes the compiler: that is what
-## makes the second turn of a loop cheap.
+## recursively) with the generator template version folded in
+## (`skillTemplateVersion`, S5), so two manifests that say the same
+## thing share one compiled .so — until the template changes, when
+## every entry is stale by construction and recompiles. A cache hit
+## never invokes the compiler: that is what makes the second turn of
+## a loop cheap.
 ##
 ## Concurrency (S12, S13): two turns — often two different processes — can
 ## be compiling and installing the same skill at once, so no path here may
@@ -22,6 +25,7 @@ import std/strutils
 import std/times
 
 import ./skillcompile
+import ./skillgen  # skillTemplateVersion, folded into the cache key (S5)
 
 const maxCachedSkills* = 32
   ## S24 bound: how many compiled .so entries the cache keeps. Beyond this
@@ -108,9 +112,12 @@ proc skillName*(manifest: JsonNode): string =
   "skill"
 
 proc skillCacheHash*(manifest: JsonNode): string =
-  ## FNV-1a 64 of the canonical graph as 16 hex digits. The cache entry
-  ## and the per-compile work directory both carry it.
-  fnv1a64(canonicalGraphJson(manifest)).toHex(16)
+  ## FNV-1a 64 of the canonical graph with the template version folded
+  ## in, as 16 hex digits. The cache entry and the per-compile work
+  ## directory both carry it. Bumping `skillTemplateVersion` changes
+  ## every hash, so no .so from an older template is ever served (S5).
+  fnv1a64(canonicalGraphJson(manifest) & "\ntemplate:" &
+    $skillTemplateVersion).toHex(16)
 
 proc skillCachePath*(home: string, manifest: JsonNode): string =
   ## `<home>/skills-compiled/<name>-<hash>.so`.

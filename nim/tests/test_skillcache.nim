@@ -24,6 +24,7 @@ import std/times
 import std/unittest
 
 import ../src/graph/skillcache
+import ../src/graph/skillgen
 import ../src/graph/skillinstall
 
 proc manifest(): JsonNode =
@@ -32,7 +33,7 @@ proc manifest(): JsonNode =
     "abi": 1,
     "nodes": [
       {"name": "summarize", "kind": "llm", "inKeys": ["message"],
-       "outKey": "summary", "needs": ["llm"],
+       "outKey": "reply", "needs": ["llm"],
        "prompt": "Summarize: {{message}}"}
     ]
   }
@@ -117,6 +118,15 @@ suite "skill compile cache":
     assert skillCachePath("/tmp/home", manifest()) !=
       skillCachePath("/tmp/home", other)
 
+  test "cache hash folds in the skill template version":
+    # Golden pin: FNV-1a 64 of the canonical manifest with
+    # "\ntemplate:1" (skillTemplateVersion) folded into the hashed
+    # material. Changing this string means the hash material changed —
+    # a template version bump changes it on purpose, so no stale .so
+    # is ever served for a new template.
+    check skillTemplateVersion == 1
+    check skillCacheHash(manifest()) == "A61042460D75F987"
+
   test "cache path lives under home/skills-compiled and ends in .so":
     let path = skillCachePath("/tmp/home", manifest())
     assert path.startsWith("/tmp/home" / "skills-compiled")
@@ -161,7 +171,7 @@ suite "skill compile cache":
     let first = compileOrLoadSkill(manifest(), home, work)
     assert first.ok and first.recentlyCompiled
     let reordered = parseJson("""{"abi":1,"nodes":[{"needs":["llm"],
-      "outKey":"summary","inKeys":["message"],"kind":"llm","name":"summarize",
+      "outKey":"reply","inKeys":["message"],"kind":"llm","name":"summarize",
       "prompt":"Summarize: {{message}}"}],"name":"cachefx"}""")
     let second = compileOrLoadSkill(reordered, home, work,
       nimExe = failingCompiler(home))

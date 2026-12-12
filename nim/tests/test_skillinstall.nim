@@ -37,7 +37,7 @@ proc manifest(promptText = "Summarize: {{message}}"): JsonNode =
     "abi": 1,
     "nodes": [
       {"name": "summarize", "kind": "llm", "inKeys": ["message"],
-       "outKey": "summary", "needs": ["llm"], "prompt": promptText}
+       "outKey": "reply", "needs": ["llm"], "prompt": promptText}
     ]
   }
 

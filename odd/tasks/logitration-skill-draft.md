@@ -1,0 +1,64 @@
+# Logitration skill draft — skeleton, fact validator, rehearsal
+
+Feature: apply the Logitration ideas verified 2026-12-12 (translator/validator
+separation, who-provides derivation, bounded redraft, rehearsal-before-load)
+to skill → graph generation and Nim code generation. Idea-only transfer:
+no Logitration code, no dependency (upstream is BSL 1.1), no Prolog engine.
+
+## Specs
+
+S1: Deterministic skeleton first. `name`, `abi` and `tasks` are derived
+from the SKILL.md frontmatter and injected into every draft — never asked
+of, or trusted from, the model. A skill without `tasks:` drafts with no
+tasks key; absent in both is equal, never an error.
+
+S2: The skeleton is a runnable fallback graph: one `llm` node reading
+`message`, writing `reply`, `needs ["llm"]`, prompt built from the skill
+body plus the `{{message}}` placeholder, so a skill with no tasks and
+prose steps still drafts a valid graph with zero model calls.
+
+S3: Closed-vocab semantic validation with named reasons. The validator
+refuses, with a reason naming the node and the offending fact: (a) a
+graph where no llm node reads `message`; (b) an `outKey` that is neither
+`reply` nor read by a later node; (c) a prompt placeholder not in the
+node's `inKeys` (existing S9 rule, kept). `skillGraphProblems` returns
+every applicable semantic reason, not only the first.
+
+S4: Bounded redraft loop in propose. The draft model may refine the
+skeleton, but its `name`/`abi`/`tasks` are overwritten from the
+frontmatter before validation; validator reasons are fed back for at
+most 2 further attempts; if the model text still does not validate (or
+is empty/not JSON), propose returns the deterministic skeleton as the
+draft instead of an error, so "no graph" cannot happen for a readable
+skill. A missing/unreadable SKILL.md still errors before any model call.
+
+S5: The compile cache key includes the generator template version.
+`skillTemplateVersion` lives beside the template in `skillgen.nim` and
+is folded into `skillCacheHash`, so a template change can never serve a
+stale .so for the same manifest.
+
+S6: Rehearsal before an approved skill counts as installed. After
+install, the compiled plugin runs headless once on a fixed sample
+message through `pluginRunHeadless`; an empty reply or a run error
+refuses the approve (installed file removed, failure shape returned)
+instead of leaving a skill that answers nothing. With no client
+available to rehearse with, rehearsal is skipped (fail-open, logged),
+never faked.
+
+S7: Existing contracts hold: approve still compiles exactly the JSON
+the human submitted (strict tasks equality stays as an assert,
+order-insensitive set compare), propose still never compiles, and all
+existing dashboard/skill suites keep their response shapes.
+
+## Tasks
+
+T1: S3 validator semantic rules + `skillGraphProblems` — `nim/src/graph/skillgraph.nim`, tests in `nim/tests/test_skillgraph.nim` (or the suite that owns validation pins) — route: worker — commit: pending
+T2: S5 `skillTemplateVersion` folded into `skillCacheHash` — `nim/src/graph/skillgen.nim`, `nim/src/graph/skillcache.nim`, tests — route: worker (same unit as T1) — commit: pending
+T3: S1/S2/S4 skeleton + inject + bounded redraft with skeleton fallback — `nim/src/dashboard.nim`, tests in `nim/tests/test_dashboard.nim` — route: parent inline — commit: pending
+T4: S6 rehearsal at approve — `nim/src/dashboard.nim`, tests — route: parent inline — commit: pending
+T5: Full `make nim-test` + docs (`docs/status.md` skills line if it goes false) — route: parent — commit: pending
+
+## Log
+
+L1: User verbatim 2026-12-12: "ok, crea una rama específica para probar todo esto e implementa las mejoras que hemos aprendido de logitration en nuestro sistema" — branch `feat/logitration-skill-draft` off main at 8eeab47.
+L2: Scope from the problem-by-problem mapping (Engram obs 849 rev. 6): strong fits A2/A3/A4/A8/B3/B6, partial A1/B4/B10 via skeleton + deterministic-first routing. Explicitly out: Prolog engine, Logitration code/deps, fork/JS/hyphen/path fixes (already landed), bounded reasoning budget (obs 850, separate experiment).

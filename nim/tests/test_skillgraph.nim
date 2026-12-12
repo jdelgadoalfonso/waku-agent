@@ -11,13 +11,14 @@ import std/unittest
 import ../src/graph/skillgraph
 
 proc validGraph(): JsonNode =
-  ## Minimal valid skill graph: one llm node.
+  ## Minimal valid skill graph: one llm node. Its outKey is `reply`: a
+  ## lone llm node's other outKeys are read by nobody (S3, below).
   %*{
     "name": "summarize",
     "abi": 1,
     "nodes": [
       {"name": "summarize", "kind": "llm", "inKeys": ["message"],
-       "outKey": "summary", "needs": ["llm"],
+       "outKey": "reply", "needs": ["llm"],
        "prompt": "Summarize: {{message}}"}
     ]
   }
@@ -252,7 +253,7 @@ suite "skill graph validator":
       "abi": 1,
       "nodes": [
         {"name": "summarize", "kind": "llm", "inKeys": ["message"],
-         "outKey": "reply", "needs": ["llm"], "prompt": "x"},
+         "outKey": "reply", "needs": ["llm"], "prompt": "Summarize: {{message}}"},
         {"name": "route", "kind": "router", "inKeys": ["reply"],
          "needs": ["llm"],
          "routes": [{"label": "done", "dst": "END"}]}
@@ -270,7 +271,7 @@ suite "skill graph validator":
       "abi": 1,
       "nodes": [
         {"name": "summarize", "kind": "llm", "inKeys": ["message"],
-         "outKey": "reply", "needs": ["llm"], "prompt": "x"},
+         "outKey": "reply", "needs": ["llm"], "prompt": "Summarize: {{message}}"},
         {"name": "route", "kind": "router", "inKeys": ["reply"],
          "needs": ["llm"],
          "routes": [
@@ -297,7 +298,7 @@ suite "skill graph validator":
       "abi": 1,
       "nodes": [
         {"name": "a", "kind": "llm", "inKeys": ["message"],
-         "outKey": "reply", "needs": ["llm"], "prompt": "x"},
+         "outKey": "reply", "needs": ["llm"], "prompt": "a: {{message}}"},
         {"name": "route", "kind": "router", "inKeys": ["reply"],
          "needs": ["llm"],
          "routes": [
@@ -471,7 +472,7 @@ suite "skill graph validator":
       "nodes": [
         {"name": "summarize", "kind": "llm",
          "inKeys": ["message", "mem_text"],
-         "outKey": "summary", "needs": ["llm"],
+         "outKey": "reply", "needs": ["llm"],
          "prompt": "Memory: {{mem_text}} Message: {{message}}"}
       ]
     }
@@ -643,7 +644,7 @@ suite "skill graph validator":
          "outKey": "summary", "needs": ["llm"],
          "prompt": "Summarize: {{message}}"},
         {"name": "translate", "kind": "llm", "inKeys": ["summary"],
-         "outKey": "french", "needs": ["llm"],
+         "outKey": "reply", "needs": ["llm"],
          "prompt": "Translate: {{summary}}"}
       ]
     }
@@ -669,3 +670,112 @@ suite "skill graph validator":
     let g = validateSkillGraph(graph)
     assert g.nodes[^1].kind == "router"
     assert g.nodes[0].outKey == "reply"
+
+  # ---- Semantic rules (S3): closed-vocab reasons, checked last. ----
+  #
+  # Structure and data flow above are not enough: a graph can be well
+  # shaped yet useless — every llm prompt ignoring the user's message,
+  # or a node writing a key nobody reads. These two rules refuse those
+  # graphs with a reason naming the rule and the offending fact (the
+  # node and its key), and `skillGraphProblems` collects every reason.
+
+  test "rejects a graph where no llm prompt reads message":
+    # `mem_text` is a declared inKey and produces no other complaint:
+    # only the message rule can refuse this graph.
+    let graph = %*{
+      "name": "memo-only",
+      "abi": 1,
+      "nodes": [
+        {"name": "answer", "kind": "llm", "inKeys": ["mem_text"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Memory: {{mem_text}}"}
+      ]
+    }
+    var msg = ""
+    try:
+      discard validateSkillGraph(graph)
+    except SkillGraphError as e:
+      msg = e.msg
+    check msg.len > 0
+    check msg.contains("message")   # names the rule and the missing read
+
+  test "rejects an outKey that is neither reply nor read by any other node":
+    let graph = %*{
+      "name": "dead-key",
+      "abi": 1,
+      "nodes": [
+        {"name": "answer", "kind": "llm", "inKeys": ["message"],
+         "outKey": "question", "needs": ["llm"],
+         "prompt": "Ask: {{message}}"}
+      ]
+    }
+    var msg = ""
+    try:
+      discard validateSkillGraph(graph)
+    except SkillGraphError as e:
+      msg = e.msg
+    check msg.len > 0
+    check msg.contains("'answer'")    # names the node
+    check msg.contains("'question'")  # names the dead key
+
+  test "accepts an outKey read by a later node":
+    let graph = %*{
+      "name": "chain-semantic",
+      "abi": 1,
+      "nodes": [
+        {"name": "summarize", "kind": "llm", "inKeys": ["message"],
+         "outKey": "summary", "needs": ["llm"],
+         "prompt": "Summarize: {{message}}"},
+        {"name": "translate", "kind": "llm", "inKeys": ["summary"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Translate: {{summary}}"}
+      ]
+    }
+    let g = validateSkillGraph(graph)
+    assert g.nodes[0].outKey == "summary"
+    assert g.nodes[1].outKey == "reply"
+
+  test "accepts outKey reply on a single llm node":
+    let graph = %*{
+      "name": "direct",
+      "abi": 1,
+      "nodes": [
+        {"name": "answer", "kind": "llm", "inKeys": ["message"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Answer: {{message}}"}
+      ]
+    }
+    let g = validateSkillGraph(graph)
+    assert g.nodes[0].outKey == "reply"
+
+  test "skillGraphProblems returns every semantic reason, not only the first":
+    # Violates both semantic rules at once: no prompt reads `message`
+    # and `question` is written but read by nobody. The collector must
+    # name both — a redraft loop fed only the first reason would fix
+    # one and re-ask blind to the other.
+    let graph = %*{
+      "name": "both-wrong",
+      "abi": 1,
+      "nodes": [
+        {"name": "answer", "kind": "llm", "inKeys": ["mem_text"],
+         "outKey": "question", "needs": ["llm"],
+         "prompt": "Memory: {{mem_text}}"}
+      ]
+    }
+    let problems = skillGraphProblems(graph)
+    check problems.len == 2
+    check problems.join("\n").contains("message")
+    check problems.join("\n").contains("'question'")
+    check problems.join("\n").contains("'answer'")
+
+  test "skillGraphProblems returns no reasons for a valid graph":
+    check skillGraphProblems(validGraph()).len == 0
+
+  test "skillGraphProblems returns exactly one reason for a structural failure":
+    # Structural/existing validation still reports first-failure-only:
+    # one reason, the validator's own message, never a semantic list.
+    let graph = validGraph()
+    graph["nodes"][0]["kind"] = %"tool"
+    let problems = skillGraphProblems(graph)
+    check problems.len == 1
+    check problems[0].contains("tool")

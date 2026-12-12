@@ -19,6 +19,11 @@
 ##   `pluginRunHeadless` answers with (S18). A graph that can never answer
 ##   would compile, install and then fall back to text on every turn; it is
 ##   refused here instead.
+## - Semantic (S3): some llm prompt must read `message`, and every
+##   non-empty `outKey` is `reply` or read by another node — a well-shaped
+##   graph that ignores the user's message, or writes a key nobody reads,
+##   is still useless. Refused last, with the node and key named; see
+##   `skillGraphProblems`, which collects every semantic reason.
 ## - Card tags: the optional top-level `tasks` is an array of non-empty
 ##   strings (S1/S2) — the routing tags the skill's agent card carries, read
 ##   from SKILL.md frontmatter. Absent is no tasks, never an error, so a
@@ -314,9 +319,37 @@ proc checkDag(nodes: seq[SkillNode]) =
       raise newException(SkillGraphError,
         "skill graph node '" & n.name & "' is unreachable from the first node")
 
-proc validateSkillGraph*(manifest: JsonNode): SkillGraph =
-  ## Validate a skill graph manifest. Raises SkillGraphError on any
-  ## violation. Returns the parsed graph on success.
+proc semanticProblems(nodes: seq[SkillNode]): seq[string] =
+  ## S3: the closed-vocab semantic rules, checked only once the graph
+  ## is structurally sound. Every applicable reason is collected, in a
+  ## fixed order — the message rule first, then dead outKeys in
+  ## declaration order — so a caller feeding the reasons back (a
+  ## bounded redraft) sees all of them at once, not one per round.
+  var readsMessage = false
+  for n in nodes:
+    if n.kind == "llm" and "message" in promptPlaceholders(n.prompt):
+      readsMessage = true
+  if not readsMessage:
+    result.add("skill graph must read 'message': no llm node prompt " &
+      "contains {{message}}")
+  for i, n in nodes:
+    if n.outKey.len == 0 or n.outKey == "reply":
+      continue
+    var read = false
+    for j, other in nodes:
+      if j != i and n.outKey in other.inKeys:
+        read = true
+    if not read:
+      result.add("skill graph node '" & n.name & "': outKey '" & n.outKey &
+        "' is neither 'reply' nor read by any other node")
+
+proc parseCheckedGraph(manifest: JsonNode): SkillGraph =
+  ## Parse a manifest and run every structural/existing check (shape,
+  ## DAG, data flow, answerability). Raises SkillGraphError with the
+  ## first violation. The semantic rules (S3) are deliberately not
+  ## here: `skillGraphProblems` needs the parsed graph back even when
+  ## a semantic reason applies, and `validateSkillGraph` layers the
+  ## semantic raise-first on top of this.
   if manifest.kind != JObject:
     raise newException(SkillGraphError, "skill graph manifest must be a JSON object")
 
@@ -395,3 +428,27 @@ proc validateSkillGraph*(manifest: JsonNode): SkillGraph =
   checkCanAnswer(nodes)
 
   result = SkillGraph(name: name.getStr(), tasks: tasks, nodes: nodes)
+
+proc validateSkillGraph*(manifest: JsonNode): SkillGraph =
+  ## Validate a skill graph manifest. Raises SkillGraphError on any
+  ## violation. Returns the parsed graph on success. The semantic
+  ## rules (S3) run last and raise only their first reason, so every
+  ## pre-existing error string is unchanged for graphs that already
+  ## failed — callers that want all of them use `skillGraphProblems`.
+  let graph = parseCheckedGraph(manifest)
+  let problems = semanticProblems(graph.nodes)
+  if problems.len > 0:
+    raise newException(SkillGraphError, problems[0])
+  result = graph
+
+proc skillGraphProblems*(manifest: JsonNode): seq[string] =
+  ## Every reason `validateSkillGraph` would refuse this manifest, as
+  ## named strings: @[] when it validates. A structural/existing
+  ## failure reports that single error (the validator raises only the
+  ## first); a structurally sound graph reports ALL semantic reasons
+  ## (S3) — feeding a redraft needs the whole list, not one per round.
+  try:
+    let graph = parseCheckedGraph(manifest)
+    return semanticProblems(graph.nodes)
+  except SkillGraphError as e:
+    return @[e.msg]

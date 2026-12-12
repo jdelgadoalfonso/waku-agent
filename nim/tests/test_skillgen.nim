@@ -27,7 +27,7 @@ proc validGraph(): SkillGraph =
     "abi": 1,
     "nodes": [
       {"name": "summarize", "kind": "llm", "inKeys": ["message"],
-       "outKey": "summary", "needs": ["llm"],
+       "outKey": "reply", "needs": ["llm"],
        "prompt": "Summarize: {{message}}"}
     ]
   })
@@ -81,7 +81,7 @@ suite "skill Nim generator":
     let source = generateSkillNim(validGraph())
     assert source.contains("llmComplete")
     assert source.contains("{{message}}")
-    assert source.contains("summary")
+    assert source.contains("\"reply\"")
 
   test "generates router node with route labels":
     let graph = validateSkillGraph(%*{
@@ -89,7 +89,7 @@ suite "skill Nim generator":
       "abi": 1,
       "nodes": [
         {"name": "summarize", "kind": "llm", "inKeys": ["message"],
-         "outKey": "summary", "needs": ["llm"], "prompt": "x"},
+         "outKey": "summary", "needs": ["llm"], "prompt": "Summarize: {{message}}"},
         {"name": "route", "kind": "router", "inKeys": ["summary"],
          "needs": ["llm"],
          "routes": [{"label": "long", "dst": "translate",
@@ -111,7 +111,7 @@ suite "skill Nim generator":
       "abi": 1,
       "nodes": [
         {"name": "a", "kind": "llm", "inKeys": ["message"],
-         "outKey": "reply", "needs": ["llm"], "prompt": "x"},
+         "outKey": "reply", "needs": ["llm"], "prompt": "A: {{message}}"},
         {"name": "route", "kind": "router", "inKeys": ["reply"],
          "needs": ["llm"],
          "routes": [
@@ -138,7 +138,7 @@ suite "skill Nim generator":
       "abi": 1,
       "nodes": [
         {"name": "a", "kind": "llm", "inKeys": ["message"],
-         "outKey": "reply", "needs": ["llm"], "prompt": "x"},
+         "outKey": "reply", "needs": ["llm"], "prompt": "A: {{message}}"},
         {"name": "route", "kind": "router", "inKeys": ["reply"],
          "needs": ["llm"],
          "routes": [{"label": "long", "dst": "END"},
@@ -212,7 +212,7 @@ suite "skill Nim generator":
         {"name": "step1", "kind": "llm", "inKeys": ["message"],
          "outKey": "a", "needs": ["llm"], "prompt": "First: {{message}}"},
         {"name": "step2", "kind": "llm", "inKeys": ["a"],
-         "outKey": "b", "needs": ["llm"], "prompt": "Second: {{a}}"}
+         "outKey": "reply", "needs": ["llm"], "prompt": "Second: {{a}}"}
       ]
     })
     let source = generateSkillNim(graph)
@@ -234,7 +234,7 @@ suite "skill Nim generator":
         {"name": "second", "kind": "llm", "inKeys": ["message"],
          "outKey": "b", "needs": ["llm"], "prompt": "Second: {{message}}"},
         {"name": "combine", "kind": "llm", "inKeys": ["a", "b"],
-         "outKey": "result", "needs": ["llm"],
+         "outKey": "reply", "needs": ["llm"],
          "prompt": "Combine {{a}} and {{b}}"}
       ]
     })
@@ -250,16 +250,16 @@ suite "skill Nim generator":
     assert not source.contains("h.fetch(")
 
   test "the final llm node also writes reply for the worker contract":
-    # pluginRunHeadless answers state["reply"]: a skill whose last node
-    # writes only its own outKey would run headless and answer nothing.
+    # pluginRunHeadless answers state["reply"]: the last node writes
+    # reply explicitly (S3 refuses a dead outKey like "translated" here).
     let graph = validateSkillGraph(%*{
       "name": "twonodes",
       "abi": 1,
       "nodes": [
         {"name": "first", "kind": "llm", "inKeys": ["message"],
-         "outKey": "summary", "needs": ["llm"], "prompt": "a"},
+         "outKey": "summary", "needs": ["llm"], "prompt": "First: {{message}}"},
         {"name": "second", "kind": "llm", "inKeys": ["summary"],
-         "outKey": "translated", "needs": ["llm"], "prompt": "b"}
+         "outKey": "reply", "needs": ["llm"], "prompt": "Second: {{summary}}"}
       ]
     })
     let source = generateSkillNim(graph)

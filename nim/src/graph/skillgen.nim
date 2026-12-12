@@ -186,6 +186,12 @@ proc genRouterNode(n: SkillNode): string =
   result.add("      return errEnvelope(\"" & n.name &
     " fallback returned unknown route label '\" & label & \"'\")\n")
 
+const skillTemplateVersion* = 1
+  ## Bump whenever the generated Nim template changes. The value lives
+  ## beside the template it versions and is folded into the compile
+  ## cache key (`skillCacheHash` in skillcache.nim), so a template
+  ## change can never serve a stale .so compiled from the old one.
+
 proc generateSkillNim*(graph: SkillGraph): string =
   ## Generate Nim source for a validated skill graph.
   ## The output compiles with: nim c --app:lib --panics:off -o:<name>.so

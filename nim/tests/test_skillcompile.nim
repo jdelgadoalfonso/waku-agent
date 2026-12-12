@@ -22,7 +22,7 @@ proc validManifest(): JsonNode =
     "abi": 1,
     "nodes": [
       {"name": "summarize", "kind": "llm", "inKeys": ["message"],
-       "outKey": "summary", "needs": ["llm"],
+       "outKey": "reply", "needs": ["llm"],
        "prompt": "Summarize: {{message}}"}
     ]
   }
