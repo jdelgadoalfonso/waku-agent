@@ -6,8 +6,11 @@
 ## whether it is safe to compile.
 ##
 ## Reuses the plugin manifest schema (ABI v1) but restricts it:
-## - Only `llm` and `router` kinds (no tool/agent → worker-eligible).
-## - needs ⊆ {llm} (no tool/fetch effects).
+## - Kinds `llm`, `router` and `tool` (S9): tool nodes are admitted
+##   only for the read-only worker subset catalog (`skillToolNames`
+##   below) — the same boundary `buildWorkerTools` enforces at
+##   runtime. No agent/fetch kinds, no writing tools.
+## - needs ⊆ {llm, tool}; routers must declare `llm`, tools `tool`.
 ## - llm nodes carry a `prompt` string with {{key}} placeholders.
 ## - Routes validated against manifest nodes; END allowed.
 ## - Graph must be a DAG reachable from the first node.
@@ -45,12 +48,23 @@ const
   skillAbiVersion* = 1
   ## Same ABI as plugins — skills compile to the same .so format.
 
-  allowedKinds = @["llm", "router"]
-  ## Skills may only declare these kinds. tool/agent are forbidden
-  ## because they carry parent-side effects that break worker isolation.
+  allowedKinds = @["llm", "router", "tool"]
+  ## Skills may only declare these kinds. agent/fetch stay forbidden:
+  ## parent-side effects would break worker isolation. `tool` is
+  ## admitted only inside the read-only subset catalog below (S9).
 
-  allowedNeeds = @["llm"]
-  ## The only need a skill node may declare. tool/fetch are forbidden.
+  allowedNeeds = @["llm", "tool"]
+  ## The only needs a skill node may declare. fetch stays forbidden.
+
+  skillToolNames* = @["search_web", "fetch_url", "gmail_search",
+    "gmail_read"]
+  ## S9: the read-only worker subset catalog — exactly the tool names
+  ## `buildWorkerTools` (`workertools.nim`) can bind in a worker
+  ## scope: web search/fetch always, the gmail read pair when Gmail
+  ## is enabled. A drift pin in `test_skillgraph` keeps the two lists
+  ## equal; the runtime subset remains the real boundary, this list
+  ## is the compile-time mirror so a manifest naming a loop-only tool
+  ## (`list_events`, `run_graph`, …) is refused here with its reason.
 
   intOps = @["len_gt", "len_lt"]
   ## Condition operators whose value must be an integer.
@@ -85,6 +99,11 @@ type
     outKey*: string
     needs*: seq[string]
     prompt*: string
+    tool*: string
+      ## S9: the catalog tool name (kind `tool` only; "" otherwise).
+    args*: JsonNode
+      ## S9: the tool argument template object (kind `tool` only);
+      ## string leaves may carry {{key}} placeholders over inKeys.
     routes*: seq[SkillRoute]
 
   SkillGraph* = object
@@ -228,6 +247,25 @@ proc promptPlaceholders(prompt: string): seq[string] =
       result.add(key)
     i = close + 2
 
+proc argPlaceholders(node: JsonNode): seq[string] =
+  ## Every {{key}} placeholder in any string leaf of a tool args
+  ## template, in order, without duplicates (S9) — nested objects and
+  ## arrays included, since a tool's arguments nest freely.
+  if node.kind == JString:
+    for key in promptPlaceholders(node.getStr()):
+      if key notin result:
+        result.add(key)
+  elif node.kind == JObject:
+    for _, v in node.pairs:
+      for key in argPlaceholders(v):
+        if key notin result:
+          result.add(key)
+  elif node.kind == JArray:
+    for v in items(node):
+      for key in argPlaceholders(v):
+        if key notin result:
+          result.add(key)
+
 proc checkDataFlow(nodes: seq[SkillNode]) =
   ## S9: keys must actually flow. Every declared inKey needs a writer —
   ## an earlier node under the same edge model as checkDag, or input
@@ -264,6 +302,12 @@ proc checkDataFlow(nodes: seq[SkillNode]) =
           raise newException(SkillGraphError,
             "skill graph node '" & n.name & "': prompt placeholder '{{" &
             key & "}}' is not one of its inKeys")
+    if n.kind == "tool":
+      for key in argPlaceholders(n.args):
+        if key notin n.inKeys:
+          raise newException(SkillGraphError,
+            "skill graph node '" & n.name & "': args placeholder '{{" &
+            key & "}}' is not one of its inKeys")
     for key in n.inKeys:
       if key in inputStateKeys or key in earlier[n.name]:
         continue
@@ -283,7 +327,10 @@ proc checkCanAnswer(nodes: seq[SkillNode]) =
   if last.kind == "llm":
     return
   for n in nodes:
-    if n.kind == "llm" and n.outKey == "reply":
+    # S9: a tool node writing `reply` answers the run the same way an
+    # llm node does — `pluginRunHeadless` reads state["reply"],
+    # whoever wrote it.
+    if n.outKey == "reply":
       return
   raise newException(SkillGraphError,
     "skill graph last declared node '" & last.name & "' is a router and no llm " &
@@ -329,9 +376,11 @@ proc semanticProblems(nodes: seq[SkillNode]): seq[string] =
   for n in nodes:
     if n.kind == "llm" and "message" in promptPlaceholders(n.prompt):
       readsMessage = true
+    if n.kind == "tool" and "message" in argPlaceholders(n.args):
+      readsMessage = true
   if not readsMessage:
-    result.add("skill graph must read 'message': no llm node prompt " &
-      "contains {{message}}")
+    result.add("skill graph must read 'message': no llm prompt or " &
+      "tool args contain {{message}}")
   for i, n in nodes:
     if n.outKey.len == 0 or n.outKey == "reply":
       continue
@@ -389,7 +438,7 @@ proc parseCheckedGraph(manifest: JsonNode): SkillGraph =
     if k.kind != JString or k.getStr() notin allowedKinds:
       raise newException(SkillGraphError,
         "skill graph node '" & n & "' has forbidden kind '" &
-        k.getStr("") & "' (only llm and router allowed)")
+        k.getStr("") & "' (only llm, router and tool allowed)")
 
     let needs = strSeq(def, "needs")
     for need in needs:
@@ -400,6 +449,18 @@ proc parseCheckedGraph(manifest: JsonNode): SkillGraph =
       raise newException(SkillGraphError,
         "skill graph router '" & n &
         "' must declare needs [\"llm\"]: its fallback route decision is an LLM call")
+    # S9 kind/need correspondence: a need declares the host capability
+    # the generated code will actually call. An llm node declaring
+    # "tool" (or a tool node declaring "llm") would enable a
+    # capability its branch never uses — refuse the lie.
+    if k.getStr() == "llm" and "tool" in needs:
+      raise newException(SkillGraphError,
+        "skill graph llm node '" & n &
+        "' must not declare need \"tool\": llm nodes make no tool calls")
+    if k.getStr() == "tool" and "llm" in needs:
+      raise newException(SkillGraphError,
+        "skill graph tool node '" & n &
+        "' must not declare need \"llm\": tool nodes make no llm calls")
 
     var prompt = ""
     if k.getStr() == "llm":
@@ -413,6 +474,35 @@ proc parseCheckedGraph(manifest: JsonNode): SkillGraph =
     if k.getStr() == "router":
       routes = parseRoutes(def, n, nodeNames)
 
+    var toolName = ""
+    var toolArgs = newJObject()
+    if k.getStr() == "tool":
+      let tn = def.jget("tool")
+      if tn.kind != JString or tn.getStr().len == 0:
+        raise newException(SkillGraphError,
+          "skill graph tool node '" & n &
+          "' needs a non-empty 'tool' name")
+      toolName = tn.getStr()
+      if toolName notin skillToolNames:
+        raise newException(SkillGraphError,
+          "skill graph tool node '" & n & "': tool '" & toolName &
+          "' is not in the worker subset catalog (" &
+          skillToolNames.join(", ") & ")")
+      if "tool" notin needs:
+        raise newException(SkillGraphError,
+          "skill graph tool node '" & n &
+          "' must declare needs [\"tool\"]: its call is a host toolCall")
+      let a = def.jget("args")
+      if a.kind == JObject:
+        toolArgs = a
+      elif a.kind != JNull:
+        raise newException(SkillGraphError,
+          "skill graph tool node '" & n & "' args must be an object")
+      if def.jget("outKey").getStr("").len == 0:
+        raise newException(SkillGraphError,
+          "skill graph tool node '" & n &
+          "' must declare an outKey: its result has to land somewhere")
+
     nodes.add(SkillNode(
       name: n,
       kind: k.getStr(),
@@ -420,6 +510,8 @@ proc parseCheckedGraph(manifest: JsonNode): SkillGraph =
       outKey: def.jget("outKey").getStr(""),
       needs: needs,
       prompt: prompt,
+      tool: toolName,
+      args: toolArgs,
       routes: routes
     ))
 

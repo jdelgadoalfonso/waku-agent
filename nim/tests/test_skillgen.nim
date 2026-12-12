@@ -550,3 +550,56 @@ suite "S17 the router fallback is metered like any other model call":
     assert state["usage"]["out"].getInt() == 2
     removeDir(dir)
     removeDir(home)
+
+suite "S9 generated tool nodes":
+
+  test "generated tool node compiles, calls the host tool and feeds the next llm":
+    let graph = validateSkillGraph(%*{
+      "name": "lookup",
+      "abi": 1,
+      "nodes": [
+        {"name": "search", "kind": "tool", "tool": "search_web",
+         "args": {"query": "{{message}}"}, "inKeys": ["message"],
+         "outKey": "summary", "needs": ["tool"]},
+        {"name": "answer", "kind": "llm",
+         "inKeys": ["message", "summary"], "outKey": "reply",
+         "needs": ["llm"], "prompt": "Summarize {{summary}}"}
+      ]})
+    let source = generateSkillNim(graph)
+    assert source.contains("toolCall")
+    assert source.contains("search_web")
+    let dir = getTempDir() / "waku-skillgen-toolnode"
+    createDir(dir)
+    let nimFile = dir / "lookup.nim"
+    writeFile(nimFile, source)
+    let nim = findExe("nim")
+    let soFile = dir / "lookup.so"
+    let (output, code) = execCmdEx(nim &
+      " c --app:lib --panics:off --hints:off -o:" & soFile & " " & nimFile)
+    assert code == 0, "tool-node skill failed to compile: " & output
+    var seenQuery = ""
+    var reg = ToolRegistry()
+    reg.register(Tool(name: "search_web", description: "x",
+      inputSchema: %*{"type": "object"},
+      fn: proc(args: JsonNode): string {.closure.} =
+        seenQuery = args["query"].getStr()
+        "found: " & seenQuery))
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      %*{"stop_reason": "end_turn", "usage": {"in": 5, "out": 2},
+          "content": [{"type": "text", "text": "done"}]},
+      stream: nil)
+    let table = newHostTable(client, reg, "m")
+    let plugin = loadPlugin(soFile, addr table[])
+    assert plugin.name == "lookup"
+    let handle = nextHostHandle()
+    var state = %*{"message": "cats"}
+    try:
+      discard runGraph(buildPluginGraph(plugin, plugin.nodes, handle),
+        state)
+    finally:
+      expireHandle(handle)
+    assert seenQuery == "cats"
+    assert state["summary"].getStr() == "found: cats"
+    assert state["reply"].getStr() == "done"
+    assert state["errors"].len == 0
+    removeDir(dir)

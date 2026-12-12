@@ -4,11 +4,15 @@
 ## kinds llm+router only, needs ⊆ {llm}, prompt strings, DAG reachable
 ## from the first node. Every rejection shape is pinned here.
 
+import std/algorithm
 import std/json
+import std/os
 import std/strutils
+import std/tables
 import std/unittest
 
 import ../src/graph/skillgraph
+import ../src/workertools
 
 proc validGraph(): JsonNode =
   ## Minimal valid skill graph: one llm node. Its outKey is `reply`: a
@@ -779,3 +783,70 @@ suite "skill graph validator":
     let problems = skillGraphProblems(graph)
     check problems.len == 1
     check problems[0].contains("tool")
+
+suite "tool nodes (S9)":
+
+  proc toolGraph(tool: string, needs: seq[string] = @["tool"],
+      outKey = "summary", argsQuery = "{{message}}",
+      inKeys: seq[string] = @["message"]): JsonNode =
+    %*{"name": "lookup", "abi": 1, "nodes": [
+      {"name": "search", "kind": "tool", "tool": tool,
+       "args": {"query": argsQuery}, "inKeys": inKeys,
+       "outKey": outKey, "needs": needs},
+      {"name": "answer", "kind": "llm", "inKeys": ["message", "summary"],
+       "outKey": "reply", "needs": ["llm"],
+       "prompt": "Summarize {{summary}} about {{message}}"}]}
+
+  test "a tool node in the worker catalog validates":
+    discard validateSkillGraph(toolGraph("search_web"))
+    discard validateSkillGraph(toolGraph("gmail_read"))
+
+  test "a tool outside the worker catalog is refused by name":
+    try:
+      discard validateSkillGraph(toolGraph("list_events"))
+      check false
+    except SkillGraphError as e:
+      check e.msg.contains("list_events")
+      check e.msg.contains("catalog")
+
+  test "a tool node must declare the tool need":
+    try:
+      discard validateSkillGraph(toolGraph("search_web", needs = @["llm"]))
+      check false
+    except SkillGraphError as e:
+      check e.msg.contains("llm")
+      check e.msg.contains("need")
+
+  test "a tool node must write somewhere":
+    try:
+      discard validateSkillGraph(toolGraph("search_web", outKey = ""))
+      check false
+    except SkillGraphError as e:
+      check e.msg.contains("outKey")
+
+  test "args placeholders must be declared inKeys":
+    try:
+      discard validateSkillGraph(toolGraph("search_web",
+        argsQuery = "{{mem_text}}"))
+      check false
+    except SkillGraphError as e:
+      check e.msg.contains("mem_text")
+
+  test "a graph whose only node is a tool writing reply validates":
+    let graph = %*{"name": "onlytool", "abi": 1, "nodes": [
+      {"name": "search", "kind": "tool", "tool": "search_web",
+       "args": {"query": "{{message}}"}, "inKeys": ["message"],
+       "outKey": "reply", "needs": ["tool"]}]}
+    discard validateSkillGraph(graph)
+
+  test "the skill tool catalog matches the worker subset registry":
+    # Drift pin: skillToolNames must stay exactly the names
+    # buildWorkerTools can bind (gmail enabled, so the read pair is in).
+    let reg = buildWorkerTools(getTempDir(), true)
+    var names: seq[string] = @[]
+    for t in reg.tools:
+      names.add(t.name)
+    names.sort()
+    var catalog = skillToolNames
+    catalog.sort()
+    check catalog == names

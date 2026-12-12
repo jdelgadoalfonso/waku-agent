@@ -2896,6 +2896,31 @@ suite "S6 rehearsal at approve":
     assert "Tidy this text: rehearse" in seenContent, seenContent
     removeDir(root)
 
+  test "approve rehearsal refuses a tool skill whose tool is not in the subset":
+    # S9: gmail_read binds only when Gmail is enabled; a bare-deps
+    # rehearsal (no box settings) runs the safe subset without it, so
+    # the tool node errors, the run answers nothing, and approve
+    # refuses instead of installing a skill it cannot rehearse.
+    let root = skillHome("waku-dash-graphapprove-rehearse-tool")
+    var d = testDeps(root, root / "static")
+    d.rehearsalClient = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      %*{"stop_reason": "end_turn", "usage": {"in": 4, "out": 2},
+          "content": [{"type": "text", "text": "done"}]},
+      stream: nil)
+    let graph = """{"name": "tidy", "abi": 1, "nodes": [
+      {"name": "lookup", "kind": "tool", "tool": "gmail_read",
+       "args": {"query": "{{message}}"}, "inKeys": ["message"],
+       "outKey": "summary", "needs": ["tool"]},
+      {"name": "answer", "kind": "llm", "inKeys": ["message", "summary"],
+       "outKey": "reply", "needs": ["llm"],
+       "prompt": "Summarize {{summary}}"}]}"""
+    let node = parseJson(handlePost(d, "/api/memory",
+      $(%*{"action": "skill_graph_approve", "graph": graph}))[2])
+    assert not node["ok"].getBool()
+    assert "rehearsal" in node["error"].getStr(), node["error"].getStr()
+    assert not fileExists(root / "plugins" / "tidy.so")
+    removeDir(root)
+
 suite "T7a the graph draft and its prompt":
   test "propose returns the draft the model wrote, untouched":
     let root = skillHome("waku-dash-graphpropose-draft")
@@ -2978,7 +3003,7 @@ suite "T7a the graph draft and its prompt":
       """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
     assert node["ok"].getBool(), node["error"].getStr()
     assert calls == 3, "expected initial draft + 2 bounded redrafts, got " & $calls
-    assert "forbidden kind" in prompts[1],
+    assert "must not declare" in prompts[1],
       "the validator reason never reached the redraft prompt"
     assert node.jget("draft_source").getStr() == "skeleton"
     let graph = parseJson(node["graph"].getStr())

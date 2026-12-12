@@ -2045,12 +2045,17 @@ The manifest:
 
 A node:
 - "name": unique in the graph.
-- "kind": "llm" or "router" — a skill may declare nothing else.
+- "kind": "llm", "router" or "tool".
 - "inKeys": the state keys this node reads.
-- "outKey": the state key this node writes, or "" for none.
-- "needs": only "llm" is allowed, and a router MUST declare ["llm"].
+- "outKey": the state key this node writes, or "" for none; a tool node MUST declare a non-empty one.
+- "needs": a router MUST declare ["llm"]; a tool node MUST declare
+  ["tool"] and must not declare "llm"; an llm node must not declare "tool".
 - "prompt": llm nodes only, a plain string. Every {{key}} placeholder in
   it must be one of that node's inKeys.
+- "tool": tool nodes only, one of "search_web", "fetch_url",
+  "gmail_search", "gmail_read" — the read-only worker tools. "args":
+  an object whose string values may carry {{key}} placeholders over
+  the node's inKeys; the tool result lands in the node's outKey.
 
 An llm node flows to the next node in the array. A router branches and
 must carry a non-empty "routes" array of {"label", "dst"} objects: the
@@ -2399,8 +2404,11 @@ proc rehearseInstalledSkill(d: DashboardDeps, name: string):
   if client.create.isNil:
     return (false, "")
   try:
+    # S9: a rehearsed tool node must see the same gmail gate the
+    # worker path will — the box settings' opt-in, never a default-on.
+    let gmailOn = if d.box.isNil: false else: d.box.settings.gmail
     let state = pluginRunHeadless(d.home, name, "rehearse", d.model, "",
-      client)
+      client, gmailEnabled = gmailOn)
     if state.jget("reply").getStr().strip().len == 0:
       return (true, "the rehearsal run answered nothing")
   except CatchableError as exc:

@@ -54,6 +54,20 @@ material sent, a 1000-rune bounded `reply_excerpt` when the iteration
 produced text, and `tool_calls` names in order when it decided tool
 calls. No prompt bodies are recorded; excerpts are text blocks only.
 
+S9: Tool nodes in skill manifests, bounded by the existing worker
+runtime boundary. Kind `tool` is admitted with `needs ["tool"]`, a
+non-empty `outKey`, an `args` object whose string placeholders must
+sit in `inKeys`, and a `tool` name from the read-only worker subset
+catalog (`search_web`, `fetch_url`, `gmail_search`, `gmail_read` —
+the exact set `buildWorkerTools` can bind, drift-pinned by test).
+Any other tool name is refused with a named reason. The generated
+Nim calls `h.toolCall` and writes the result to `outKey`; template
+version bumps. Runtime enforcement stays where it already lives:
+worker subset registry + per-node `allowed`, and the experimental
+gate on the in-process `run_graph` path. Distillation translation
+(consensus signature -> manifest) remains a later slice; this spec
+is the capability it will emit into.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -68,6 +82,7 @@ T4: S6 rehearsal at approve — `nim/src/dashboard.nim`, tests — route: parent
 T5: Full `make nim-test` + docs (`docs/status.md` skills line if it goes false) — route: parent — commit: 413c6e8 (docs)
 T6: Distillation experiment — step signatures + consensus clustering core (`nim/src/graph/skilldistill.nim`, `nim/tests/test_skilldistill.nim`) and an offline report over `.waku/traces` — route: parent inline — commit: f4e6137
 T7: S8 bounded instrumentation — skill attribution stamp (`trace.nim`, `session.nim`, `app.nim`, `memory_live.nim`) + per-iteration llm capture (`loop.nim`) + tests — route: parent inline — commit: d73fa21
+T8: S9 tool kind in skill subset — validator catalog + args/outKey rules (`skillgraph.nim`), generator `genToolNode` + template version bump (`skillgen.nim`), rehearsal gmail threading (`dashboard.nim`), tests + drift pin — route: parent inline — commit: pending
 
 ## Log
 
@@ -77,3 +92,4 @@ L3: T1+T2 worker slice committed 8131682 (semantic rules last + raise-first so e
 L4: Direction change (user): formal-logic corroboration dropped; learning from successful loop executions chosen. T6 experiment (f4e6137): offline consensus over real traces found `self-knowledge` fragments with consensus (`llm` x2 tool-free; `run_graph`/`self_inventory` tool signatures x4/x2/x2 tool-blocked), `weekly-brief` long procedures singletons under exact signatures, and step-free turns signing empty (now refused by the harvest filter). No loop instrumentation yet: attribution stamping and per-iteration capture are the next build decision, gated on whether tool steps ever enter the manifest kinds.
 L5: User: "si, vamos a implementar la instrumentación acotada primero" — T7 implements S8 only (stamps + bounded capture). Tool-kinds decision remains open and separate; capture records tool_call names and existing tool events already carry args/output, so no new value-level recording is added here.
 L6: T7 committed d73fa21. Suites green: test_trace, test_loop (capture pins: fingerprint/excerpt/tool_calls, 1000-rune bound, hash determinism), test_memory_live (stamp pin), test_session, test_dashboard, test_app. Live effect: from the next dashboard start on this branch, turn_start carries `skills` stamps on wired turns and loop llm spans carry the bounded capture fields; distillation can now attribute executions without read-side keyword recomputation.
+L7: User: "ahora tenemos que acometer el gap de la parte de herramientas" — T8 implements S9 capability only (validator + generator + rehearsal threading). No new tool policy is invented: the catalog is the existing worker-live-tools subset boundary (T3, user decision Log L5 in plugins.nim); `self_inventory`/`run_graph`/engram/calendar tools stay loop-only and distillation must keep refusing signatures that contain them.

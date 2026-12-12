@@ -54,6 +54,9 @@ proc buildManifestJson(graph: SkillGraph): string =
       "outKey": n.outKey,
       "needs": n.needs
     }
+    if n.kind == "tool":
+      node["tool"] = %n.tool
+      node["args"] = if n.args.kind == JObject: n.args else: newJObject()
     if n.kind == "router":
       var routes: seq[JsonNode] = @[]
       for r in n.routes:
@@ -108,6 +111,37 @@ proc genLlmNode(n: SkillNode, isLast: bool): string =
   result.add("        text.add(part{\"text\"}.getStr(\"\"))\n")
   result.add("    if text.strip().len == 0:\n")
   result.add("      return errEnvelope(\"" & n.name & " got no text from the model\")\n")
+  if n.outKey.len > 0:
+    if isLast and n.outKey != "reply":
+      result.add("    return okPatch(%*{" & escapeNimString(n.outKey) &
+        ": text, \"reply\": text})\n")
+    else:
+      result.add("    return okPatch(%*{" & escapeNimString(n.outKey) & ": text})\n")
+  else:
+    result.add("    return okPatch(%*{\"reply\": text})\n")
+
+proc genToolNode(n: SkillNode, isLast: bool): string =
+  ## Generate the case branch for a tool node (S9): interpolate
+  ## {{key}} placeholders in the args template from state, call the
+  ## host tool, and write its result text to outKey (plus `reply`
+  ## when last, like llm nodes). The host refuses the call when the
+  ## node did not declare the tool need, and in a worker scope
+  ## executes it against the read-only subset registry only.
+  let argsText = if n.args.kind == JObject: $n.args else: "{}"
+  result = "  of " & escapeNimString(n.name) & ":\n"
+  result.add("    if h.toolCall.isNil:\n")
+  result.add("      return errEnvelope(\"" & n.name & " needs tool: declare needs: [\\\"tool\\\"]\")\n")
+  result.add("    var argsText = " & escapeNimString(argsText) & "\n")
+  for key in n.inKeys:
+    result.add("    argsText = argsText.replace(\"{{" & key & "}}\", escapeJsonUnquoted(state{" &
+      escapeNimString(key) & "}.getStr(\"\")))\n")
+  result.add("    let answer = readEnvelope(h.toolCall(handle, " &
+    escapeNimString(n.tool) & ".cstring, argsText.cstring))\n")
+  result.add("    if not answer{\"ok\"}.getBool(false):\n")
+  result.add("      return errEnvelope(answer{\"error\"}.getStr(\"toolCall failed\"))\n")
+  result.add("    let text = answer{\"value\"}.getStr(\"\")\n")
+  result.add("    if text.strip().len == 0 or text.startsWith(\"Error:\"):\n")
+  result.add("      return errEnvelope(\"" & n.name & " tool call failed\")\n")
   if n.outKey.len > 0:
     if isLast and n.outKey != "reply":
       result.add("    return okPatch(%*{" & escapeNimString(n.outKey) &
@@ -186,7 +220,7 @@ proc genRouterNode(n: SkillNode): string =
   result.add("      return errEnvelope(\"" & n.name &
     " fallback returned unknown route label '\" & label & \"'\")\n")
 
-const skillTemplateVersion* = 1
+const skillTemplateVersion* = 2
   ## Bump whenever the generated Nim template changes. The value lives
   ## beside the template it versions and is folded into the compile
   ## cache key (`skillCacheHash` in skillcache.nim), so a template
@@ -274,6 +308,8 @@ proc runNode(name: string, state: JsonNode, handle: uint64): cstring =
   for i, n in graph.nodes:
     if n.kind == "llm":
       result.add(genLlmNode(n, i == graph.nodes.len - 1))
+    elif n.kind == "tool":
+      result.add(genToolNode(n, i == graph.nodes.len - 1))
     elif n.kind == "router":
       result.add(genRouterNode(n))
 
