@@ -77,6 +77,22 @@ suite "turn ids":
     assert not lines[2].hasKey("session_id")
     removeDir(home)
 
+  test "turn stamps skill attribution on turn_start only":
+    # S8: "name@bodyhash" stamps ride the marker snapshot the same
+    # way session_id does — present on turn_start, absent elsewhere;
+    # no stamps, no key (the byte-identical pin below still holds).
+    let home = freshHome("waku-trace-skillstamps")
+    var t = newTracer(home, "openrouter", "m")
+    t.turn("hi", "", @["tidy@0123456789abcdef"])
+    t.event("llm", %*{"usage": {"in": 3, "out": 1}})
+    t.endTurn("yo", 1)
+    let lines = readLines(t.path)
+    assert lines[0]["skills"][0].getStr() == "tidy@0123456789abcdef"
+    assert not lines[1].hasKey("skills"),
+      "the stamps mark the turn opener only, never every event"
+    assert not lines[2].hasKey("skills")
+    removeDir(home)
+
   test "turn without a session id is byte-identical in shape to before":
     let home = freshHome("waku-trace-nosessionid")
     var t = newTracer(home, "openrouter", "m")

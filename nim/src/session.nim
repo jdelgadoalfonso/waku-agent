@@ -101,6 +101,11 @@ type
       ## and lets the text path answer (S15/S15b). `buildSystem` never
       ## reads it: the prompt stays text-only.
     researchNames*: proc(message: string): seq[string] {.closure.} = nil
+    ## S8 distillation attribution: `"name@bodyhash"` stamps for the
+    ## skills this message loads into the prompt (top-2, same scorer as
+    ## `skillsFor`). Nil on unwired agents — `turn_start` then carries
+    ## no `skills` key, exactly the old shape.
+    skillStamps*: proc(message: string): seq[string] {.closure.} = nil
     sessionId*: string
     history*: seq[Turn]
 

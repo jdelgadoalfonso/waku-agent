@@ -300,6 +300,31 @@ proc matchingSkills*(home: string, bundled: seq[string],
     chunks.add("### " & scored[i][1] & "\n" & scored[i][2])
   return chunks.join("\n\n")
 
+proc fnv1a64Hex(text: string): string =
+  ## FNV-1a 64 as 16 hex digits — the same algorithm as the skill
+  ## compile cache key (`skillcache.nim`), duplicated here because
+  ## that module is downstream of this one. A body fingerprint for
+  ## attribution stamps (S8), identity only, never a security bound.
+  const offsetBasis = 0xcbf29ce484222325'u64
+  const prime = 0x100000001b3'u64
+  var h = offsetBasis
+  for c in text:
+    h = h xor uint64(uint8(c))
+    h = h * prime
+  result = h.toHex(16)
+
+proc matchedSkillStamps*(home: string, bundled: seq[string],
+                         message: string): seq[string] =
+  ## S8 attribution stamps: `"name@bodyhash"` for the skills this
+  ## message actually loads into the prompt (the top-`skillPromptMax`,
+  ## same scorer as `matchingSkills`), best first. The hash pins the
+  ## exact body the turn saw, so a later distillation can tell which
+  ## SKILL.md version an execution demonstrated — recomputing matches
+  ## read-side (what observability does today) cannot.
+  let scored = scoredSkills(home, bundled, message)
+  for i in 0 ..< min(skillPromptMax, scored.len):
+    result.add(scored[i][1] & "@" & fnv1a64Hex(scored[i][2]))
+
 type
   SkillWorkerRun* = proc(home, skill, message, memText, model: string,
                          client: LlmClient): JsonNode {.closure.}
@@ -669,6 +694,9 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
   w.session.skillsFor =
     proc(userMessage: string, notify: Observer): string {.closure.} =
       matchingSkills(home, bundled, userMessage)
+  w.session.skillStamps =
+    proc(message: string): seq[string] {.closure.} =
+      matchedSkillStamps(home, bundled, message)
   w.session.skillTurn =
     proc(userMessage: string, notify: Observer): SkillTurn {.closure.} =
       # S15: a matched skill with an installed plugin answers the turn

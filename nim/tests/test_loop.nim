@@ -89,6 +89,52 @@ suite "phase 3d run_loop":
     assert res.reply == "Voy a revisar tu calendario de esta semana.\n\n" &
       "Aquí tienes tu briefing, Jose."
 
+  test "llm spans carry prompt fingerprint, reply excerpt and tool call names":
+    # S8 bounded capture: hash+len over the exact prompt material (never
+    # the body), the iteration's text excerpt when it produced any,
+    # and the tool calls it decided, in order.
+    let script = Script(items: @[toolResp("t1", "echo", %*{"text": "x"}),
+      textResp("done")])
+    var messages = @[%*{"role": "user", "content": "go"}]
+    var llmEvents: seq[JsonNode] = @[]
+    discard runLoop(scriptedClient(script), "m", "sys", messages,
+      echoRegistry(), 10, 2048,
+      proc(kind: string, ev: JsonNode) =
+        if kind == "llm": llmEvents.add(ev))
+    assert llmEvents.len == 2
+    assert llmEvents[0]["prompt_hash"].getStr().len == 16
+    assert llmEvents[0]["prompt_len"].getInt() > 0
+    assert llmEvents[0]["tool_calls"][0].getStr() == "echo"
+    assert not llmEvents[0].hasKey("reply_excerpt")
+    assert llmEvents[1]["reply_excerpt"].getStr() == "done"
+    assert not llmEvents[1].hasKey("tool_calls")
+
+  test "reply excerpts are bounded at 1000 runes":
+    var long = ""
+    for i in 1 .. 1500:
+      long.add('x')
+    let script = Script(items: @[textResp(long)])
+    var messages = @[%*{"role": "user", "content": "go"}]
+    var llmEvents: seq[JsonNode] = @[]
+    discard runLoop(scriptedClient(script), "m", "sys", messages,
+      echoRegistry(), 10, 2048,
+      proc(kind: string, ev: JsonNode) =
+        if kind == "llm": llmEvents.add(ev))
+    assert llmEvents[0]["reply_excerpt"].getStr().len == 1000
+
+  test "prompt hash is deterministic for identical material":
+    proc hashFor(system: string): string =
+      let script = Script(items: @[textResp("hi")])
+      var messages = @[%*{"role": "user", "content": "go"}]
+      var llmEvents: seq[JsonNode] = @[]
+      discard runLoop(scriptedClient(script), "m", system, messages,
+        echoRegistry(), 10, 2048,
+        proc(kind: string, ev: JsonNode) =
+          if kind == "llm": llmEvents.add(ev))
+      llmEvents[0]["prompt_hash"].getStr()
+    assert hashFor("sys") == hashFor("sys")
+    assert hashFor("sys") != hashFor("other")
+
   test "tool turn executes and feeds results back":
     let script = Script(items: @[toolResp("t1", "echo", %*{"text": "x"}), textResp("done")])
     var messages = @[%*{"role": "user", "content": "go"}]

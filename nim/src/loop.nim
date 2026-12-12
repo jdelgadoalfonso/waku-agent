@@ -11,7 +11,9 @@
 ## falls back to one plain call.
 
 import std/json
+import std/strutils
 import std/times
+import std/unicode
 
 import ./tools
 import ./trim
@@ -119,6 +121,50 @@ proc toolNames(schemas: seq[JsonNode]): seq[string] =
   for t in schemas:
     result.add(t.jget("name").getStr())
 
+proc fnv1a64Hex(text: string): string =
+  ## FNV-1a 64 as 16 hex digits — the same algorithm as the skill
+  ## compile cache key (`skillcache.nim`), duplicated here because
+  ## the loop sits below it. A prompt fingerprint for distillation
+  ## replay checks (S8), identity only, never a security bound.
+  const offsetBasis = 0xcbf29ce484222325'u64
+  const prime = 0x100000001b3'u64
+  var h = offsetBasis
+  for c in text:
+    h = h xor uint64(uint8(c))
+    h = h * prime
+  result = h.toHex(16)
+
+proc boundedTraceExcerpt(text: string, maxRunes = 1000): string =
+  ## The first `maxRunes` runes of `text` — the same bound worker
+  ## output excerpts use (1000 runes, UTF-8-boundary safe), so a
+  ## captured reply can never bloat a trace file unboundedly (S8).
+  var n = 0
+  for r in text.runes:
+    if n >= maxRunes:
+      break
+    result.add($r)
+    inc n
+
+proc addLlmCapture(ev: var JsonNode, promptMaterial: string,
+                   response: JsonNode) =
+  ## S8 bounded per-iteration capture on loop `llm` spans: a prompt
+  ## fingerprint (hash + length over the exact material sent — never
+  ## the prompt body itself), a bounded excerpt of the iteration's
+  ## text when it produced any, and the tool-call names it decided,
+  ## in order. Together with the turn's `skills` stamps this is
+  ## what a later distillation replays against.
+  ev["prompt_hash"] = %fnv1a64Hex(promptMaterial)
+  ev["prompt_len"] = %promptMaterial.len
+  let text = textReply(response.jget("content"))
+  if text.strip().len > 0:
+    ev["reply_excerpt"] = %boundedTraceExcerpt(text)
+  var calls: seq[string] = @[]
+  for b in response.jget("content"):
+    if b.kind == JObject and b.jget("type").getStr() == "tool_use":
+      calls.add(b.jget("name").getStr())
+  if calls.len > 0:
+    ev["tool_calls"] = %calls
+
 proc finalAnswer*(client: LlmClient, model, system: string,
                   messages: var seq[JsonNode], tools: ToolRegistry,
                   maxTok: int, notify: Observer, trim: Trim,
@@ -146,12 +192,15 @@ proc finalAnswer*(client: LlmClient, model, system: string,
   # kind "final", not "loop": the waterfall keeps it in the last
   # loop's row and the receipt counts it apart; final_answer is
   # the flag to look for.
-  notify("llm", %*{"iteration": iteration, "kind": "final",
+  var finalEv = %*{"iteration": iteration, "kind": "final",
     "final_answer": true,
     "stop_reason": response["stop_reason"].getStr(),
     "usage": {"in": usageNum(response["usage"], "in"),
       "out": usageNum(response["usage"], "out")},
-    "tools_sent": %toolNames(schemas)})
+    "tools_sent": %toolNames(schemas)}
+  addLlmCapture(finalEv, (system & "\n\n" & limitNote) &
+    "\n" & $(req["messages"]), response)
+  notify("llm", finalEv)
   var blocks = newJArray()
   for b in response["content"]:
     if b.kind == JObject and b.jget("type").getStr() == "text":
@@ -223,6 +272,7 @@ proc runLoop*(client: LlmClient, model, system: string,
     usev["out"] = %response["usage"].jget("out").getInt()
     llmEv["usage"] = usev
     llmEv["tools_sent"] = %toolsSent
+    addLlmCapture(llmEv, system & "\n" & $(req["messages"]), response)
     notify("llm", llmEv)
     messages.add(%*{"role": "assistant", "content": response["content"]})
     var toolUses: seq[JsonNode] = @[]

@@ -189,6 +189,23 @@ suite "skill matching":
     assert matchingSkills(home, @[], "what is for lunch") == ""
     removeDir(home)
 
+suite "skill attribution stamps":
+  test "stamps name the prompt-loaded skills with their body hash":
+    # S8: the stamp is "name@fnv1a64(body)" for the same top-2 scorer
+    # that builds the prompt — a later distillation can pin the exact
+    # SKILL.md body an execution demonstrated.
+    let home = freshHome("waku-memlive-stamps")
+    createDir(home / "skills" / "swim")
+    writeFile(home / "skills" / "swim" / "SKILL.md",
+      "---\nname: swim\n" &
+      "description: plan Saturday swim sessions\n---\n\nBring goggles.\n")
+    let hits = matchedSkillStamps(home, @[], "plan a swim Saturday")
+    assert hits.len == 1
+    assert hits[0].startsWith("swim@")
+    assert hits[0].len == "swim@".len + 16
+    assert matchedSkillStamps(home, @[], "what is for lunch").len == 0
+    removeDir(home)
+
 suite "consolidation":
   test "fewer than N exchanges is not due":
     let home = freshHome("waku-memlive-notdue")
