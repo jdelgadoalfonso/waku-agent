@@ -10,6 +10,8 @@ import std/strutils
 import std/unittest
 
 import ../src/graph/skilldistill
+import ../src/graph/skillgraph
+import ../src/wire  # jget
 
 proc llmEv(): JsonNode = %*{"type": "llm", "iteration": 1}
 proc toolEv(name: string, ok = true): JsonNode =
@@ -120,3 +122,108 @@ suite "skill distillation consensus":
     let clusters = consensusClusters(execs)
     assert clusters.len == 1
     assert not hasToolSteps(clusters[0].steps)
+
+suite "skill distillation consensus -> manifest (S10)":
+
+  proc toolEvA(name: string, args: JsonNode): JsonNode =
+    %*{"type": "tool", "tool": name, "ok": true, "args": args}
+
+  proc clusterOf(skill: string, runs: seq[seq[JsonNode]]): ConsensusCluster =
+    var execs: seq[ExecutionRecord] = @[]
+    for events in runs:
+      let (ok, r) = executionRecord(skill, events, replied = true)
+      assert ok
+      execs.add(r)
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 1
+    clusters[0]
+
+  test "step descriptors carry arg key names, never values":
+    let steps = executionSteps(@[toolEvA("search_web", %*{"query": "secret", "n": 3})])
+    assert steps[0].argKeys == @["n", "query"]
+    assert "secret" notin signatureOf(steps)
+
+  test "an llm-only consensus becomes one reply node reading message":
+    let c = clusterOf("greeter", @[@[llmEv()], @[llmEv(), llmEv()]])
+    let (ok, manifest, problems) = consensusToManifest(c,
+      tasks = @["greet"], prompts = @["Greet the user by name."])
+    assert ok and problems.len == 0
+    assert manifest.jget("name").getStr() == "greeter"
+    assert manifest.jget("tasks") == %*["greet"]
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 1
+    assert nodes[0].jget("kind").getStr() == "llm"
+    assert nodes[0].jget("outKey").getStr() == "reply"
+    assert nodes[0].jget("inKeys") == %*["message"]
+    assert "Greet the user by name." in nodes[0].jget("prompt").getStr()
+    assert "{{message}}" in nodes[0].jget("prompt").getStr()
+    discard validateSkillGraph(manifest)
+
+  test "llm > subset tool > llm emits tool args from the previous outKey":
+    let run = @[llmEv(), toolEvA("search_web", %*{"query": "secret-value"}), llmEv()]
+    let c = clusterOf("lookup-skill", @[run, run])
+    let (ok, manifest, problems) = consensusToManifest(c,
+      prompts = @["Plan the search.", "Answer from the results."])
+    assert ok and problems.len == 0
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[0].jget("outKey").getStr() == "out1"
+    assert nodes[1].jget("kind").getStr() == "tool"
+    assert nodes[1].jget("tool").getStr() == "search_web"
+    assert nodes[1].jget("args") == %*{"query": "{{out1}}"}
+    assert nodes[1].jget("inKeys") == %*["out1"]
+    assert nodes[1].jget("outKey").getStr() == "out2"
+    assert nodes[1].jget("needs") == %*["tool"]
+    assert nodes[2].jget("outKey").getStr() == "reply"
+    assert "Plan the search." in nodes[0].jget("prompt").getStr()
+    assert "Answer from the results." in nodes[2].jget("prompt").getStr()
+    assert "secret-value" notin $manifest
+    discard validateSkillGraph(manifest)
+
+  test "consensus arg keys are the intersection across executions":
+    let c = clusterOf("lookup-skill", @[
+      @[llmEv(), toolEvA("search_web", %*{"query": "a", "id": "b"}), llmEv()],
+      @[llmEv(), toolEvA("search_web", %*{"query": "c"}), llmEv()]])
+    let (ok, manifest, _) = consensusToManifest(c)
+    assert ok
+    assert manifest.jget("nodes")[1].jget("args") == %*{"query": "{{out1}}"}
+
+  test "a first-step tool reads the user message":
+    let run = @[toolEvA("search_web", %*{"query": "x"}), llmEv()]
+    let c = clusterOf("lookup-skill", @[run, run])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok and problems.len == 0
+    let nodes = manifest.jget("nodes")
+    assert nodes[0].jget("args") == %*{"query": "{{message}}"}
+    assert nodes[0].jget("inKeys") == %*["message"]
+    discard validateSkillGraph(manifest)
+
+  test "a loop-only tool step refuses with the tool named":
+    let run = @[llmEv(), toolEv("self_inventory"), llmEv()]
+    let c = clusterOf("greeter", @[run, run])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert not ok
+    assert manifest.kind == JObject and manifest.len == 0
+    assert problems.len == 1
+    assert "self_inventory" in problems[0]
+
+  test "a delegation step refuses with the target named":
+    let run = @[llmEv(), delEv("gather")]
+    let c = clusterOf("greeter", @[run, run])
+    let (ok, _, problems) = consensusToManifest(c)
+    assert not ok
+    assert problems.len == 1
+    assert "gather" in problems[0]
+
+  test "every blocking step is reported, not only the first":
+    let run = @[llmEv(), toolEv("run_graph"), delEv("gather")]
+    let c = clusterOf("greeter", @[run, run])
+    let (ok, _, problems) = consensusToManifest(c)
+    assert not ok
+    assert problems.len == 2
+
+  test "an empty cluster refuses instead of emitting an empty graph":
+    let (ok, _, problems) = consensusToManifest(
+      ConsensusCluster(skill: "greeter", signature: "", steps: @[], count: 2))
+    assert not ok
+    assert problems.len == 1

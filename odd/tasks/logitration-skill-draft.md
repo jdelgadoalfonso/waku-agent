@@ -68,6 +68,25 @@ gate on the in-process `run_graph` path. Distillation translation
 (consensus signature -> manifest) remains a later slice; this spec
 is the capability it will emit into.
 
+S10: Distillation translation (consensus -> manifest), bounded to what
+T6 already proves. A consensus cluster (exact signature seen in >=2
+successful attributed executions) translates step-by-step into a
+manifest: llm steps become llm nodes reading `message` plus the
+previous step's outKey (prompts supplied by the caller from SKILL.md
+sections aligned by llm-step order, missing sections get a generic
+continuation prompt); tool steps become tool nodes only when the tool
+is in the S9 worker subset catalog, with args templated from the
+consensus arg keys (intersection across the clustered executions,
+key names only — never recorded values): every arg value is the
+previous step's outKey placeholder, or `{{message}}` for a first-step
+tool. OutKeys are `out<N>` per step, `reply` on the last node;
+`name`/`tasks` are injected by the caller, never derived here.
+Anything not emittable — a loop-only tool or a delegation step —
+refuses the whole translation with every blocking step named
+(never silently dropped). Exact signatures only: no subsequence
+alignment, no router induction this slice. The emitted manifest
+still has to pass the S3 validator, approve and rehearsal gates.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -83,6 +102,7 @@ T5: Full `make nim-test` + docs (`docs/status.md` skills line if it goes false) 
 T6: Distillation experiment — step signatures + consensus clustering core (`nim/src/graph/skilldistill.nim`, `nim/tests/test_skilldistill.nim`) and an offline report over `.waku/traces` — route: parent inline — commit: f4e6137
 T7: S8 bounded instrumentation — skill attribution stamp (`trace.nim`, `session.nim`, `app.nim`, `memory_live.nim`) + per-iteration llm capture (`loop.nim`) + tests — route: parent inline — commit: d73fa21
 T8: S9 tool kind in skill subset — validator catalog + args/outKey rules (`skillgraph.nim`), generator `genToolNode` + template version bump (`skillgen.nim`), rehearsal gmail threading (`dashboard.nim`), tests + drift pin — route: parent inline — commit: af3a82e
+T9: S10 consensus->manifest translation — arg-key capture + intersection (`skilldistill.nim`), `consensusToManifest`, pins in `test_skilldistill.nim` (validates through `validateSkillGraph`) — route: parent inline — commit: pending
 
 ## Log
 
@@ -93,4 +113,5 @@ L4: Direction change (user): formal-logic corroboration dropped; learning from s
 L5: User: "si, vamos a implementar la instrumentación acotada primero" — T7 implements S8 only (stamps + bounded capture). Tool-kinds decision remains open and separate; capture records tool_call names and existing tool events already carry args/output, so no new value-level recording is added here.
 L6: T7 committed d73fa21. Suites green: test_trace, test_loop (capture pins: fingerprint/excerpt/tool_calls, 1000-rune bound, hash determinism), test_memory_live (stamp pin), test_session, test_dashboard, test_app. Live effect: from the next dashboard start on this branch, turn_start carries `skills` stamps on wired turns and loop llm spans carry the bounded capture fields; distillation can now attribute executions without read-side keyword recomputation.
 L7: User: "ahora tenemos que acometer el gap de la parte de herramientas" — T8 implements S9 capability only (validator + generator + rehearsal threading). No new tool policy is invented: the catalog is the existing worker-live-tools subset boundary (T3, user decision Log L5 in plugins.nim); `self_inventory`/`run_graph`/engram/calendar tools stay loop-only and distillation must keep refusing signatures that contain them.
+L9: User: "ok, vamos a meter este slice" — the distillation->manifest slice as scoped in the preceding proposal: exact-consensus clusters only, llm + worker-subset tool emission, named refusal for everything else, no subsequence alignment or router induction.
 L8: T8 committed af3a82e. Runtime boundary already existed (worker-live-tools T3: subset registry + per-node allowed + run_graph experimental gate), so S9 only widens the skill subset: catalog `search_web`/`fetch_url`/`gmail_search`/`gmail_read` drift-pinned against `buildWorkerTools`; kind/need correspondence (llm↔tool cross-declarations refused, keeping the old "rejects needs tool" pin meaningful); tool args placeholders/dataflow and reply answerability via any node; template v2 (golden `A61043460D75FB3A`); rehearsal threads box `settings.gmail`. Suites green: skillgraph 64, skillgen (tool execution with fake registry), skillcache, skillcompile, skillinstall, dashboard (incl. tool-rehearsal refusal pin). Distillation translation (consensus -> tool-node manifest) and loop-only tools (`self_inventory`, `run_graph`, engram, calendar) remain open.

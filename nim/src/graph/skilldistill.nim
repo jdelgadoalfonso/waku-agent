@@ -9,13 +9,15 @@
 ## the sequence shared by several successful executions of the same
 ## skill is the procedure. This module is the deterministic core of
 ## that pipeline: step descriptors from trace events, a normalized
-## signature, and consensus clustering. It deliberately knows nothing
+## signature, consensus clustering, and (S10) translation of a
+## consensus cluster into a manifest. It deliberately knows nothing
 ## about matching skills to messages (that rule lives in
-## `memory_live` and would cycle), prompt text, or manifest emission —
-## callers supply the attributed skill per execution, and anything
-## beyond the step *shape* (tool names, delegation targets) is left
-## to a later translation step under the usual validator + approve +
-## rehearsal gates.
+## `memory_live` and would cycle) or prompt text — callers supply
+## the attributed skill per execution and the SKILL.md section
+## prompts per llm step. Translation emits the manifest only:
+## the usual `validateSkillGraph` + approve + rehearsal gates still
+## decide whether it may install, and anything not emittable
+## (loop-only tools, delegations) refuses with every step named.
 ##
 ## Honest limits of the current trace shape: llm response text and
 ## per-iteration prompts are not recorded, so replay-against-recorded
@@ -25,10 +27,12 @@
 ## one descriptor: iteration *counts* vary with tool latency and
 ## retries, the step kind sequence is the procedure.
 
+import std/algorithm
 import std/json
 import std/strutils
 
 import ../wire  # jget
+import ./skillgraph  # skillToolNames, skillAbiVersion
 
 type
   StepKind* = enum
@@ -41,6 +45,12 @@ type
       ## argument or output value: a signature must be safe to print,
       ## commit in a test, and compare across executions that saw
       ## different user data.
+    argKeys*: seq[string]
+      ## Tool steps only (S10): the recorded argument KEY names,
+      ## sorted — shape, not values, same rule as `name`. The
+      ## signature ignores them; consensus intersects them and
+      ## translation templates them, so a key that only some
+      ## executions carried never reaches the manifest.
 
   ExecutionRecord* = object
     skill*: string
@@ -64,7 +74,14 @@ proc stepDescriptor*(e: JsonNode): tuple[ok: bool, step: StepDesc] =
   of "llm":
     (true, StepDesc(kind: skLlm))
   of "tool":
-    (true, StepDesc(kind: skTool, name: e.jget("tool").getStr()))
+    var argKeys: seq[string] = @[]
+    let args = e.jget("args")
+    if args.kind == JObject:
+      for k, _ in args.pairs:
+        argKeys.add(k)
+      argKeys.sort()
+    (true, StepDesc(kind: skTool, name: e.jget("tool").getStr(),
+      argKeys: argKeys))
   of "delegation":
     (true, StepDesc(kind: skDelegate, name: e.jget("target").getStr()))
   else:
@@ -126,6 +143,14 @@ proc executionRecord*(skill: string, events: seq[JsonNode],
   (true, ExecutionRecord(skill: skill, steps: steps,
     signature: signatureOf(steps)))
 
+proc intersectKeys(a, b: seq[string]): seq[string] =
+  ## Key names present in every clustered execution at this step
+  ## position (S10): the procedure's stable argument shape.
+  for k in a:
+    if k in b and k notin result:
+      result.add(k)
+  result.sort()
+
 proc consensusClusters*(executions: seq[ExecutionRecord]):
     seq[ConsensusCluster] =
   ## Group executions by (skill, signature), keeping only consensus:
@@ -141,6 +166,11 @@ proc consensusClusters*(executions: seq[ExecutionRecord]):
         break
     if found >= 0:
       inc clusters[found].count
+      # Same signature => same step positions; fold this execution's
+      # arg-key shape into the consensus intersection (S10).
+      for j in 0 ..< min(clusters[found].steps.len, ex.steps.len):
+        clusters[found].steps[j].argKeys = intersectKeys(
+          clusters[found].steps[j].argKeys, ex.steps[j].argKeys)
     else:
       clusters.add(ConsensusCluster(skill: ex.skill,
         signature: ex.signature, steps: ex.steps, count: 1))
@@ -166,11 +196,83 @@ proc consensusClusters*(executions: seq[ExecutionRecord]):
       dec j
 
 proc hasToolSteps*(steps: seq[StepDesc]): bool =
-  ## True when a consensus procedure contains tool steps — the
-  ## reportable blocker under today's llm+router-only manifest
-  ## kinds. Callers refuse distillation with this named, never
-  ## silently drop the steps.
+  ## True when a consensus procedure contains tool steps. Subset
+  ## tools translate (S10); loop-only tools refuse by name there —
+  ## tool steps are never silently dropped either way.
   for s in steps:
     if s.kind == skTool:
       return true
   false
+
+proc consensusToManifest*(cluster: ConsensusCluster,
+    tasks: seq[string] = @[], prompts: seq[string] = @[]):
+    tuple[ok: bool, manifest: JsonNode, problems: seq[string]] =
+  ## S10: translate one consensus cluster into a manifest, step by
+  ## step, deterministically. `prompts` are the caller's SKILL.md
+  ## sections aligned by llm-step order; an llm step without one
+  ## gets a generic continuation prompt (the approve rehearsal is
+  ## the gate that can tell whether that was good enough). Tool
+  ## args template every consensus arg key to the previous step's
+  ## outKey — or `{{message}}` on a first-step tool: the recorded
+  ## values are never read, only their key names ever shaped this.
+  ## A tool outside the S9 subset catalog, or any delegation step,
+  ## refuses the whole translation with every blocking step named;
+  ## steps are never silently dropped. `name`/`tasks` come from the
+  ## caller (frontmatter), never from the cluster alone.
+  if cluster.steps.len == 0:
+    return (false, newJObject(), @["consensus cluster for skill '" &
+      cluster.skill & "' has no steps to emit"])
+  for i, step in cluster.steps:
+    case step.kind
+    of skTool:
+      if step.name notin skillToolNames:
+        result.problems.add("step " & $(i + 1) & " calls tool '" &
+          step.name & "': outside the worker subset catalog (" &
+          skillToolNames.join(", ") & ")")
+    of skDelegate:
+      result.problems.add("step " & $(i + 1) & " delegates to '" &
+        step.name & "': delegation steps have no manifest kind")
+    of skLlm:
+      discard
+  if result.problems.len > 0:
+    return (false, newJObject(), result.problems)
+
+  var nodes: seq[JsonNode] = @[]
+  var prevOut = ""
+  var llmIdx = 0
+  for i, step in cluster.steps:
+    let isLast = i == cluster.steps.len - 1
+    let outKey = if isLast: "reply" else: "out" & $(i + 1)
+    case step.kind
+    of skLlm:
+      var inKeys = @["message"]
+      if prevOut.len > 0:
+        inKeys.add(prevOut)
+      var prompt = if llmIdx < prompts.len: prompts[llmIdx].strip()
+        else: "Follow the skill procedure for this step."
+      inc llmIdx
+      if prompt.len == 0:
+        prompt = "Follow the skill procedure for this step."
+      for key in inKeys:
+        let ph = "{{" & key & "}}"
+        if ph notin prompt:
+          prompt.add(" " & ph)
+      nodes.add(%*{"name": "llm" & $(i + 1), "kind": "llm",
+        "inKeys": inKeys, "outKey": outKey, "needs": ["llm"],
+        "prompt": prompt})
+    of skTool:
+      var args = newJObject()
+      var inKeys: seq[string] = @[]
+      if step.argKeys.len > 0:
+        let sourceKey = if prevOut.len > 0: prevOut else: "message"
+        for k in step.argKeys:
+          args[k] = %("{{" & sourceKey & "}}")
+        inKeys = @[sourceKey]
+      nodes.add(%*{"name": "tool_" & step.name & "_" & $(i + 1),
+        "kind": "tool", "tool": step.name, "args": args,
+        "inKeys": inKeys, "outKey": outKey, "needs": ["tool"]})
+    of skDelegate:
+      discard  # refused above; unreachable
+    prevOut = outKey
+  result = (true, %*{"name": cluster.skill, "abi": skillAbiVersion,
+    "tasks": tasks, "nodes": nodes}, @[])
