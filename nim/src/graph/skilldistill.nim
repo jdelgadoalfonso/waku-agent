@@ -1,0 +1,176 @@
+## Skill distillation by demonstration (experiment): turn successful
+## loop executions of a text skill into signed step sequences and
+## cluster them by consensus.
+##
+## The idea (user, 2026-12-12): instead of drafting a graph from
+## SKILL.md prose alone, learn the procedure from executions that
+## already succeeded — the trace is the observed program. One
+## execution is an anecdote (exploration, retries, one-off detours);
+## the sequence shared by several successful executions of the same
+## skill is the procedure. This module is the deterministic core of
+## that pipeline: step descriptors from trace events, a normalized
+## signature, and consensus clustering. It deliberately knows nothing
+## about matching skills to messages (that rule lives in
+## `memory_live` and would cycle), prompt text, or manifest emission —
+## callers supply the attributed skill per execution, and anything
+## beyond the step *shape* (tool names, delegation targets) is left
+## to a later translation step under the usual validator + approve +
+## rehearsal gates.
+##
+## Honest limits of the current trace shape: llm response text and
+## per-iteration prompts are not recorded, so replay-against-recorded
+## -answers is impossible today; graph node events (triage/gather)
+## are ignored here — loop steps are the `llm`, `tool` and
+## `delegation` events only. Consecutive llm iterations collapse to
+## one descriptor: iteration *counts* vary with tool latency and
+## retries, the step kind sequence is the procedure.
+
+import std/json
+import std/strutils
+
+import ../wire  # jget
+
+type
+  StepKind* = enum
+    skLlm, skTool, skDelegate
+
+  StepDesc* = object
+    kind*: StepKind
+    name*: string
+      ## Tool name or delegation target; "" for llm steps. Never an
+      ## argument or output value: a signature must be safe to print,
+      ## commit in a test, and compare across executions that saw
+      ## different user data.
+
+  ExecutionRecord* = object
+    skill*: string
+    steps*: seq[StepDesc]
+      ## Normalized (consecutive llm steps collapsed).
+    signature*: string
+
+  ConsensusCluster* = object
+    skill*: string
+    signature*: string
+    steps*: seq[StepDesc]
+    count*: int
+      ## Successful executions sharing this exact signature. >= 2 is
+      ## a consensus candidate; 1 is an anecdote.
+
+proc stepDescriptor*(e: JsonNode): tuple[ok: bool, step: StepDesc] =
+  ## One trace event as a step, or `ok=false` when the event is not a
+  ## loop step (graph node/route/lifecycle/span bookkeeping).
+  let t = e.jget("type").getStr()
+  case t
+  of "llm":
+    (true, StepDesc(kind: skLlm))
+  of "tool":
+    (true, StepDesc(kind: skTool, name: e.jget("tool").getStr()))
+  of "delegation":
+    (true, StepDesc(kind: skDelegate, name: e.jget("target").getStr()))
+  else:
+    (false, StepDesc())
+
+proc executionSteps*(events: seq[JsonNode]): seq[StepDesc] =
+  ## The normalized step sequence of one execution: step descriptors
+  ## in order, consecutive llm steps collapsed into one.
+  for e in events:
+    let (ok, step) = stepDescriptor(e)
+    if not ok:
+      continue
+    if step.kind == skLlm and result.len > 0 and
+        result[^1].kind == skLlm:
+      continue
+    result.add(step)
+
+proc signatureOf*(steps: seq[StepDesc]): string =
+  ## The comparable form of a step sequence: `llm>tool:gmail_read>llm`.
+  var parts: seq[string] = @[]
+  for s in steps:
+    case s.kind
+    of skLlm: parts.add("llm")
+    of skTool: parts.add("tool:" & s.name)
+    of skDelegate: parts.add("delegate:" & s.name)
+  result = parts.join(">")
+
+proc isSuccessfulExecution*(events: seq[JsonNode], replied: bool): bool =
+  ## The harvest filter: the turn answered something, no worker
+  ## errored, and no tool call failed. A "success" with a failed tool
+  ## step in its path may still be a fine answer, but its procedure
+  ## is not clean enough to learn from — the next execution of the
+  ## same skill gets its own vote instead.
+  if not replied:
+    return false
+  for e in events:
+    let t = e.jget("type").getStr()
+    if t == "worker_error":
+      return false
+    if t == "tool" and e.hasKey("ok") and
+        e.jget("ok").kind == JBool and not e.jget("ok").getBool():
+      return false
+  true
+
+proc executionRecord*(skill: string, events: seq[JsonNode],
+                      replied: bool):
+    tuple[ok: bool, record: ExecutionRecord] =
+  ## One attributed execution as steps + signature, when it passes
+  ## the harvest filter. `ok=false` for executions that must not
+  ## vote: unreplied, worker-errored, or with a failed tool step.
+  if not isSuccessfulExecution(events, replied):
+    return (false, ExecutionRecord())
+  let steps = executionSteps(events)
+  if steps.len == 0:
+    # Answered without any loop step (a graph/quick path did the
+    # work): there is no procedure here to learn, and an empty
+    # signature would cluster unrelated step-free turns together.
+    return (false, ExecutionRecord())
+  (true, ExecutionRecord(skill: skill, steps: steps,
+    signature: signatureOf(steps)))
+
+proc consensusClusters*(executions: seq[ExecutionRecord]):
+    seq[ConsensusCluster] =
+  ## Group executions by (skill, signature), keeping only consensus:
+  ## signatures seen at least twice for the same skill. Sorted by
+  ## count descending, then skill, then signature — deterministic
+  ## output for reports and tests.
+  var clusters: seq[ConsensusCluster] = @[]
+  for ex in executions:
+    var found = -1
+    for i, c in clusters:
+      if c.skill == ex.skill and c.signature == ex.signature:
+        found = i
+        break
+    if found >= 0:
+      inc clusters[found].count
+    else:
+      clusters.add(ConsensusCluster(skill: ex.skill,
+        signature: ex.signature, steps: ex.steps, count: 1))
+  result = @[]
+  for c in clusters:
+    if c.count >= 2:
+      result.add(c)
+  # Insertion sort by (-count, skill, signature); the list is tiny
+  # (distinct procedures per skill), and a hand sort keeps imports
+  # out of this core — same style as the canonical JSON writer.
+  for i in 1 ..< result.len:
+    var j = i
+    while j > 0:
+      let a = result[j - 1]
+      let b = result[j]
+      let bFirst = b.count > a.count or
+        (b.count == a.count and (b.skill < a.skill or
+          (b.skill == a.skill and b.signature < a.signature)))
+      if not bFirst:
+        break
+      result[j - 1] = b
+      result[j] = a
+      dec j
+
+proc hasToolSteps*(steps: seq[StepDesc]): bool =
+  ## True when a consensus procedure contains tool steps — the
+  ## reportable blocker under today's llm+router-only manifest
+  ## kinds. Callers refuse distillation with this named, never
+  ## silently drop the steps.
+  for s in steps:
+    if s.kind == skTool:
+      return true
+  false
