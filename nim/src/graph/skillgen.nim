@@ -54,6 +54,8 @@ proc buildManifestJson(graph: SkillGraph): string =
       "outKey": n.outKey,
       "needs": n.needs
     }
+    if n.next.len > 0:
+      node["next"] = %n.next
     if n.kind == "tool":
       node["tool"] = %n.tool
       node["args"] = if n.args.kind == JObject: n.args else: newJObject()

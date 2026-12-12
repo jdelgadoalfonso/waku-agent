@@ -122,6 +122,33 @@ behavior, not procedure: they are left for router induction
 keep precedence whenever one translates. Everything else (S10
 translation rules, S11 fallthrough) is unchanged.
 
+S13: Router induction over divergent branches, on explicit edges.
+(a) Edge infrastructure: an llm/tool node may declare `next`
+(successor node name or `END`); one edge model is shared by the
+validator adjacency and `buildPluginGraph` — the pre-router chain
+is sequential as today, a router edges to its route destinations,
+and a node after the first router edges ONLY to its declared
+`next` (`END`/absent = terminal; this is what lets a branch be
+multi-step: today every post-router decl is jump-only, so a
+routed branch silently stops after its first node). `next` on a
+router, a non-string/empty `next`, or an unknown target is
+refused with a named reason. Legacy manifests without `next`
+keep today's behaviour exactly. (b) Induction: with >=2
+translatable exact clusters for one skill (top 4 by vote),
+distillation emits ONE manifest: the router first (`route`,
+reads `message`, needs llm), then each branch's translated nodes
+renamed `b<N>_`/`b<N>out<K>` (`reply` preserved) chained by
+`next` and ending `END`. Route guards are induced tokens: a
+`[a-z0-9]{3,}` word present in at least half of the branch's
+execution messages and absent from every other selected
+branch's messages (coverage desc, token asc) becomes
+`{key: message, op: contains, value: token}`; a branch with no
+discriminating token gets an unconditional route (the router's
+LLM fallback decides). The induced manifest is served only when
+`skillGraphProblems` is clean; otherwise distillation falls
+through to the single-cluster flow. One translatable cluster
+keeps the S10/S11 behaviour; aligned fallback unchanged.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -140,6 +167,8 @@ T8: S9 tool kind in skill subset — validator catalog + args/outKey rules (`ski
 T9: S10 consensus->manifest translation — arg-key capture + intersection (`skilldistill.nim`), `consensusToManifest`, pins in `test_skilldistill.nim` (validates through `validateSkillGraph`) — route: parent inline — commit: fc0a149
 T10: S11 propose wiring — trace harvest + body-section prompts (`skilldistill.nim`), `skillBodyOf`/`fnv1a64Hex` exported from `memory_live.nim`, distilled-first branch in `skillGraphPropose` (`dashboard.nim`), pins in `test_skilldistill.nim` + `test_dashboard.nim` — route: parent inline — commit: 06f1248
 T11: S12 subsequence alignment — pairwise-LCS candidates + support ranking + aligned fallback in `distilledManifestFor` (`skilldistill.nim`), pins in `test_skilldistill.nim` — route: parent inline — commit: 22f8686
+T12: S13a `next` edge infrastructure — `SkillNode.next` + adjacency/parse refusals (`skillgraph.nim`), manifest emission (`skillgen.nim`), decl parse + `buildPluginGraph` edges (`plugins.nim`), pins in `test_skillgraph.nim`/`test_skillgen.nim`/`test_plugin_graphs.nim` — route: parent inline — commit: pending
+T13: S13b router induction — `ExecutionRecord.message` + harvest capture, token guards + `routerManifestFor` + precedence in `distilledManifestFor` (`skilldistill.nim`), pins in `test_skilldistill.nim` + `test_dashboard.nim` — route: parent inline — commit: pending
 
 ## Log
 
@@ -157,3 +186,4 @@ L11: User: "vamos con el cableado en propose" — T10 wires the S10 translation 
 L12: T10 committed 06f1248 (S11). `distilledManifestFor` harvests raw trace events by S8 stamp against the CURRENT body hash (`skillBodyOf`/`fnv1a64Hex` now exported from memory_live; `scoredSkills` uses `skillBodyOf` verbatim), tries consensus clusters in vote order, and propose serves the first validator-clean translation as `draft_source: "distilled"` before the backend check — zero model calls, backend-less OK; stale-body, unattributed, unclosed/empty-reply and failed-tool executions never vote, and no valid distilled manifest falls through unchanged. 14 new pins (9 harvest/sections in test_skilldistill, 5 propose in test_dashboard). Neighbor suites green (140 OK); full `make nim-test` EXIT=0, 2473 OK / 0 FAILED (worker-run verification). RDD workspace assess: medium/under_budget, reviewDue=false. Frontend does not read `draft_source` yet (no JS change needed); a distilled-source label in the UI remains a possible follow-up. Live falsification on the user's dashboard still pending.
 L13: User: "dale" — in reply to the proposal to implement subsequence alignment next (weekly-brief-style long executions share no exact signature), leaving router induction for later. Scoped as S12/T11: exact clusters keep precedence; aligned candidates are the fallback.
 L14: T11 committed 22f8686 (S12). `alignedClusters` builds pairwise-LCS candidates (kind+name keys, deterministic backtrack), keeps those supported by >=2 executions (newest 48 per skill), ranks support > length > tool-step count > signature, intersects arg keys at greedy earliest embeddings, and `distilledManifestFor` tries them only after every exact cluster fails to translate. Design fix during RED: a bare `llm>llm` candidate (support 5 in the rescue fixture) outranked the real procedure on support alone, so all-llm candidates now require length >= 3. 5 new pins in test_skilldistill (ranking, fallback, exact precedence, loop-only-exact rescue, refusal). Neighbor suites green (140 OK, worker-run); full `make nim-test` EXIT=0, 2478 OK / 0 FAILED (worker-run). RDD workspace assess: medium/under_budget, reviewDue=false. Remaining from the distillation outline: router induction over divergent branches; live falsification on the user's dashboard still pending.
+L15: User: "vamos con la inducción del router" — the last deferred distillation item. Engine exploration found post-router decls are jump-only today (every existing router fixture uses single-node branches), so induction lands on explicit `next` edges (S13a/T12) shared by validator and engine, then token-guard induction (S13b/T13).

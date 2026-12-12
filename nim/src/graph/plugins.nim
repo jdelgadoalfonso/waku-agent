@@ -82,6 +82,11 @@ type
     inKeys*: seq[string]
     outKey*: string
     needs*: seq[string]
+    next*: string
+      ## S13a: explicit successor (node name or `END`) honoured only
+      ## after the first router — the edge that lets a routed
+      ## branch be multi-step. "" = none declared (legacy shape: a
+      ## post-router node is one jump away from the drain).
     routes*: seq[tuple[label, dst: string]]
       ## The declarative edges of a `router` entry, in declaration order:
       ## `route(state)` answers a label and the engine jumps to that label's
@@ -255,6 +260,28 @@ proc manifestDecls*(manifest: JsonNode, label: string): seq[PluginNodeDecl] =
   let pluginName = manifest["name"].getStr()
   for i in 0 ..< result.len:
     result[i].routes = routeList(defs[i], pluginName, names)
+    # S13a `next`: same refusal shape as routes — a successor the
+    # engine cannot resolve, or edges claimed by a router whose
+    # routes already are its edges, refuses the manifest at load.
+    let nx = defs[i].jget("next")
+    if nx.kind == JString:
+      result[i].next = nx.getStr()
+      if result[i].next.len == 0:
+        raise newException(CatchableError,
+          label & " node '" & result[i].name &
+          "': 'next' must be a non-empty node name or " & END)
+      if result[i].kind == "router":
+        raise newException(CatchableError,
+          label & " router '" & result[i].name &
+          "' must not declare 'next': its routes are its edges")
+      if result[i].next != END and result[i].next notin names:
+        raise newException(CatchableError,
+          label & " node '" & result[i].name &
+          "': 'next' names unknown node '" & result[i].next & "'")
+    elif nx.kind != JNull:
+      raise newException(CatchableError,
+        label & " node '" & result[i].name &
+        "': 'next' must be a string node name or " & END)
 
 proc loadPlugin*(path: string, host: ptr HostFns): LoadedPlugin =
   ## Open, gate, init, describe, validate. Raises (never nil) on any
@@ -522,7 +549,12 @@ proc buildPluginGraph*(plugin: LoadedPlugin, decls: seq[PluginNodeDecl],
   ## is a jump and not a dependency. An edge out of a router would draw a line
   ## the engine never follows, which is the lie this build refuses to chart.
   ##
-  ## A router with no routes is refused here: a router the engine cannot jump
+  ## After the router, a decl's declared `next` (S13a) edges it to
+## that successor (`END` = terminal), which is how a routed branch
+## chains step by step; without `next` the decl stays jump-only,
+## exactly as before. Validator and engine share this edge model.
+##
+## A router with no routes is refused here: a router the engine cannot jump
   ## from is a chart that cannot happen, and a wrong chart is worse than a
   ## refused one. The failure is per plugin and fail-open (`loadPluginGraphs`
   ## logs it and the rest keep working); a plugin whose graph refuses is never
@@ -553,6 +585,8 @@ proc buildPluginGraph*(plugin: LoadedPlugin, decls: seq[PluginNodeDecl],
       chained = false
     else:
       previous = name
+      if not chained and decl.next.len > 0 and decl.next != END:
+        result.addEdge(name, pluginNodeName(plugin, decl.next))
   if chained:
     result.addEdge(previous, END)
 

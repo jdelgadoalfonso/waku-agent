@@ -99,6 +99,10 @@ type
     outKey*: string
     needs*: seq[string]
     prompt*: string
+    next*: string
+      ## S13a: explicit successor node name (or "END") for llm/tool
+      ## nodes after the first router; "" = none declared. Routers
+      ## refuse it — their routes are their edges.
     tool*: string
       ## S9: the catalog tool name (kind `tool` only; "" otherwise).
     args*: JsonNode
@@ -217,17 +221,26 @@ proc parseRoutes(def: JsonNode, nodeName: string,
     result.add(route)
 
 proc buildAdjacency(nodes: seq[SkillNode]): Table[string, seq[string]] =
-  ## The one edge model: llm → next declared node (implicit linear flow);
-  ## router → route destinations only (no implicit next).
+  ## The one edge model, shared with `buildPluginGraph` (S13a):
+  ## before the first router, nodes chain sequentially (llm/tool →
+  ## next declared node); a router edges to its route destinations
+  ## only; after the first router, a node edges ONLY to its
+  ## declared `next` (`END`/absent = terminal) — that is what lets
+  ## a routed branch be multi-step instead of stopping after its
+  ## first node.
   for n in nodes:
     result[n.name] = @[]
+  var seenRouter = false
   for i, n in nodes:
     if n.kind == "router":
+      seenRouter = true
       for r in n.routes:
         if r.dst != "END":
           result[n.name].add(r.dst)
+    elif seenRouter:
+      if n.next.len > 0 and n.next != "END":
+        result[n.name].add(n.next)
     elif i < nodes.len - 1:
-      # llm flows implicitly to next declared node
       result[n.name].add(nodes[i + 1].name)
 
 proc promptPlaceholders(prompt: string): seq[string] =
@@ -503,6 +516,31 @@ proc parseCheckedGraph(manifest: JsonNode): SkillGraph =
           "skill graph tool node '" & n &
           "' must declare an outKey: its result has to land somewhere")
 
+    # S13a: explicit successor for post-router branch nodes. The
+    # name must resolve now that every node name is known; END is
+    # the terminal spelling. A router declaring `next` would lie
+    # about its edges (routes already are them), so it is refused.
+    var nextNode = ""
+    let nx = def.jget("next")
+    if nx.kind == JString:
+      nextNode = nx.getStr()
+      if nextNode.len == 0:
+        raise newException(SkillGraphError,
+          "skill graph node '" & n &
+          "': 'next' must be a non-empty node name or \"END\"")
+      if k.getStr() == "router":
+        raise newException(SkillGraphError,
+          "skill graph router '" & n &
+          "' must not declare 'next': its routes are its edges")
+      if nextNode != "END" and nextNode notin nodeNames:
+        raise newException(SkillGraphError,
+          "skill graph node '" & n & "': 'next' names unknown node '" &
+          nextNode & "'")
+    elif nx.kind != JNull:
+      raise newException(SkillGraphError,
+        "skill graph node '" & n &
+        "': 'next' must be a string node name or \"END\"")
+
     nodes.add(SkillNode(
       name: n,
       kind: k.getStr(),
@@ -510,6 +548,7 @@ proc parseCheckedGraph(manifest: JsonNode): SkillGraph =
       outKey: def.jget("outKey").getStr(""),
       needs: needs,
       prompt: prompt,
+      next: nextNode,
       tool: toolName,
       args: toolArgs,
       routes: routes

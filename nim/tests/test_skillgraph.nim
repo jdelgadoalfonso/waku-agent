@@ -839,6 +839,73 @@ suite "tool nodes (S9)":
        "outKey": "reply", "needs": ["tool"]}]}
     discard validateSkillGraph(graph)
 
+suite "S13a next edges (multi-step branches)":
+
+  proc branchGraph(b2InKeys: seq[string] = @["message"]): JsonNode =
+    %*{"name": "branches", "abi": 1, "nodes": [
+      {"name": "route", "kind": "router", "inKeys": ["message"],
+       "outKey": "", "needs": ["llm"],
+       "routes": [{"label": "b1", "dst": "b1_first",
+                   "when": {"key": "message", "op": "contains",
+                            "value": "cats"}},
+                  {"label": "b2", "dst": "b2_first"}]},
+      {"name": "b1_first", "kind": "llm", "inKeys": ["message"],
+       "outKey": "b1out1", "needs": ["llm"],
+       "prompt": "A one {{message}}", "next": "b1_second"},
+      {"name": "b1_second", "kind": "llm",
+       "inKeys": ["message", "b1out1"], "outKey": "reply",
+       "needs": ["llm"], "prompt": "A two {{b1out1}}", "next": "END"},
+      {"name": "b2_first", "kind": "llm", "inKeys": b2InKeys,
+       "outKey": "b2out1", "needs": ["llm"],
+       "prompt": "B one {{" & b2InKeys[0] & "}}", "next": "b2_second"},
+      {"name": "b2_second", "kind": "llm",
+       "inKeys": ["message", "b2out1"], "outKey": "reply",
+       "needs": ["llm"], "prompt": "B two {{b2out1}}", "next": "END"}]}
+
+  test "multi-step branches chained by next validate":
+    let graph = validateSkillGraph(branchGraph())
+    assert graph.nodes.len == 5
+    assert graph.nodes[1].next == "b1_second"
+    assert graph.nodes[2].next == "END"
+
+  test "a router declaring next is refused (routes are its edges)":
+    var g = branchGraph()
+    g["nodes"][0]["next"] = %"b2_first"
+    try:
+      discard validateSkillGraph(g)
+      check false
+    except SkillGraphError as e:
+      check e.msg.contains("next")
+
+  test "next naming an unknown node is refused":
+    var g = branchGraph()
+    g["nodes"][1]["next"] = %"nosuch"
+    try:
+      discard validateSkillGraph(g)
+      check false
+    except SkillGraphError as e:
+      check e.msg.contains("next") and e.msg.contains("nosuch")
+
+  test "a non-string next is refused":
+    var g = branchGraph()
+    g["nodes"][1]["next"] = %5
+    try:
+      discard validateSkillGraph(g)
+      check false
+    except SkillGraphError as e:
+      check e.msg.contains("next")
+
+  test "branch isolation: b2 cannot read a key b1 writes":
+    # Post-router adjacency is the explicit next chain only — b2's
+    # upstream is the router, never b1's last node.
+    try:
+      discard validateSkillGraph(branchGraph(b2InKeys = @["b1out1"]))
+      check false
+    except SkillGraphError as e:
+      check e.msg.contains("b1out1")
+
+suite "S13a next edges (multi-step branches) cont":
+
   test "the skill tool catalog matches the worker subset registry":
     # Drift pin: skillToolNames must stay exactly the names
     # buildWorkerTools can bind (gmail enabled, so the read pair is in).

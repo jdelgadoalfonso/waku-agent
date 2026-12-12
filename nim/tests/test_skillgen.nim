@@ -603,3 +603,63 @@ suite "S9 generated tool nodes":
     assert state["reply"].getStr() == "done"
     assert state["errors"].len == 0
     removeDir(dir)
+
+suite "S13a generated next edges":
+
+  test "a generated multi-step-branch plugin runs only the guarded branch":
+    let graph = validateSkillGraph(%*{
+      "name": "branches", "abi": 1, "nodes": [
+        {"name": "route", "kind": "router", "inKeys": ["message"],
+         "outKey": "", "needs": ["llm"],
+         "routes": [{"label": "b1", "dst": "b1_first",
+                     "when": {"key": "message", "op": "contains",
+                              "value": "cats"}},
+                    {"label": "b2", "dst": "b2_first"}]},
+        {"name": "b1_first", "kind": "llm", "inKeys": ["message"],
+         "outKey": "b1out1", "needs": ["llm"],
+         "prompt": "A one {{message}}", "next": "b1_second"},
+        {"name": "b1_second", "kind": "llm",
+         "inKeys": ["message", "b1out1"], "outKey": "reply",
+         "needs": ["llm"], "prompt": "A two {{b1out1}}", "next": "END"},
+        {"name": "b2_first", "kind": "llm", "inKeys": ["message"],
+         "outKey": "b2out1", "needs": ["llm"],
+         "prompt": "B one {{message}}", "next": "b2_second"},
+        {"name": "b2_second", "kind": "llm",
+         "inKeys": ["message", "b2out1"], "outKey": "reply",
+         "needs": ["llm"], "prompt": "B two {{b2out1}}", "next": "END"}]})
+    let source = generateSkillNim(graph)
+    let dir = getTempDir() / "waku-skillgen-nextedges"
+    createDir(dir)
+    let nimFile = dir / "branches.nim"
+    writeFile(nimFile, source)
+    let nim = findExe("nim")
+    let soFile = dir / "branches.so"
+    let (output, code) = execCmdEx(nim &
+      " c --app:lib --panics:off --hints:off -o:" & soFile & " " & nimFile)
+    assert code == 0, "next-edge skill failed to compile: " & output
+    var calls = 0
+    let texts = @["branch A step1", "branch A step2",
+      "branch B step1", "branch B step2"]
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      let text = texts[min(calls, texts.len - 1)]
+      inc calls
+      %*{"stop_reason": "end_turn", "usage": {"in": 5, "out": 2},
+          "content": [{"type": "text", "text": text}]},
+      stream: nil)
+    let table = newHostTable(client, ToolRegistry(), "m")
+    let plugin = loadPlugin(soFile, addr table[])
+    assert plugin.nodes[1].next == "b1_second"
+    assert plugin.nodes[2].next == "END"
+    assert plugin.nodes[4].next == "END"
+    let handle = nextHostHandle()
+    var state = %*{"message": "cats are great"}
+    try:
+      discard runGraph(buildPluginGraph(plugin, plugin.nodes, handle),
+        state)
+    finally:
+      expireHandle(handle)
+    assert state["errors"].len == 0, $state["errors"]
+    assert calls == 2, "expected only branch A's two llm calls, got " & $calls
+    assert state["b1out1"].getStr() == "branch A step1"
+    assert state["reply"].getStr() == "branch A step2"
+    removeDir(dir)
