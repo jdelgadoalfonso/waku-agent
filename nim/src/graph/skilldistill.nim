@@ -18,6 +18,11 @@
 ## the usual `validateSkillGraph` + approve + rehearsal gates still
 ## decide whether it may install, and anything not emittable
 ## (loop-only tools, delegations) refuses with every step named.
+## When no exact-signature cluster translates, S12 subsequence
+## alignment offers majority candidates (a step sequence that is a
+## subsequence of >=2 executions); steps outside the candidate are
+## divergent branch behavior, left for later router induction —
+## never silently claimed as covered.
 ##
 ## Honest limits of the current trace shape: llm response text and
 ## per-iteration prompts are not recorded, so replay-against-recorded
@@ -297,6 +302,164 @@ proc skillBodySections*(body: string): seq[string] =
   if current.strip().len > 0:
     result.add(current.strip())
 
+proc stepSignatureKey(s: StepDesc): string =
+  case s.kind
+  of skLlm: "llm"
+  of skTool: "tool:" & s.name
+  of skDelegate: "delegate:" & s.name
+
+proc lcsSteps(a, b: seq[StepDesc]): seq[StepDesc] =
+  ## Longest common subsequence by step key (kind+name), classic DP.
+  ## Backtrack ties skip `a`'s step first (`>=`), so the result is
+  ## deterministic for a given pair order.
+  let n = a.len
+  let m = b.len
+  var dp = newSeq[seq[int]](n + 1)
+  for i in 0 .. n:
+    dp[i] = newSeq[int](m + 1)
+  for i in 1 .. n:
+    for j in 1 .. m:
+      if stepSignatureKey(a[i - 1]) == stepSignatureKey(b[j - 1]):
+        dp[i][j] = dp[i - 1][j - 1] + 1
+      else:
+        dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
+  var i = n
+  var j = m
+  while i > 0 and j > 0:
+    if stepSignatureKey(a[i - 1]) == stepSignatureKey(b[j - 1]):
+      result.add(a[i - 1])
+      dec i
+      dec j
+    elif dp[i - 1][j] >= dp[i][j - 1]:
+      dec i
+    else:
+      dec j
+  for k in 0 ..< result.len div 2:
+    swap(result[k], result[result.len - 1 - k])
+
+proc embeddingPositions(candidate, execSteps: seq[StepDesc]): seq[int] =
+  ## Greedy earliest embedding of `candidate` in one execution;
+  ## @[] when it is not a subsequence. Candidates here are always
+  ## length >= 2, so an empty result unambiguously means no match.
+  var start = 0
+  for cs in candidate:
+    var found = -1
+    for idx in start ..< execSteps.len:
+      if stepSignatureKey(execSteps[idx]) == stepSignatureKey(cs):
+        found = idx
+        break
+    if found < 0:
+      return @[]
+    result.add(found)
+    start = found + 1
+
+proc alignedClusters*(executions: seq[ExecutionRecord]):
+    seq[ConsensusCluster] =
+  ## S12: majority subsequences across executions of one skill.
+  ## Candidates are the pairwise LCS results (length >= 2, never an
+  ## exact execution signature — exact clusters are tried first),
+  ## kept when at least 2 executions carry them as a subsequence.
+  ## Ranked by support descending, length descending, tool-step
+  ## count descending (the more specific procedure wins ties over
+  ## a bare llm chain), then skill/signature ascending. Arg keys
+  ## intersect across supporting executions at their greedy
+  ## earliest embeddings. Work is bounded: only the newest 48
+  ## executions of a skill take part. Bare all-llm candidates need
+  ## length >= 3: `llm>llm` is a subsequence of nearly every
+  ## multi-step execution and would outrank real procedures on
+  ## support alone.
+  proc toolCount(c: ConsensusCluster): int =
+    for s in c.steps:
+      if s.kind == skTool:
+        inc result
+  proc before(a, b: ConsensusCluster): bool =
+    if a.count != b.count:
+      return a.count > b.count
+    if a.steps.len != b.steps.len:
+      return a.steps.len > b.steps.len
+    if toolCount(a) != toolCount(b):
+      return toolCount(a) > toolCount(b)
+    if a.skill != b.skill:
+      return a.skill < b.skill
+    a.signature < b.signature
+
+  var skills: seq[string] = @[]
+  var groups: seq[seq[ExecutionRecord]] = @[]
+  for ex in executions:
+    var gi = -1
+    for i, s in skills:
+      if s == ex.skill:
+        gi = i
+        break
+    if gi < 0:
+      skills.add(ex.skill)
+      groups.add(@[])
+      gi = groups.len - 1
+    groups[gi].add(ex)
+  for gi, groupAll in groups:
+    var group = groupAll
+    if group.len > 48:
+      group = group[group.len - 48 .. ^1]
+    if group.len < 2:
+      continue
+    var exactSigs: seq[string] = @[]
+    for ex in group:
+      if ex.signature notin exactSigs:
+        exactSigs.add(ex.signature)
+    var candSigs: seq[string] = @[]
+    var candSteps: seq[seq[StepDesc]] = @[]
+    for i in 0 ..< group.len:
+      for j in i + 1 ..< group.len:
+        let l = lcsSteps(group[i].steps, group[j].steps)
+        if l.len < 2:
+          continue
+        if l.len == 2:
+          var hasNonLlm = false
+          for s in l:
+            if s.kind != skLlm:
+              hasNonLlm = true
+          if not hasNonLlm:
+            continue
+        let sig = signatureOf(l)
+        if sig in exactSigs or sig in candSigs:
+          continue
+        candSigs.add(sig)
+        candSteps.add(l)
+    for ci, sig in candSigs:
+      let cand = candSteps[ci]
+      var support = 0
+      var argKeys: seq[seq[string]] = @[]
+      for pos in 0 ..< cand.len:
+        argKeys.add(@[])
+      var first = true
+      for ex in group:
+        let emb = embeddingPositions(cand, ex.steps)
+        if emb.len != cand.len:
+          continue
+        inc support
+        if first:
+          for pos in 0 ..< cand.len:
+            argKeys[pos] = ex.steps[emb[pos]].argKeys
+          first = false
+        else:
+          for pos in 0 ..< cand.len:
+            argKeys[pos] = intersectKeys(argKeys[pos],
+              ex.steps[emb[pos]].argKeys)
+      if support < 2:
+        continue
+      var steps = cand
+      for pos in 0 ..< cand.len:
+        steps[pos].argKeys = argKeys[pos]
+      result.add(ConsensusCluster(skill: skills[gi], signature: sig,
+        steps: steps, count: support))
+  for i in 1 ..< result.len:
+    let key = result[i]
+    var j = i - 1
+    while j >= 0 and before(key, result[j]):
+      result[j + 1] = result[j]
+      dec j
+    result[j + 1] = key
+
 proc distilledManifestFor*(events: seq[JsonNode], stampName,
     manifestName, bodyHash: string, tasks: seq[string] = @[],
     prompts: seq[string] = @[]):
@@ -345,15 +508,25 @@ proc distilledManifestFor*(events: seq[JsonNode], stampName,
         attributed = false
       elif kind != "text":
         current.add(ev)
-  let clusters = consensusClusters(executions)
-  if clusters.len == 0:
-    return (false, newJObject(), @["no consensus execution for skill '" &
-      stampName & "' at body " & bodyHash])
-  for cluster in clusters:
+  var firstProblems: seq[string] = @[]
+  for cluster in consensusClusters(executions):
     let (okT, manifest, problems) = consensusToManifest(cluster,
       tasks, prompts)
     if okT:
       return (true, manifest, @[])
-    if result.problems.len == 0:
-      result.problems = problems
-  (false, newJObject(), result.problems)
+    if firstProblems.len == 0:
+      firstProblems = problems
+  # S12: no exact cluster translated — try the majority
+  # subsequences before giving up. Exact keeps precedence whenever
+  # it translates, so alignment only ever rescues.
+  for cluster in alignedClusters(executions):
+    let (okT, manifest, problems) = consensusToManifest(cluster,
+      tasks, prompts)
+    if okT:
+      return (true, manifest, @[])
+    if firstProblems.len == 0:
+      firstProblems = problems
+  if firstProblems.len == 0:
+    firstProblems = @["no consensus execution for skill '" &
+      stampName & "' at body " & bodyHash]
+  (false, newJObject(), firstProblems)

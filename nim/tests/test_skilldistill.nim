@@ -330,3 +330,81 @@ suite "skill distillation harvest + body sections (S11)":
     assert not ok
     assert problems.len == 1
     assert "self_inventory" in problems[0]
+
+suite "skill distillation subsequence alignment (S12)":
+
+  proc aTool(name: string, args: JsonNode): JsonNode =
+    %*{"type": "tool", "tool": name, "ok": true, "args": args}
+
+  proc aTurn(stamp: string, mid: seq[JsonNode]): seq[JsonNode] =
+    result = @[%*{"type": "turn_start", "turn_id": "t",
+      "user_message": "hi", "skills": [stamp]}]
+    result.add(mid)
+    result.add(%*{"type": "turn_end", "reply": "done"})
+
+  proc aEvents(runs: seq[seq[JsonNode]], stamp = "greeter@abc123"): seq[JsonNode] =
+    for run in runs:
+      result.add(aTurn(stamp, run))
+
+  # Three executions of one long procedure with divergent detours:
+  # no two signatures match, but llm>search_web>llm is a subsequence
+  # of all three (support 3), while llm>search_web>llm>llm fits only
+  # two — support must beat length.
+  let runA = @[llmEv(), aTool("search_web", %*{"query": "a"}), llmEv(),
+    aTool("fetch_url", %*{"url": "u"}), llmEv()]
+  let runB = @[llmEv(), aTool("fetch_url", %*{"url": "u"}), llmEv(),
+    aTool("search_web", %*{"query": "b"}), llmEv()]
+  let runC = @[llmEv(), aTool("search_web", %*{"query": "c", "id": "i"}),
+    llmEv(), aTool("gmail_search", %*{"query": "g"}), llmEv()]
+
+  test "alignedClusters ranks by support then tool specificity":
+    var execs: seq[ExecutionRecord] = @[]
+    for run in @[runA, runB, runC]:
+      let (ok, r) = executionRecord("greeter", run, replied = true)
+      assert ok
+      execs.add(r)
+    let clusters = alignedClusters(execs)
+    assert clusters.len >= 1
+    assert clusters[0].signature == "llm>tool:search_web>llm"
+    assert clusters[0].count == 3
+    assert clusters[0].steps.len == 3
+    assert clusters[0].steps[1].argKeys == @["query"]
+    let again = alignedClusters(execs)
+    assert again[0].signature == clusters[0].signature
+    assert again.len == clusters.len
+
+  test "distillation falls back to the aligned candidate":
+    let (ok, manifest, problems) = distilledManifestFor(
+      aEvents(@[runA, runB, runC]),
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("tool").getStr() == "search_web"
+    assert nodes[1].jget("args") == %*{"query": "{{out1}}"}
+    discard validateSkillGraph(manifest)
+
+  test "an exact cluster keeps precedence over an aligned candidate":
+    let llmOnly = @[llmEv(), llmEv()]
+    let (ok, manifest, problems) = distilledManifestFor(
+      aEvents(@[runA, runB, runC, llmOnly, llmOnly]),
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert ok, $problems
+    assert manifest.jget("nodes").len == 1
+
+  test "aligned rescues when the exact cluster is loop-only":
+    let loopRun = @[llmEv(), toolEv("self_inventory"), llmEv()]
+    let (ok, manifest, problems) = distilledManifestFor(
+      aEvents(@[loopRun, loopRun, runA, runB, runC]),
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert ok, $problems
+    assert manifest.jget("nodes").len == 3
+    assert manifest.jget("nodes")[1].jget("tool").getStr() == "search_web"
+
+  test "no shared subsequence of length >= 2 refuses":
+    let (ok, _, problems) = distilledManifestFor(
+      aEvents(@[@[llmEv()], runA]),
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert not ok
+    assert problems.len >= 1
+    assert "no consensus" in problems[0]

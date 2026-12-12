@@ -103,6 +103,25 @@ the existing flow unchanged (skeleton, bounded redraft, skeleton
 fallback, honest backend errors). Approve is untouched: it still
 compiles exactly the JSON the human submitted.
 
+S12: Subsequence alignment fallback. When no exact-signature
+cluster translates, propose may fall back to an aligned candidate:
+a step sequence (by kind+name) that is a subsequence of at least
+2 successful attributed executions of the skill, of length >= 2
+(a bare all-llm candidate needs length >= 3: a two-llm chain is a
+subsequence of nearly every execution and says nothing),
+and not itself an exact execution signature. Candidates come from
+pairwise LCS over the executions (bounded work: newest 48 per
+skill), ranked by support descending, then length descending,
+then tool-step count descending (the more specific observed
+procedure wins ties over a bare llm chain), then signature
+ascending — deterministic. Arg keys are the
+intersection across supporting executions at greedy earliest
+embeddings. Divergent steps outside the candidate are branch
+behavior, not procedure: they are left for router induction
+(S13, later), never silently claimed as covered. Exact clusters
+keep precedence whenever one translates. Everything else (S10
+translation rules, S11 fallthrough) is unchanged.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -120,6 +139,7 @@ T7: S8 bounded instrumentation — skill attribution stamp (`trace.nim`, `sessio
 T8: S9 tool kind in skill subset — validator catalog + args/outKey rules (`skillgraph.nim`), generator `genToolNode` + template version bump (`skillgen.nim`), rehearsal gmail threading (`dashboard.nim`), tests + drift pin — route: parent inline — commit: af3a82e
 T9: S10 consensus->manifest translation — arg-key capture + intersection (`skilldistill.nim`), `consensusToManifest`, pins in `test_skilldistill.nim` (validates through `validateSkillGraph`) — route: parent inline — commit: fc0a149
 T10: S11 propose wiring — trace harvest + body-section prompts (`skilldistill.nim`), `skillBodyOf`/`fnv1a64Hex` exported from `memory_live.nim`, distilled-first branch in `skillGraphPropose` (`dashboard.nim`), pins in `test_skilldistill.nim` + `test_dashboard.nim` — route: parent inline — commit: 06f1248
+T11: S12 subsequence alignment — pairwise-LCS candidates + support ranking + aligned fallback in `distilledManifestFor` (`skilldistill.nim`), pins in `test_skilldistill.nim` — route: parent inline — commit: pending
 
 ## Log
 
@@ -135,3 +155,4 @@ L9: User: "ok, vamos a meter este slice" — the distillation->manifest slice as
 L10: T9 committed fc0a149 (S10). `StepDesc.argKeys` captures sorted tool arg KEY names (values never read; signature unchanged), `consensusClusters` intersects them per step position, and `consensusToManifest(cluster, tasks, prompts)` emits llm nodes (message + prev outKey, caller section prompts by llm-step order, generic continuation prompt when a section is missing) and subset tool nodes (args templated to prev outKey, `{{message}}` when first), outKeys `out<N>`/`reply`; loop-only tools and delegations refuse with every step named. 9 new pins in test_skilldistill (emitted manifests pass `validateSkillGraph`; refusal naming; intersection; no recorded values anywhere). Neighbor suites green (skillgraph/skillgen/skillcache/skillcompile/skillinstall); full `make nim-test` EXIT=0, 2459 OK / 0 FAILED. RDD workspace assess: medium/under_budget, reviewDue=false, writer self-verification stands. Core only — no dashboard wiring yet: a caller still has to harvest attributed executions and supply section prompts (propose integration is a later slice).
 L11: User: "vamos con el cableado en propose" — T10 wires the S10 translation into skillGraphPropose as a distilled-first draft source (S11), falling through to the existing skeleton/redraft flow whenever distillation does not produce a valid manifest.
 L12: T10 committed 06f1248 (S11). `distilledManifestFor` harvests raw trace events by S8 stamp against the CURRENT body hash (`skillBodyOf`/`fnv1a64Hex` now exported from memory_live; `scoredSkills` uses `skillBodyOf` verbatim), tries consensus clusters in vote order, and propose serves the first validator-clean translation as `draft_source: "distilled"` before the backend check — zero model calls, backend-less OK; stale-body, unattributed, unclosed/empty-reply and failed-tool executions never vote, and no valid distilled manifest falls through unchanged. 14 new pins (9 harvest/sections in test_skilldistill, 5 propose in test_dashboard). Neighbor suites green (140 OK); full `make nim-test` EXIT=0, 2473 OK / 0 FAILED (worker-run verification). RDD workspace assess: medium/under_budget, reviewDue=false. Frontend does not read `draft_source` yet (no JS change needed); a distilled-source label in the UI remains a possible follow-up. Live falsification on the user's dashboard still pending.
+L13: User: "dale" — in reply to the proposal to implement subsequence alignment next (weekly-brief-style long executions share no exact signature), leaving router induction for later. Scoped as S12/T11: exact clusters keep precedence; aligned candidates are the fallback.
