@@ -87,6 +87,22 @@ refuses the whole translation with every blocking step named
 alignment, no router induction this slice. The emitted manifest
 still has to pass the S3 validator, approve and rehearsal gates.
 
+S11: Propose wiring. Before any model call, propose tries the
+distilled path: harvest attributed successful executions from the
+home traces (`cachedTraceEvents`), where attribution is the S8
+stamp `slug@fnv1a64(body)` with the body-hash of the CURRENT
+SKILL.md (stale-body executions never vote), cluster by consensus
+(S10), and translate the best translatable cluster. Section
+prompts come from splitting the current body on `## ` headings in
+order. A distilled manifest that passes `skillGraphProblems`
+after fact injection returns as the draft with
+`draft_source: "distilled"` and zero model calls — including when
+no draft backend is wired. No consensus, no translatable cluster,
+or a distilled manifest the validator refuses falls through to
+the existing flow unchanged (skeleton, bounded redraft, skeleton
+fallback, honest backend errors). Approve is untouched: it still
+compiles exactly the JSON the human submitted.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -103,6 +119,7 @@ T6: Distillation experiment — step signatures + consensus clustering core (`ni
 T7: S8 bounded instrumentation — skill attribution stamp (`trace.nim`, `session.nim`, `app.nim`, `memory_live.nim`) + per-iteration llm capture (`loop.nim`) + tests — route: parent inline — commit: d73fa21
 T8: S9 tool kind in skill subset — validator catalog + args/outKey rules (`skillgraph.nim`), generator `genToolNode` + template version bump (`skillgen.nim`), rehearsal gmail threading (`dashboard.nim`), tests + drift pin — route: parent inline — commit: af3a82e
 T9: S10 consensus->manifest translation — arg-key capture + intersection (`skilldistill.nim`), `consensusToManifest`, pins in `test_skilldistill.nim` (validates through `validateSkillGraph`) — route: parent inline — commit: fc0a149
+T10: S11 propose wiring — trace harvest + body-section prompts (`skilldistill.nim`), `skillBodyOf`/`fnv1a64Hex` exported from `memory_live.nim`, distilled-first branch in `skillGraphPropose` (`dashboard.nim`), pins in `test_skilldistill.nim` + `test_dashboard.nim` — route: parent inline — commit: pending
 
 ## Log
 
@@ -116,3 +133,4 @@ L7: User: "ahora tenemos que acometer el gap de la parte de herramientas" — T8
 L8: T8 committed af3a82e. Runtime boundary already existed (worker-live-tools T3: subset registry + per-node allowed + run_graph experimental gate), so S9 only widens the skill subset: catalog `search_web`/`fetch_url`/`gmail_search`/`gmail_read` drift-pinned against `buildWorkerTools`; kind/need correspondence (llm↔tool cross-declarations refused, keeping the old "rejects needs tool" pin meaningful); tool args placeholders/dataflow and reply answerability via any node; template v2 (golden `A61043460D75FB3A`); rehearsal threads box `settings.gmail`. Suites green: skillgraph 64, skillgen (tool execution with fake registry), skillcache, skillcompile, skillinstall, dashboard (incl. tool-rehearsal refusal pin). Distillation translation (consensus -> tool-node manifest) and loop-only tools (`self_inventory`, `run_graph`, engram, calendar) remain open.
 L9: User: "ok, vamos a meter este slice" — the distillation->manifest slice as scoped in the preceding proposal: exact-consensus clusters only, llm + worker-subset tool emission, named refusal for everything else, no subsequence alignment or router induction.
 L10: T9 committed fc0a149 (S10). `StepDesc.argKeys` captures sorted tool arg KEY names (values never read; signature unchanged), `consensusClusters` intersects them per step position, and `consensusToManifest(cluster, tasks, prompts)` emits llm nodes (message + prev outKey, caller section prompts by llm-step order, generic continuation prompt when a section is missing) and subset tool nodes (args templated to prev outKey, `{{message}}` when first), outKeys `out<N>`/`reply`; loop-only tools and delegations refuse with every step named. 9 new pins in test_skilldistill (emitted manifests pass `validateSkillGraph`; refusal naming; intersection; no recorded values anywhere). Neighbor suites green (skillgraph/skillgen/skillcache/skillcompile/skillinstall); full `make nim-test` EXIT=0, 2459 OK / 0 FAILED. RDD workspace assess: medium/under_budget, reviewDue=false, writer self-verification stands. Core only — no dashboard wiring yet: a caller still has to harvest attributed executions and supply section prompts (propose integration is a later slice).
+L11: User: "vamos con el cableado en propose" — T10 wires the S10 translation into skillGraphPropose as a distilled-first draft source (S11), falling through to the existing skeleton/redraft flow whenever distillation does not produce a valid manifest.

@@ -227,3 +227,106 @@ suite "skill distillation consensus -> manifest (S10)":
       ConsensusCluster(skill: "greeter", signature: "", steps: @[], count: 2))
     assert not ok
     assert problems.len == 1
+
+suite "skill distillation harvest + body sections (S11)":
+
+  proc hTool(name: string, args: JsonNode, ok = true): JsonNode =
+    %*{"type": "tool", "tool": name, "ok": ok, "args": args}
+
+  proc hTurn(stamp: string, mid: seq[JsonNode], reply = "done",
+             closed = true): seq[JsonNode] =
+    result = @[%*{"type": "turn_start", "turn_id": "t",
+      "user_message": "hi"}]
+    if stamp.len > 0:
+      result[0]["skills"] = %[stamp]
+    result.add(mid)
+    if closed:
+      result.add(%*{"type": "turn_end", "reply": reply})
+
+  proc hEvents(turns: seq[seq[JsonNode]]): seq[JsonNode] =
+    for turn in turns:
+      result.add(turn)
+
+  let searchRun = @[llmEv(), hTool("search_web", %*{"query": "x"}), llmEv()]
+
+  test "body sections split on ## headings, intro first, blanks dropped":
+    let sections = skillBodySections(
+      "# Title\nIntro text.\n\n## Plan\nPlan carefully.\n\n## Finish\nFinish neatly.\n")
+    assert sections.len == 3
+    assert "Intro text." in sections[0]
+    assert sections[1].startsWith("## Plan")
+    assert "Plan carefully." in sections[1]
+    assert sections[2].startsWith("## Finish")
+
+  test "a headingless body is one section; a blank body is none":
+    assert skillBodySections("Just do it.") == @["Just do it."]
+    assert skillBodySections("  \n\n").len == 0
+
+  test "two attributed successful turns distill into a valid manifest":
+    let events = hEvents(@[
+      hTurn("greeter@abc123", searchRun),
+      hTurn("greeter@abc123", searchRun)])
+    let (ok, manifest, problems) = distilledManifestFor(events,
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123",
+      prompts = @["Plan the search.", "Answer from it."])
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("tool").getStr() == "search_web"
+    assert "Plan the search." in nodes[0].jget("prompt").getStr()
+    assert "Answer from it." in nodes[2].jget("prompt").getStr()
+    discard validateSkillGraph(manifest)
+
+  test "executions of a stale body version never vote":
+    let events = hEvents(@[
+      hTurn("greeter@oldhash", searchRun),
+      hTurn("greeter@oldhash", searchRun)])
+    let (ok, _, _) = distilledManifestFor(events,
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert not ok
+
+  test "unattributed turns never vote":
+    let events = hEvents(@[hTurn("", searchRun), hTurn("", searchRun)])
+    let (ok, _, _) = distilledManifestFor(events,
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert not ok
+
+  test "an unclosed turn and an empty-reply turn do not vote":
+    let events = hEvents(@[
+      hTurn("greeter@abc123", searchRun, closed = false),
+      hTurn("greeter@abc123", searchRun, reply = ""),
+      hTurn("greeter@abc123", searchRun)])
+    let (ok, _, _) = distilledManifestFor(events,
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert not ok
+
+  test "a turn whose tool call failed does not vote":
+    let failedRun = @[llmEv(), hTool("search_web", %*{"query": "x"}, ok = false), llmEv()]
+    let events = hEvents(@[
+      hTurn("greeter@abc123", failedRun),
+      hTurn("greeter@abc123", searchRun)])
+    let (ok, _, _) = distilledManifestFor(events,
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert not ok
+
+  test "the best translatable cluster wins; untranslatable ones are tried past":
+    let loopRun = @[llmEv(), toolEv("self_inventory"), llmEv()]
+    let events = hEvents(@[
+      hTurn("greeter@abc123", loopRun), hTurn("greeter@abc123", loopRun),
+      hTurn("greeter@abc123", loopRun),
+      hTurn("greeter@abc123", searchRun), hTurn("greeter@abc123", searchRun)])
+    let (ok, manifest, _) = distilledManifestFor(events,
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert ok
+    assert manifest.jget("nodes").len == 3
+    assert manifest.jget("nodes")[1].jget("tool").getStr() == "search_web"
+
+  test "a loop-only consensus alone refuses with the tool named":
+    let loopRun = @[llmEv(), toolEv("self_inventory"), llmEv()]
+    let events = hEvents(@[
+      hTurn("greeter@abc123", loopRun), hTurn("greeter@abc123", loopRun)])
+    let (ok, _, problems) = distilledManifestFor(events,
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert not ok
+    assert problems.len == 1
+    assert "self_inventory" in problems[0]

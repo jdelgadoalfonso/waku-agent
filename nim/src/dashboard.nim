@@ -106,6 +106,7 @@ import ./memory_admin
 import ./judgment_cases
 import ./memory_arena
 import ./memory_live
+import ./graph/skilldistill
 import ./pricing
 import ./providers
 import ./registry
@@ -2208,10 +2209,13 @@ proc skillRedraftPrompt(skillDoc: string, reasons: seq[string]): string =
 
 proc skillGraphPropose*(d: DashboardDeps, payload: JsonNode): JsonNode =
   ## S14a: draft a skill graph from `<home>/skills/<slug>/SKILL.md`.
-  ## The model writes the graph and `skillGraphProblems` — the same
-  ## boundary compilation runs — decides whether the draft is shown;
-  ## its named reasons feed a bounded redraft (S4), and a draft that
-  ## still refuses falls back to the deterministic skeleton.
+  ## S11: a distilled manifest from this skill's own successful
+  ## executions (consensus over stamped traces) is tried first and
+  ## needs no model at all; failing that, the model writes the
+  ## graph and `skillGraphProblems` — the same boundary compilation
+  ## runs — decides whether the draft is shown; its named reasons
+  ## feed a bounded redraft (S4), and a draft that still refuses
+  ## falls back to the deterministic skeleton.
   ## Nothing here compiles or writes a plugin: the plugin comes from
   ## `skill_graph_approve` and the JSON a human submitted there.
   let slug = jsonStr(payload.jget("skill")).strip()
@@ -2222,13 +2226,6 @@ proc skillGraphPropose*(d: DashboardDeps, payload: JsonNode): JsonNode =
   if not fileExists(doc):
     return %*{"ok": false, "error": "no skill named '" & slug &
       "' in this home: there is no " & doc}
-  if d.skillGraphDraftFn.isNil:
-    return %*{"ok": false, "error": "no model backend is wired in the Nim " &
-      "port — the graph draft behind \"Propose a graph\" is not connected " &
-      "in this process"}
-  # `small_model or model`, like the judge's `judge_client`: a home with
-  # no small model still drafts with the model every turn already uses.
-  let model = if d.smallModel.len > 0: d.smallModel else: d.model
   # Read outside the call: a SKILL.md that cannot be read is not a model
   # failure, and it must not be reported as one.
   let skillDoc = readFile(doc)
@@ -2243,6 +2240,31 @@ proc skillGraphPropose*(d: DashboardDeps, payload: JsonNode): JsonNode =
   let derivedName = derivedSkillName(slug, skillDoc)
   let parsedTasks = skillTasks(frontmatterOf(skillDoc))
   let derivedTasks = if parsedTasks.ok: parsedTasks.items else: @[]
+  # S11: distilled first. Successful executions of this exact body,
+  # attributed by their S8 stamps in the cached traces, vote a
+  # consensus down to a manifest (S10) with zero model calls —
+  # observed behavior beats an invented draft, and it answers even
+  # with no backend wired. No valid distilled manifest falls
+  # through to the skeleton/model flow below unchanged.
+  let distilledBody = skillBodyOf(skillDoc)
+  let (distilledOk, distilled0, _) = distilledManifestFor(
+    (cachedTraceEvents(d.home)).events,
+    stampName = slug, manifestName = derivedName,
+    bodyHash = fnv1a64Hex(distilledBody), tasks = derivedTasks,
+    prompts = skillBodySections(distilledBody))
+  var distilled = distilled0
+  if distilledOk:
+    discard injectSkillFacts(distilled, derivedName, derivedTasks)
+    if skillGraphProblems(distilled).len == 0:
+      return %*{"ok": true, "skill": slug, "graph": $distilled,
+        "draft_source": "distilled"}
+  if d.skillGraphDraftFn.isNil:
+    return %*{"ok": false, "error": "no model backend is wired in the Nim " &
+      "port — the graph draft behind \"Propose a graph\" is not connected " &
+      "in this process"}
+  # `small_model or model`, like the judge's `judge_client`: a home with
+  # no small model still drafts with the model every turn already uses.
+  let model = if d.smallModel.len > 0: d.smallModel else: d.model
   var promptText = skillGraphDraftPrompt & skillDoc
   for attempt in 0 ..< 3:
     var answer: JsonNode

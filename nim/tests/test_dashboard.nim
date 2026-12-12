@@ -26,6 +26,7 @@ import ../src/graph/hostfns
 import ../src/tools
 from ../src/graph/registry import pluginGraph
 import ../src/memory
+import ../src/memory_live
 import ../src/observability
 import factstore_fakes
 import ../src/pricing
@@ -3215,6 +3216,103 @@ suite "T7a2 the dashboard's own draft backend":
       """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
     assert not node["ok"].getBool()
     assert "no model backend" in node["error"].getStr().toLowerAscii()
+    removeDir(root)
+
+suite "skill graph propose distillation (S11)":
+
+  proc writeDistillTraces(root, stamp, tool: string) =
+    createDir(root / "traces")
+    var lines: seq[string] = @[]
+    for turn in ["t1", "t2"]:
+      lines.add($(%*{"type": "turn_start", "turn_id": turn,
+        "user_message": "tidy please", "skills": [stamp]}))
+      lines.add($(%*{"type": "llm", "iteration": 1}))
+      lines.add($(%*{"type": "tool", "tool": tool, "ok": true,
+        "args": {"query": "secret-x"}}))
+      lines.add($(%*{"type": "llm", "iteration": 2}))
+      lines.add($(%*{"type": "turn_end", "reply": "tidied"}))
+    writeFile(root / "traces" / "2026-01-01.jsonl", lines.join("\n") & "\n")
+
+  proc tidyStamp(root: string): string =
+    "tidy@" & fnv1a64Hex(skillBodyOf(
+      readFile(root / "skills" / "tidy" / "SKILL.md")))
+
+  test "propose serves the distilled manifest and never calls the model":
+    let root = skillHome("waku-dash-graphpropose-distilled")
+    writeDistillTraces(root, tidyStamp(root), "search_web")
+    var d = testDeps(root, root / "static")
+    var calls = 0
+    d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
+      inc calls
+      %*{"text": tidyDraft, "in": 1, "out": 1}
+    let node = parseJson(handlePost(d, "/api/memory",
+      """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node.jget("draft_source").getStr() == "distilled"
+    assert calls == 0, "the model was called despite a distilled draft"
+    let graph = parseJson(node["graph"].getStr())
+    assert graph["name"].getStr() == "tidy"
+    assert graph["nodes"].len == 3
+    assert graph["nodes"][1]["tool"].getStr() == "search_web"
+    assert "secret-x" notin node["graph"].getStr()
+    assert skillGraphProblems(graph).len == 0
+    assert pluginFiles(root) == @["<no plugins folder>"]
+    removeDir(root)
+
+  test "a distilled draft answers even with no model backend wired":
+    let root = skillHome("waku-dash-graphpropose-distilled-nobackend")
+    writeDistillTraces(root, tidyStamp(root), "search_web")
+    var d = testDeps(root, root / "static")
+    assert d.skillGraphDraftFn.isNil
+    let node = parseJson(handlePost(d, "/api/memory",
+      """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node.jget("draft_source").getStr() == "distilled"
+    removeDir(root)
+
+  test "stale-body executions fall through to the model draft":
+    let root = skillHome("waku-dash-graphpropose-distilled-stale")
+    writeDistillTraces(root, "tidy@0000000000000000", "search_web")
+    var d = testDeps(root, root / "static")
+    var calls = 0
+    d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
+      inc calls
+      %*{"text": tidyDraft, "in": 1, "out": 1}
+    let node = parseJson(handlePost(d, "/api/memory",
+      """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert calls == 1
+    assert node["graph"].getStr() == tidyDraft
+    removeDir(root)
+
+  test "a loop-only consensus falls through to the model draft":
+    let root = skillHome("waku-dash-graphpropose-distilled-looponly")
+    writeDistillTraces(root, tidyStamp(root), "self_inventory")
+    var d = testDeps(root, root / "static")
+    d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
+      %*{"text": tidyDraft, "in": 1, "out": 1}
+    let node = parseJson(handlePost(d, "/api/memory",
+      """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node["graph"].getStr() == tidyDraft
+    removeDir(root)
+
+  test "section prompts from the body land on the llm nodes in order":
+    let root = freshDir("waku-dash-graphpropose-distilled-sections")
+    createDir(root / "static")
+    createDir(root / "skills" / "tidy")
+    let docText = "---\nname: tidy\ndescription: tidies text\n---\n\n" &
+      "Intro text.\n\n## Plan\nPlan carefully.\n\n## Finish\nFinish neatly.\n"
+    writeFile(root / "skills" / "tidy" / "SKILL.md", docText)
+    writeDistillTraces(root, tidyStamp(root), "search_web")
+    var d = testDeps(root, root / "static")
+    let node = parseJson(handlePost(d, "/api/memory",
+      """{"action": "skill_graph_propose", "skill": "tidy"}""")[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node.jget("draft_source").getStr() == "distilled"
+    let graph = parseJson(node["graph"].getStr())
+    assert "Intro text." in graph["nodes"][0]["prompt"].getStr()
+    assert "Plan carefully." in graph["nodes"][2]["prompt"].getStr()
     removeDir(root)
 
 suite "cold dashboard plugin registration":

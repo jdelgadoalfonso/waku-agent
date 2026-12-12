@@ -246,6 +246,24 @@ const skillPromptMax* = 2
   ## the installed-plugin search considers. One number for both sides of
   ## S15, so "a matched skill" can never mean two different lists.
 
+proc skillBodyOf*(text: string): string =
+  ## The body under the frontmatter: the lines after the second
+  ## `---` line, joined and stripped. No closed frontmatter, no
+  ## body — `""`, the behaviour the scorer has always had. Exported
+  ## so distillation (S11) hashes and sections exactly the text the
+  ## S8 stamps were minted over.
+  let lines = text.splitLines()
+  var bars = 0
+  var k = 0
+  for i, line in lines:
+    if line.strip() == "---":
+      inc bars
+      if bars == 2:
+        k = i + 1
+        break
+  if bars == 2:
+    result = lines[k .. ^1].join("\n").strip()
+
 proc scoredSkills*(home: string, bundled: seq[string],
     message: string): seq[(int, string, string)] =
   ## (overlap, name, body), best first: the shared scorer behind
@@ -266,19 +284,7 @@ proc scoredSkills*(home: string, bundled: seq[string],
       if w in skillSet:
         inc overlap
     if overlap >= 2:
-      let lines = text.splitLines()
-      var body = ""
-      var bars = 0
-      var k = 0
-      for i, line in lines:
-        if line.strip() == "---":
-          inc bars
-          if bars == 2:
-            k = i + 1
-            break
-      if bars == 2:
-        body = lines[k .. ^1].join("\n").strip()
-      result.add((overlap, info.name, body))
+      result.add((overlap, info.name, skillBodyOf(text)))
   result.sort(proc(a, b: (int, string, string)): int = cmp(b[0], a[0]))
 
 proc matchingSkillNames*(home: string, bundled: seq[string],
@@ -300,7 +306,7 @@ proc matchingSkills*(home: string, bundled: seq[string],
     chunks.add("### " & scored[i][1] & "\n" & scored[i][2])
   return chunks.join("\n\n")
 
-proc fnv1a64Hex(text: string): string =
+proc fnv1a64Hex*(text: string): string =
   ## FNV-1a 64 as 16 hex digits — the same algorithm as the skill
   ## compile cache key (`skillcache.nim`), duplicated here because
   ## that module is downstream of this one. A body fingerprint for

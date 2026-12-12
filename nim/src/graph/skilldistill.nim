@@ -276,3 +276,84 @@ proc consensusToManifest*(cluster: ConsensusCluster,
     prevOut = outKey
   result = (true, %*{"name": cluster.skill, "abi": skillAbiVersion,
     "tasks": tasks, "nodes": nodes}, @[])
+
+proc skillBodySections*(body: string): seq[string] =
+  ## The prompt sections of a skill body (S11): split on `## `
+  ## heading lines (kept at the head of their section, `###` stays
+  ## inside), intro text before the first heading first. Sections
+  ## are stripped and blank ones dropped, so a headingless body is
+  ## one section and a blank body is none. Alignment to llm steps
+  ## is by order, in `consensusToManifest`.
+  var current = ""
+  for line in body.splitLines():
+    if line.startsWith("## "):
+      if current.strip().len > 0:
+        result.add(current.strip())
+      current = line
+    else:
+      if current.len > 0:
+        current.add("\n")
+      current.add(line)
+  if current.strip().len > 0:
+    result.add(current.strip())
+
+proc distilledManifestFor*(events: seq[JsonNode], stampName,
+    manifestName, bodyHash: string, tasks: seq[string] = @[],
+    prompts: seq[string] = @[]):
+    tuple[ok: bool, manifest: JsonNode, problems: seq[string]] =
+  ## S11: harvest this skill's attributed successes from raw trace
+  ## events and translate the best translatable consensus cluster.
+  ## Attribution is the S8 stamp `stampName@bodyHash` on
+  ## `turn_start`: an execution only votes when the body it
+  ## demonstrated hashes to `bodyHash` — the caller passes the hash
+  ## of the CURRENT body, so stale-body executions never vote.
+  ## Unclosed turns and empty replies never vote either; the
+  ## harvest filter (S10) judges the rest. Clusters are tried in
+  ## consensus order (most-voted first); the first that translates
+  ## wins, and when none does the top cluster's reasons are
+  ## returned for the report. `manifestName` labels the records
+  ## (and therefore the manifest `name`), `stampName` matches.
+  let wantedStamp = stampName & "@" & bodyHash
+  var executions: seq[ExecutionRecord] = @[]
+  var current: seq[JsonNode] = @[]
+  var attributed = false
+  var inTurn = false
+  for ev in events:
+    if ev.kind != JObject:
+      continue
+    let kind = ev.jget("type").getStr()
+    if kind == "turn_start":
+      current = @[]
+      inTurn = true
+      attributed = false
+      let stamps = ev.jget("skills")
+      if stamps.kind == JArray:
+        for s in stamps:
+          if s.kind == JString and s.getStr() == wantedStamp:
+            attributed = true
+    elif inTurn:
+      if kind == "turn_end":
+        let reply = ev.jget("reply")
+        if attributed and reply.kind == JString and
+            reply.getStr().strip().len > 0:
+          let (okRec, rec) = executionRecord(manifestName, current,
+            replied = true)
+          if okRec:
+            executions.add(rec)
+        inTurn = false
+        current = @[]
+        attributed = false
+      elif kind != "text":
+        current.add(ev)
+  let clusters = consensusClusters(executions)
+  if clusters.len == 0:
+    return (false, newJObject(), @["no consensus execution for skill '" &
+      stampName & "' at body " & bodyHash])
+  for cluster in clusters:
+    let (okT, manifest, problems) = consensusToManifest(cluster,
+      tasks, prompts)
+    if okT:
+      return (true, manifest, @[])
+    if result.problems.len == 0:
+      result.problems = problems
+  (false, newJObject(), result.problems)
