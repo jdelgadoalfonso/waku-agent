@@ -2863,6 +2863,39 @@ suite "T7a skill graph authoring":
     assert not third["replaced"].getBool()
     removeDir(root)
 
+suite "S6 rehearsal at approve":
+
+  test "approve refuses the install when the rehearsal answers nothing":
+    let root = skillHome("waku-dash-graphapprove-rehearse-empty")
+    var d = testDeps(root, root / "static")
+    d.rehearsalClient = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      %*{"stop_reason": "end_turn", "usage": {"in": 4, "out": 2},
+          "content": [{"type": "text", "text": ""}]},
+      stream: nil)
+    let node = parseJson(handlePost(d, "/api/memory",
+      $(%*{"action": "skill_graph_approve", "graph": tidyDraft}))[2])
+    assert not node["ok"].getBool()
+    assert "rehearsal" in node["error"].getStr(), node["error"].getStr()
+    assert not fileExists(root / "plugins" / "tidy.so"),
+      "a skill that rehearses empty must not stay installed"
+    removeDir(root)
+
+  test "approve installs when the rehearsal run answers":
+    let root = skillHome("waku-dash-graphapprove-rehearse-ok")
+    var d = testDeps(root, root / "static")
+    var seenContent = ""
+    d.rehearsalClient = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      seenContent = req["messages"][0]["content"].getStr("")
+      %*{"stop_reason": "end_turn", "usage": {"in": 4, "out": 2},
+          "content": [{"type": "text", "text": "tidy!"}]},
+      stream: nil)
+    let node = parseJson(handlePost(d, "/api/memory",
+      $(%*{"action": "skill_graph_approve", "graph": tidyDraft}))[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert fileExists(root / "plugins" / "tidy.so")
+    assert "Tidy this text: rehearse" in seenContent, seenContent
+    removeDir(root)
+
 suite "T7a the graph draft and its prompt":
   test "propose returns the draft the model wrote, untouched":
     let root = skillHome("waku-dash-graphpropose-draft")

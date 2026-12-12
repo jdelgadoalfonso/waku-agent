@@ -133,6 +133,7 @@ import ./turn_evals
 import ./voiceio
 import ./whatsapp
 import ./wire
+import ./worker_plugin
 import ./ws
 
 export catalog.FetchFn
@@ -355,6 +356,11 @@ type
     judgeFn*: JudgeFn
     turnJudgeFn*: TurnJudgeCallFn
     skillGraphDraftFn*: SkillGraphDraftFn
+    rehearsalClient*: LlmClient
+      ## S6 rehearsal client: when set, approve rehearses the freshly
+      ## installed plugin through it (tests inject a scripted client);
+      ## when nil, rehearsal resolves the box's real client, and with
+      ## none available it is skipped fail-open.
     memoryRunFn*: MemoryRunFn
     judgmentRaceFn*: JudgmentRaceFn
     hostedListFn*: HostedListFn
@@ -2365,6 +2371,42 @@ proc loadApprovedSkillPlugin(d: DashboardDeps) =
   except CatchableError as exc:
     stderr.writeLine("(skill-graph) plugin load skipped: " & exc.msg)
 
+proc rehearsalClientFor(d: DashboardDeps): LlmClient =
+  ## S6 client resolution, mirroring `loadApprovedSkillPlugin`: the
+  ## injected seam wins, else the box's own settings build a real
+  ## client, else nil — rehearsal is skipped, never faked, when there
+  ## is nothing honest to rehearse with.
+  if not d.rehearsalClient.create.isNil:
+    return d.rehearsalClient
+  if d.box.isNil:
+    return
+  try:
+    var s = d.box.settings
+    let key = if d.box.apiKey.len > 0: d.box.apiKey
+              else: getEnv("WAKU_API_KEY")
+    result = clientFor(s, d.box.providers, key, d.box.dotenvPath)
+  except CatchableError:
+    discard
+
+proc rehearseInstalledSkill(d: DashboardDeps, name: string):
+    tuple[attempted: bool, reason: string] =
+  ## S6: run the freshly installed plugin headless once on a fixed
+  ## sample message. `attempted` false means no client was available
+  ## (fail-open skip); `reason` non-empty means a real run produced
+  ## no answer — the compiled skill would say nothing on every turn,
+  ## so approve refuses it instead of installing a mute plugin.
+  let client = rehearsalClientFor(d)
+  if client.create.isNil:
+    return (false, "")
+  try:
+    let state = pluginRunHeadless(d.home, name, "rehearse", d.model, "",
+      client)
+    if state.jget("reply").getStr().strip().len == 0:
+      return (true, "the rehearsal run answered nothing")
+  except CatchableError as exc:
+    return (true, errorText(exc))
+  (true, "")
+
 proc skillGraphApprove*(d: DashboardDeps, payload: JsonNode): JsonNode =
   ## S14b: compile and install exactly the graph JSON the human submitted,
   ## and say whether a compile happened and whether an existing plugin was
@@ -2416,6 +2458,24 @@ proc skillGraphApprove*(d: DashboardDeps, payload: JsonNode): JsonNode =
     d.home / "skills-build")
   if not installed.ok:
     return skillGraphInstallFailure(installed.error)
+  # S6 rehearsal: the installed plugin runs once, headless, on a fixed
+  # sample message before the approve counts as installed. A run that
+  # answers nothing (or raises) refuses the install: the plugin file
+  # and its provenance marker come back out, so no mute skill is left
+  # installed for triage to offer. No client → skipped, logged.
+  let rehearsal = rehearseInstalledSkill(d, slugName)
+  if rehearsal.attempted and rehearsal.reason.len > 0:
+    try:
+      removeFile(installed.soPath)
+      removeFile(installMarkerPath(pluginDir(d.home), slugName))
+    except IOError, OSError:
+      discard
+    return skillGraphInstallFailure("rehearsal failed for skill '" &
+      slugName & "': " & rehearsal.reason &
+      " — the install was refused")
+  if not rehearsal.attempted:
+    stderr.writeLine("(skill-graph) rehearsal skipped for '" & slugName &
+      "': no client available")
   # S22, hot and fail-open: the fresh skill lists on the Graph tab with
   # no restart (chart registration), and loads into the parent plugin
   # registry so the triage gate offers it on the next turn — a chart
