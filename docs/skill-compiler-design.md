@@ -98,15 +98,26 @@ surface does not grow, and both answer before the route opens `state.db`.
 and asks the configured model for a graph JSON. `<home>` is `.waku` unless
 `WAKU_HOME` names another directory. The prompt states the schema the
 validator accepts, field by field, so the model is not asked to guess a rule the
-validator will enforce. The action validates the draft with the same
-`validateSkillGraph` compilation uses. It returns the model's text unchanged
-when the draft validates and the validator's own sentence when it does not. It
-never compiles and never writes a plugin.
+validator will enforce. Before any model call the action builds a deterministic
+skeleton graph from the skill body (one llm node reading `message`, writing
+`reply`); the draft's `name`/`abi`/`tasks` are then overwritten from the
+frontmatter, never trusted from the model. The action validates the draft with
+the same boundary compilation uses (`skillGraphProblems`, which also refuses a
+graph whose prompts never read `{{message}}` or that writes a dead `outKey`).
+Validator reasons feed a bounded redraft (two more attempts); a draft that is
+still refused, empty or unparseable falls back to the skeleton, returned with
+`draft_source: "skeleton"`, instead of an error. An unchanged valid draft still
+travels back as the model's verbatim text. The action never compiles and never
+writes a plugin; a backend failure still errors honestly.
 
 `skill_graph_approve` takes the graph JSON a human submits, validates it,
-compiles it and installs it. No model is consulted on this path: the action
-compiles exactly the submitted JSON and never re-generates, repairs or defaults
-it. The answer names whether a compile happened (`compiled`) and whether a
+compiles it and installs it. No model is consulted to *generate* the graph on
+this path: the action compiles exactly the submitted JSON and never
+re-generates, repairs or defaults it. After installing, the plugin is rehearsed
+once headless on a fixed sample message; a run that answers nothing (or raises)
+removes the plugin file again and refuses the approve, so a mute skill is never
+left installed. With no client available the rehearsal is skipped and logged.
+The answer names whether a compile happened (`compiled`) and whether a
 different library already sat at the plugin path (`replaced`).
 
 The draft's own model call is metered. `makeLiveSkillGraphDraft`
@@ -379,7 +390,10 @@ pins the fallbacks, the ranking and the ledger row, and one test asserts a
 non-empty skill body reaching the system prompt end to end through `wireMemory`
 and `buildSystem`.
 
-The dashboard suite covers both actions. Propose returns the draft's text, a
-refused draft carries the validator's sentence, approve compiles exactly the
-submitted JSON while a misbehaving model seam stays uncalled, and the existing
-route behaviour keeps its response shape.
+The dashboard suite covers both actions. Propose returns a valid draft's text
+verbatim (or re-serialized when its derived facts were corrected), redrafts
+with the validator's reasons, and falls back to the skeleton when the model
+cannot produce a valid graph; approve compiles exactly the submitted JSON
+while a misbehaving model seam stays uncalled, rehearses the installed plugin
+before counting it installed, and the existing route behaviour keeps its
+response shape.
