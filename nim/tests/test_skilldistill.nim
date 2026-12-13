@@ -160,8 +160,13 @@ suite "skill distillation consensus -> manifest (S10)":
     discard validateSkillGraph(manifest)
 
   test "llm > subset tool > llm emits tool args from the previous outKey":
-    let run = @[llmEv(), toolEvA("search_web", %*{"query": "secret-value"}), llmEv()]
-    let c = clusterOf("lookup-skill", @[run, run])
+    # S17 rescope: the two runs now VARY the query (both closed-shape,
+    # both secret-looking) so this pin keeps proving templating and
+    # that varying recorded values never reach the manifest. The old
+    # identical "secret-value" fixture would now literalize (S17).
+    let runA = @[llmEv(), toolEvA("search_web", %*{"query": "secret-value-a"}), llmEv()]
+    let runB = @[llmEv(), toolEvA("search_web", %*{"query": "secret-value-b"}), llmEv()]
+    let c = clusterOf("lookup-skill", @[runA, runB])
     let (ok, manifest, problems) = consensusToManifest(c,
       prompts = @["Plan the search.", "Answer from the results."])
     assert ok and problems.len == 0
@@ -177,7 +182,8 @@ suite "skill distillation consensus -> manifest (S10)":
     assert nodes[2].jget("outKey").getStr() == "reply"
     assert "Plan the search." in nodes[0].jget("prompt").getStr()
     assert "Answer from the results." in nodes[2].jget("prompt").getStr()
-    assert "secret-value" notin $manifest
+    assert "\"secret-value-a\"" notin $manifest
+    assert "\"secret-value-b\"" notin $manifest
     discard validateSkillGraph(manifest)
 
   test "consensus arg keys are the intersection across executions":
@@ -189,8 +195,11 @@ suite "skill distillation consensus -> manifest (S10)":
     assert manifest.jget("nodes")[1].jget("args") == %*{"query": "{{out1}}"}
 
   test "a first-step tool reads the user message":
-    let run = @[toolEvA("search_web", %*{"query": "x"}), llmEv()]
-    let c = clusterOf("lookup-skill", @[run, run])
+    # Varying queries keep this pinning the {{message}} template;
+    # the identical-constant first-step shape is pinned in S17 below.
+    let runA = @[toolEvA("search_web", %*{"query": "x"}), llmEv()]
+    let runB = @[toolEvA("search_web", %*{"query": "y"}), llmEv()]
+    let c = clusterOf("lookup-skill", @[runA, runB])
     let (ok, manifest, problems) = consensusToManifest(c)
     assert ok and problems.len == 0
     let nodes = manifest.jget("nodes")
@@ -211,8 +220,11 @@ suite "skill distillation consensus -> manifest (S10)":
     # S16: self_inventory joins the worker subset catalog, so the
     # signature stage B falsified live now translates through the
     # same catalog route as every subset tool — no separate list.
-    let run = @[llmEv(), toolEvA("self_inventory", %*{"section": "secret-value"}), llmEv()]
-    let c = clusterOf("self-knowledge", @[run, run])
+    # Varying sections (S17 rescope, as above): templating stays
+    # pinned and neither recorded value may appear.
+    let runA = @[llmEv(), toolEvA("self_inventory", %*{"section": "secret-value-a"}), llmEv()]
+    let runB = @[llmEv(), toolEvA("self_inventory", %*{"section": "secret-value-b"}), llmEv()]
+    let c = clusterOf("self-knowledge", @[runA, runB])
     let (ok, manifest, problems) = consensusToManifest(c)
     assert ok, $problems
     let nodes = manifest.jget("nodes")
@@ -222,7 +234,8 @@ suite "skill distillation consensus -> manifest (S10)":
     assert nodes[1].jget("args") == %*{"section": "{{out1}}"}
     assert nodes[1].jget("inKeys") == %*["out1"]
     assert nodes[1].jget("needs") == %*["tool"]
-    assert "secret-value" notin $manifest
+    assert "\"secret-value-a\"" notin $manifest
+    assert "\"secret-value-b\"" notin $manifest
     discard validateSkillGraph(manifest)
 
   test "llm > tool:self_inventory (no args) > llm translates (S16, recorded shape)":
@@ -492,7 +505,12 @@ suite "skill distillation router induction (S13b)":
     assert nodes[1].jget("next").getStr() == "b1_tool_fetch_url_2"
     assert nodes[1].jget("outKey").getStr() == "b1out1"
     assert nodes[2].jget("inKeys") == %*["b1out1"]
-    assert nodes[2].jget("args") == %*{"url": "{{b1out1}}"}
+    # S17: both branches carried one identical closed-shape constant
+    # per execution pair ("u" / "x"), so those args now literalize
+    # and must flow through the branch renames unchanged, while
+    # inKeys still declare the renamed source key.
+    assert nodes[2].jget("args") == %*{"url": "u"}
+    assert nodes[5].jget("args") == %*{"query": "x"}
     assert nodes[3].jget("next").getStr() == "END"
     assert nodes[3].jget("outKey").getStr() == "reply"
     assert "{{b1out2}}" in nodes[3].jget("prompt").getStr()
@@ -564,3 +582,168 @@ suite "skill distillation router induction (S13b)":
     assert ok, $problems
     assert manifest.jget("nodes")[0].jget("kind").getStr() != "router"
     assert manifest.jget("nodes").len == 3
+
+suite "skill distillation constant-arg literals (S17)":
+
+  proc cTool(name: string, args: JsonNode): JsonNode =
+    %*{"type": "tool", "tool": name, "ok": true, "args": args}
+
+  proc cCluster(skill: string, runs: seq[seq[JsonNode]]): ConsensusCluster =
+    var execs: seq[ExecutionRecord] = @[]
+    for events in runs:
+      let (ok, r) = executionRecord(skill, events, replied = true)
+      assert ok
+      execs.add(r)
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 1
+    clusters[0]
+
+  proc cRun(section: string): seq[JsonNode] =
+    @[llmEv(), cTool("self_inventory", %*{"section": section}), llmEv()]
+
+  test "recorded stage-B shape: identical section=all literalizes":
+    let c = cCluster("self-knowledge", @[cRun("all"), cRun("all")])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("tool").getStr() == "self_inventory"
+    assert nodes[1].jget("args") == %*{"section": "all"}
+    assert nodes[1].jget("inKeys") == %*["out1"]
+    assert skillGraphProblems(manifest).len == 0
+    discard validateSkillGraph(manifest)
+
+  test "varying closed-shape values template and never appear":
+    let c = cCluster("self-knowledge", @[cRun("all"), cRun("skills")])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    assert manifest.jget("nodes")[1].jget("args") ==
+      %*{"section": "{{out1}}"}
+    assert "\"all\"" notin $manifest
+    assert "\"skills\"" notin $manifest
+    discard validateSkillGraph(manifest)
+
+  test "an identical string over 32 chars templates, value absent":
+    let longVal = "all-sections-of-the-complete-inventory"
+    assert longVal.len > 32
+    let c = cCluster("self-knowledge", @[cRun(longVal), cRun(longVal)])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    assert manifest.jget("nodes")[1].jget("args") ==
+      %*{"section": "{{out1}}"}
+    assert longVal notin $manifest
+    discard validateSkillGraph(manifest)
+
+  test "exactly 32 closed-shape chars still literalize":
+    let v = "a".repeat(32)
+    let c = cCluster("self-knowledge", @[cRun(v), cRun(v)])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    assert manifest.jget("nodes")[1].jget("args") == %*{"section": v}
+    discard validateSkillGraph(manifest)
+
+  test "an identical spacey string templates, value absent":
+    let c = cCluster("self-knowledge",
+      @[cRun("all sections please"), cRun("all sections please")])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    assert manifest.jget("nodes")[1].jget("args") ==
+      %*{"section": "{{out1}}"}
+    assert "all sections please" notin $manifest
+    discard validateSkillGraph(manifest)
+
+  test "identical empty string templates (length 1..32 closed shape)":
+    let c = cCluster("self-knowledge", @[cRun(""), cRun("")])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    assert manifest.jget("nodes")[1].jget("args") ==
+      %*{"section": "{{out1}}"}
+    discard validateSkillGraph(manifest)
+
+  test "identical number and bool scalars literalize with type intact":
+    let runA = @[llmEv(), cTool("search_web", %*{"count": 3,
+      "dry_run": true, "ratio": 2.5, "verbose": false,
+      "query": "alpha"}), llmEv()]
+    let runB = @[llmEv(), cTool("search_web", %*{"count": 3,
+      "dry_run": true, "ratio": 2.5, "verbose": false,
+      "query": "beta"}), llmEv()]
+    let c = cCluster("lookup-skill", @[runA, runB])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    let args = manifest.jget("nodes")[1].jget("args")
+    assert args.jget("count").kind == JInt
+    assert args.jget("count").getInt() == 3
+    assert args.jget("dry_run").kind == JBool
+    assert args.jget("dry_run").getBool()
+    assert args.jget("verbose").kind == JBool
+    assert not args.jget("verbose").getBool()
+    assert args.jget("ratio").kind == JFloat
+    assert args.jget("ratio").getFloat() == 2.5
+    # The varying string alongside still templates.
+    assert args.jget("query") == %"{{out1}}"
+    discard validateSkillGraph(manifest)
+
+  test "first-step tool with a constant arg literalizes, inKeys message":
+    let run = @[cTool("search_web", %*{"query": "cats"}), llmEv()]
+    let c = cCluster("lookup-skill", @[run, run])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes[0].jget("args") == %*{"query": "cats"}
+    assert nodes[0].jget("inKeys") == %*["message"]
+    assert skillGraphProblems(manifest).len == 0
+    discard validateSkillGraph(manifest)
+
+  test "identical nested object/array args never literalize":
+    let args = %*{"filter": {"section": "all"}, "ids": [1, 2]}
+    let run = @[llmEv(), cTool("search_web", args), llmEv()]
+    let c = cCluster("lookup-skill", @[run, run])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    assert manifest.jget("nodes")[1].jget("args") ==
+      %*{"filter": "{{out1}}", "ids": "{{out1}}"}
+    assert "\"all\"" notin $manifest
+    discard validateSkillGraph(manifest)
+
+  test "signatures are unchanged by literal capture":
+    let withAll = executionSteps(@[llmEv(),
+      cTool("self_inventory", %*{"section": "all"}), llmEv()])
+    let withOther = executionSteps(@[llmEv(),
+      cTool("self_inventory", %*{"section": "some-other-value"}), llmEv()])
+    assert signatureOf(withAll) == "llm>tool:self_inventory>llm"
+    assert signatureOf(withAll) == signatureOf(withOther)
+    assert "section" notin signatureOf(withAll)
+    let varying = cCluster("self-knowledge", @[cRun("all"), cRun("skills")])
+    let constant = cCluster("self-knowledge", @[cRun("all"), cRun("all")])
+    assert varying.signature == constant.signature
+    assert varying.signature == "llm>tool:self_inventory>llm"
+
+  proc cTurn(stamp: string, mid: seq[JsonNode]): seq[JsonNode] =
+    result = @[%*{"type": "turn_start", "turn_id": "t",
+      "user_message": "hi", "skills": [stamp]}]
+    result.add(mid)
+    result.add(%*{"type": "turn_end", "reply": "done"})
+
+  test "aligned fallback literalizes an identical constant at embeddings":
+    # Same greedy-embedding intersection as exact consensus: the
+    # aligned candidate's search_web query is "all" in every
+    # supporting execution, so it literalizes; varying queries
+    # stay templated (pinned by the S12 suite above).
+    let runA = @[llmEv(), cTool("search_web", %*{"query": "all"}), llmEv(),
+      cTool("fetch_url", %*{"url": "u"}), llmEv()]
+    let runB = @[llmEv(), cTool("fetch_url", %*{"url": "u"}), llmEv(),
+      cTool("search_web", %*{"query": "all"}), llmEv()]
+    let runC = @[llmEv(), cTool("search_web", %*{"query": "all", "id": "i"}),
+      llmEv(), cTool("gmail_search", %*{"query": "g"}), llmEv()]
+    var events: seq[JsonNode] = @[]
+    for run in @[runA, runB, runC]:
+      events.add(cTurn("greeter@abc123", run))
+    let (ok, manifest, problems) = distilledManifestFor(events,
+      stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("tool").getStr() == "search_web"
+    assert nodes[1].jget("args") == %*{"query": "all"}
+    assert nodes[1].jget("inKeys") == %*["out1"]
+    discard validateSkillGraph(manifest)

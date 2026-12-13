@@ -3255,7 +3255,7 @@ suite "skill graph propose distillation (S11)":
         "user_message": "tidy please", "skills": [stamp]}))
       lines.add($(%*{"type": "llm", "iteration": 1}))
       lines.add($(%*{"type": "tool", "tool": tool, "ok": true,
-        "args": {"query": "secret-x"}}))
+        "args": {"query": "secret-" & turn}}))
       lines.add($(%*{"type": "llm", "iteration": 2}))
       lines.add($(%*{"type": "turn_end", "reply": "tidied"}))
     writeFile(root / "traces" / "2026-01-01.jsonl", lines.join("\n") & "\n")
@@ -3281,7 +3281,8 @@ suite "skill graph propose distillation (S11)":
     assert graph["name"].getStr() == "tidy"
     assert graph["nodes"].len == 3
     assert graph["nodes"][1]["tool"].getStr() == "search_web"
-    assert "secret-x" notin node["graph"].getStr()
+    assert "secret-t1" notin node["graph"].getStr()
+    assert "secret-t2" notin node["graph"].getStr()
     assert skillGraphProblems(graph).len == 0
     assert pluginFiles(root) == @["<no plugins folder>"]
     removeDir(root)

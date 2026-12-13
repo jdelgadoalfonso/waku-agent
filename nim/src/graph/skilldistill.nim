@@ -43,6 +43,16 @@ type
   StepKind* = enum
     skLlm, skTool, skDelegate
 
+  LitArg* = object
+    key*: string
+    value*: JsonNode
+      ## S17: one closed-shape constant candidate captured at
+      ## harvest for a tool arg key — a 1..32 char string over
+      ## [A-Za-z0-9_.-], or a number/bool scalar (objects and
+      ## arrays never). Emission literalizes a key only when the
+      ## cluster intersection (every execution, same value) keeps
+      ## it; signatures never carry it.
+
   StepDesc* = object
     kind*: StepKind
     name*: string
@@ -53,9 +63,16 @@ type
     argKeys*: seq[string]
       ## Tool steps only (S10): the recorded argument KEY names,
       ## sorted — shape, not values, same rule as `name`. The
-      ## signature ignores them; consensus intersects them and
-      ## translation templates them, so a key that only some
-      ## executions carried never reaches the manifest.
+      ## signature ignores them; consensus intersects them, so a
+      ## key that only some executions carried never reaches the
+      ## manifest. Translation templates an intersected key from
+      ## the previous outKey unless S17 literalizes it (litArgs).
+    litArgs*: seq[LitArg]
+      ## Tool steps only (S17): the closed-shape constant
+      ## candidates this single execution carried, sorted by key.
+      ## Consensus folds them by intersection (same key, same
+      ## candidate value in every execution); the signature still
+      ## ignores them entirely.
 
   ExecutionRecord* = object
     skill*: string
@@ -75,6 +92,63 @@ type
       ## Successful executions sharing this exact signature. >= 2 is
       ## a consensus candidate; 1 is an anecdote.
 
+proc isClosedString(s: string): bool =
+  ## S17 closed shape for strings: length 1..32 over [A-Za-z0-9_.-].
+  ## Anything else (empty, longer, spaces, other punctuation,
+  ## non-ASCII) is never a literal candidate.
+  if s.len < 1 or s.len > 32:
+    return false
+  for c in s:
+    if c notin {'A' .. 'Z', 'a' .. 'z', '0' .. '9', '_', '.', '-'}:
+      return false
+  true
+
+proc isConstantCandidate(v: JsonNode): bool =
+  ## S17: strings of the closed shape, plus number/bool scalars.
+  ## Objects, arrays and null never literalize.
+  case v.kind
+  of JString: isClosedString(v.getStr())
+  of JInt, JFloat, JBool: true
+  else: false
+
+proc sameConstant(a, b: JsonNode): bool =
+  ## Candidate equality, kind-sensitive so a literal keeps its
+  ## JSON type (3 the int never equals "3" or 3.0 here).
+  if a.kind != b.kind:
+    return false
+  case a.kind
+  of JString: a.getStr() == b.getStr()
+  of JInt: a.getInt() == b.getInt()
+  of JFloat: a.getFloat() == b.getFloat()
+  of JBool: a.getBool() == b.getBool()
+  else: false
+
+proc intersectLiterals(a, b: seq[LitArg]): seq[LitArg] =
+  ## S17 cluster fold: entries every execution carries with the
+  ## same candidate value. A key missing anywhere, or carried
+  ## with a different/non-candidate value anywhere, drops out
+  ## and templates at emission exactly as S10.
+  for la in a:
+    for lb in b:
+      if lb.key == la.key and sameConstant(la.value, lb.value):
+        var seen = false
+        for r in result:
+          if r.key == la.key:
+            seen = true
+        if not seen:
+          result.add(la)
+        break
+
+proc scalarCopy(v: JsonNode): JsonNode =
+  ## A fresh scalar node for emission, so a manifest never aliases
+  ## the cluster's captured JsonNode; type preserved exactly.
+  case v.kind
+  of JString: %v.getStr()
+  of JInt: %v.getInt()
+  of JFloat: %v.getFloat()
+  of JBool: %v.getBool()
+  else: v
+
 proc stepDescriptor*(e: JsonNode): tuple[ok: bool, step: StepDesc] =
   ## One trace event as a step, or `ok=false` when the event is not a
   ## loop step (graph node/route/lifecycle/span bookkeeping).
@@ -84,13 +158,23 @@ proc stepDescriptor*(e: JsonNode): tuple[ok: bool, step: StepDesc] =
     (true, StepDesc(kind: skLlm))
   of "tool":
     var argKeys: seq[string] = @[]
+    var litArgs: seq[LitArg] = @[]
     let args = e.jget("args")
     if args.kind == JObject:
-      for k, _ in args.pairs:
+      for k, v in args.pairs:
         argKeys.add(k)
+        if isConstantCandidate(v):
+          litArgs.add(LitArg(key: k, value: v))
       argKeys.sort()
+      for i in 1 ..< litArgs.len:
+        let x = litArgs[i]
+        var j = i - 1
+        while j >= 0 and litArgs[j].key > x.key:
+          litArgs[j + 1] = litArgs[j]
+          dec j
+        litArgs[j + 1] = x
     (true, StepDesc(kind: skTool, name: e.jget("tool").getStr(),
-      argKeys: argKeys))
+      argKeys: argKeys, litArgs: litArgs))
   of "delegation":
     (true, StepDesc(kind: skDelegate, name: e.jget("target").getStr()))
   else:
@@ -180,6 +264,8 @@ proc consensusClusters*(executions: seq[ExecutionRecord]):
       for j in 0 ..< min(clusters[found].steps.len, ex.steps.len):
         clusters[found].steps[j].argKeys = intersectKeys(
           clusters[found].steps[j].argKeys, ex.steps[j].argKeys)
+        clusters[found].steps[j].litArgs = intersectLiterals(
+          clusters[found].steps[j].litArgs, ex.steps[j].litArgs)
     else:
       clusters.add(ConsensusCluster(skill: ex.skill,
         signature: ex.signature, steps: ex.steps, count: 1))
@@ -222,8 +308,13 @@ proc consensusToManifest*(cluster: ConsensusCluster,
   ## gets a generic continuation prompt (the approve rehearsal is
   ## the gate that can tell whether that was good enough). Tool
   ## args template every consensus arg key to the previous step's
-  ## outKey — or `{{message}}` on a first-step tool: the recorded
-  ## values are never read, only their key names ever shaped this.
+  ## outKey — or `{{message}}` on a first-step tool — except a key
+  ## S17 literalizes: when the cluster's folded litArgs carry the
+  ## key (every execution had the same closed-shape constant),
+  ## the literal value is emitted verbatim instead. Varying,
+  ## long, spacey and nested values never literalize. Signatures
+  ## still carry key names only; inKeys always declares the
+  ## source key either way (post-V4, even for literal/no args).
   ## A tool outside the S9 subset catalog, or any delegation step,
   ## refuses the whole translation with every blocking step named;
   ## steps are never silently dropped. `name`/`tasks` come from the
@@ -277,7 +368,14 @@ proc consensusToManifest*(cluster: ConsensusCluster,
       # the whole manifest at the S11 gate (stage-B shape).
       let sourceKey = if prevOut.len > 0: prevOut else: "message"
       for k in step.argKeys:
-        args[k] = %("{{" & sourceKey & "}}")
+        var literal = false
+        for la in step.litArgs:
+          if la.key == k:
+            args[k] = scalarCopy(la.value)
+            literal = true
+            break
+        if not literal:
+          args[k] = %("{{" & sourceKey & "}}")
       var inKeys = @[sourceKey]
       nodes.add(%*{"name": "tool_" & step.name & "_" & $(i + 1),
         "kind": "tool", "tool": step.name, "args": args,
@@ -369,7 +467,10 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
   ## count descending (the more specific procedure wins ties over
   ## a bare llm chain), then skill/signature ascending. Arg keys
   ## intersect across supporting executions at their greedy
-  ## earliest embeddings. Work is bounded: only the newest 48
+  ## earliest embeddings, and S17 constant candidates fold by
+  ## the same intersection there (identical closed-shape value
+  ## at the embedding in every supporting execution literalizes;
+  ## anything else templates). Work is bounded: only the newest 48
   ## executions of a skill take part. Bare all-llm candidates need
   ## length >= 3: `llm>llm` is a subsequence of nearly every
   ## multi-step execution and would outrank real procedures on
@@ -435,8 +536,10 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
       let cand = candSteps[ci]
       var support = 0
       var argKeys: seq[seq[string]] = @[]
+      var litArgs: seq[seq[LitArg]] = @[]
       for pos in 0 ..< cand.len:
         argKeys.add(@[])
+        litArgs.add(@[])
       var first = true
       for ex in group:
         let emb = embeddingPositions(cand, ex.steps)
@@ -446,16 +549,20 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
         if first:
           for pos in 0 ..< cand.len:
             argKeys[pos] = ex.steps[emb[pos]].argKeys
+            litArgs[pos] = ex.steps[emb[pos]].litArgs
           first = false
         else:
           for pos in 0 ..< cand.len:
             argKeys[pos] = intersectKeys(argKeys[pos],
               ex.steps[emb[pos]].argKeys)
+            litArgs[pos] = intersectLiterals(litArgs[pos],
+              ex.steps[emb[pos]].litArgs)
       if support < 2:
         continue
       var steps = cand
       for pos in 0 ..< cand.len:
         steps[pos].argKeys = argKeys[pos]
+        steps[pos].litArgs = litArgs[pos]
       result.add(ConsensusCluster(skill: skills[gi], signature: sig,
         steps: steps, count: support))
   for i in 1 ..< result.len:
