@@ -273,6 +273,36 @@ honest error text, never a fabricated result. Free-text `query`
 args template from the previous outKey under S17 unchanged;
 closed-shape constant queries literalize by the same rule.
 
+S20: `list_events` joins the worker/skill subset via the ICS
+seam (user chose ICS + Google merge, 2026-12-13; the
+`db_connector` driver has no read-only URI open — spiked live:
+`file:…?mode=ro` fails `unable to open database file`, its
+`open` is plain sqlite3_open — so a genuine RO sqlite open is
+not available to build on). The loop tool keeps its DbConn
+source; the worker tool binds a home-based variant of the same
+factory: local rows come from parsing `home/calendar.ics`
+(SUMMARY/DTSTART/DTEND/DESCRIPTION-attendees, the file
+`create_event` appends; no update/delete-event tools exist, so
+the ICS is the complete local-created set), windowed, ordered
+and limited exactly as `localEvents` frames them, formatted
+byte-identically. The Google half is unchanged — same
+token-file gate, fetch/clock seams, labelled sections and the
+honest `Checked:` line — so loop and worker answers cannot
+drift in framing. One shared tool factory takes the local
+source as a closure (db in the loop registry, ICS in
+`buildWorkerTools`); the registry door, catalog and
+distillation admission follow the S16/S19 pattern, and the
+worker holds no DbConn (single-writer rule intact). Fidelity
+limits, stated: ICS carries no notes/ids (the loop output never
+shows them either), and events enter the ICS only via
+`create_event` — an event row written to SQLite by any other
+path would be visible to the loop and invisible to the worker
+until such a path exists. `buildWorkerTools` gains
+`googleFetch`/`googleNow` seams (live defaults) threaded
+through `pluginRunHeadless`/`pluginTaskRunner`/
+`briefWorkerState` like the gmail pair; existing callers keep
+working via defaults. `run_graph` stays excluded per L18.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -301,6 +331,7 @@ T18a: S18 decision core — prompt/parse/per-field fallback, per-turn cache, rec
 T18b: S18 consumption — triage classify node + retrieval gate consume the cached decision (no own llm calls when present), observability prefers recorded stamps, pins — route: worker — commit: 45f0c09
 T19: S18 decision prompt/cap iteration — standalone decision prompt (own JSON schema, shared routeLegendFor), reasoning off, cap 1200 (`decisionMaxTokens`) in `memory_live.nim`/`triage.nim`, pins in `test_memory_live.nim` — route: parent inline — commit: 3596c4a
 T20: S19 `engram_mem_search` into worker/skill subset — scrubbed filtered spawn (`mcp.nim`, `registry.nim` `engramSearchTools`), name-allowlist registration (`workertools.nim`), catalog (`skillgraph.nim`), subprocess threading (`waku.nim` plugin+brief), pins in `test_mcp.nim`/`test_registry.nim`/`test_skillgraph.nim`/`test_skilldistill.nim` (+ execution pin where the fake-registry pattern fits) — route: parent inline — commit: 8ca80ac
+T21: S20 `list_events` into worker/skill subset via ICS — shared factory + ICS local source (`calendar.nim`), registry/catalog (`workertools.nim`, `skillgraph.nim`), seam threading (`worker_plugin.nim`, `waku.nim` brief), pins in `test_calendar.nim`/`test_registry.nim`/`test_skillgraph.nim`/`test_skilldistill.nim` + boundary-pin updates (refusal examples move to `run_graph`) — route: parent inline — commit: 56e8c12
 
 ## Log
 
@@ -343,4 +374,6 @@ L36: T19 implemented parent-inline from the L34/L35 diagnosis: standalone decisi
 L37: Live re-falsification after T19 (2026-12-13, binary 3596c4a) PASS for the seam: both contrast questions recorded `source:"decision"` with all fields resolved (variant: route full chosen by `decision_gate`, gate `retrieve` with no own calls, plugin answered `mode=worker` cost 1011in/2022out; full-match: same decision shape, plugin ran but answered nothing after burning its 4096 cap, declined `mode=text` reason "the skill answered nothing", and the loop rescued with its own `self_inventory` call — S15b decline working as designed). Decision output collapsed from cap-saturated 600 to 21 tokens with reasoning off. Pre-T19 the same pair resolved 0 fields in 2 samples; the prompt/cap iteration is live-validated. Remaining flake is the generated-llm empty-reply class on the free model (pre-existing S15/S6 territory), not the seam.
 L38: One more live sample (2026-12-13): the variant question repeated post-T19 again resolved fully via the decision (`source:"decision"`, skill stamp present, 21-out decision call, no classify/gate calls) and the plugin answered (`mode=worker`, cost 995in/1231out). Post-T19 tally: decision fields resolved 3/3 turns; plugin answered 2/3 (one empty-reply decline rescued by the loop, L37). The seam's routing is consistent; remaining variance is the generated-llm empty-reply class only.
 L39: User: "vamos a tirar por engram_mem_search" — seam decided by ask_user_choice: hybrid (in-process paths reuse the loop's connected filtered tool; the worker subprocess spawns one filtered `engram`/`mem_search` connection at startup) with a scrubbed child env (PATH+HOME plus the spec's own env). Scoped as S19/T20; no `list_events`, no other MCP tool, `run_graph` still excluded per L18.
+L41: User: "vamos ahora con otra herramienta" — the remaining loop-only read is `list_events`. Seam decided by ask_user_question after a live spike proved db_connector has no URI read-only open: ICS read in the worker (home-based factory variant, Google merge kept identical) over sqlite-query_only and parent-bound in-process-only. Scoped as S20/T21.
+L42: T21 committed 56e8c12 (S20). One shared `makeListEventsToolWith` factory (single Tool literal): the loop binds the db local source as today, `buildWorkerTools` binds `makeListEventsToolFromHome` — `icsLocalEvents` parses `home/calendar.ics` with `localEvents`' exact window/order/limit/framing and the Google half (token gate, fetch/clock seams threaded with live defaults through worker_plugin/brief) composes identically, Checked-line honesty preserved. No DbConn on the worker path (single-writer intact); catalog + distillation admit `list_events`, refusal examples moved to `run_graph` (still excluded per L18), dashboard fallthrough fixture swapped likewise. RED first in five suites, then GREEN core + neighbors; full `make nim-test` EXIT=0, 2547 OK. Independent verification (Risk item 2) PASS V1-V8, no blockers (minors: date-only/non-canonical ICS window edge, foreign-ICS framing degradation, unpinned ICS limit clamp — the clamp/finish-only pins added parent-side and re-run green; redundant-import warnings cosmetic). RDD assess medium/under_budget, reviewDue=false. All read-only loop-only tools now admitted (`self_inventory` S16, `engram_mem_search` S19, `list_events` S20); `run_graph` remains excluded per L18. Live falsification pending: rebuild + dashboard, a skill whose graph calls `list_events` distilled/rehearsed/installed answering in worker mode.
 L40: T20 committed 8ca80ac (S19). `engramSearchTools` spawns only the stdio `engram` spec through the scrubbed-env factory (`mcpScrubbedEnv`: parent PATH/HOME + spec env, no merge on that path) and keeps only `mem_search`; `buildWorkerTools` registers a supplied `mcpTools` entry iff its name is exactly `engram_mem_search` (near-miss and write tools pinned refused); `runWorkerCmd` supplies the filtered spawn for plugin and brief, in-process paths reuse the loop's filtered tool unchanged; catalog + distillation admit by the shared check. RED first in all four owning suites, then GREEN (skillgraph/registry/mcp/skilldistill + neighbors); full `make nim-test` EXIT=0, 2542 OK. Independent verification (Risk item 2) PASS V1-V8 with minors (stale header wording and two pin gaps fixed parent-side, targeted re-runs green; eager-once spawn on a dying task line noted, waste only). RDD assess medium/under_budget, reviewDue=false. Remaining loop-only read: `list_events` only (`run_graph` excluded per L18). Live falsification pending: rebuild + dashboard, a skill whose graph calls `engram_mem_search` distilled/rehearsed/installed and answering in worker mode.
