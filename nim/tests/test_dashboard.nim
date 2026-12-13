@@ -3098,7 +3098,7 @@ suite "S6 rehearsal at approve":
     assert node["ok"].getBool(), node["error"].getStr()
     assert fileExists(root / "plugins" / "tidy.so")
     assert "hello browse" in seenContent, seenContent
-    assert not dirExists(root / "browse_sessions")
+    assert dirExists(root / "browse_sessions")
     removeDir(root)
 
   test "approve installs a self_inventory skill rehearsed through the subset (S16)":

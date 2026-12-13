@@ -697,8 +697,8 @@ proc browseInSession*(fetch: BrowseFetchFn, home, sessionId, url: string,
   ## enforced after every successful visit. Fails closed on bad session
   ## ids, schemes and SSRF hosts before dialing. S23: `getOnly` refuses
   ## any non-GET method or body before loading/fetching (worker seam);
-  ## `persist=false` skips the save+prune (jar loads read-only, cookies
-  ## fold in-memory within the call) so a worker writes nothing.
+  ## `persist=false` (direct callers only) skips the save+prune —
+  ## production callers, loop and worker variant alike, persist.
   if not validBrowseSessionId(sessionId):
     return "refused: browse_navigate needs a session id of " &
       "[a-z0-9-]{1,64}, got: " &
@@ -860,8 +860,10 @@ proc makeBrowseNavigateTool*(fetch: BrowseFetchFn, home: string,
   ## Registry wiring for `browse_navigate` (fase B): session links +
   ## basic forms behind `WAKU_EXPERIMENTAL`, SSRF guard on every hop.
   ## S23: `getOnly` (the worker variant) drops `method`/`body` from
-  ## the schema, refuses them before any fetch, and never persists
-  ## the session; the loop default is byte-identical to before.
+  ## the schema and refuses them before any fetch; sessions persist
+  ## exactly like the loop (user ruling 2026-12-13 — the gmail-token
+  ## style worker exception, browse_sessions included). The loop
+  ## default is byte-identical to before.
   let props = %*{
     "url": {"type": "string",
       "description": "the http(s) page or form target to open"},
@@ -877,8 +879,8 @@ proc makeBrowseNavigateTool*(fetch: BrowseFetchFn, home: string,
       "Navigate the public web read-only with a session: read a page " &
         "with numbered links and follow one. GET only in a worker — " &
         "forms and POST are refused. Private/local hosts are refused. " &
-        "Cookies are read from an existing session under session_id; " &
-        "worker sessions are not saved."
+        "Uses session_id in the agent home's browse_sessions dir to " &
+        "keep cookies and history, like the loop."
     else:
       "Navigate the public web with a session: read a page " &
         "with numbered links, follow one, or submit a basic form. " &
@@ -898,5 +900,4 @@ proc makeBrowseNavigateTool*(fetch: BrowseFetchFn, home: string,
         return "refused: browse_navigate in a worker is GET-only " &
           "(no forms, no POST)"
       browseInSession(fetch, home, sid, strArg(args, "url"), meth,
-        strArg(args, "body"), 20, browseNowUnix(), getOnly = getOnly,
-        persist = not getOnly))
+        strArg(args, "body"), 20, browseNowUnix(), getOnly = getOnly))

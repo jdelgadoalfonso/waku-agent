@@ -396,7 +396,7 @@ suite "buildRegistry":
     assert on.execute("browse_navigate",
       %*{"url": "https://example.com/x", "method": "POST",
         "body": "a=1"}).startsWith("refused:")
-    assert not dirExists(home / "browse_sessions")
+    assert dirExists(home / "browse_sessions")
     removeDir(home)
 
   test "worker subset is disjoint from every write-capable tool":

@@ -16,7 +16,7 @@ proc tmpHome(): string =
   createDir(result)
 
 suite "browse_navigate GET-only worker variant (S23)":
-  test "getOnly refuses POST and body before fetching, GET works, nothing persisted":
+  test "getOnly refuses POST and body before fetching, GET works and persists (S23 ruling)":
     let home = tmpHome()
     var calls = 0
     var seenMeth = ""
@@ -40,7 +40,9 @@ suite "browse_navigate GET-only worker variant (S23)":
     assert calls == 1 and seenMeth == "GET"
     assert "method" notin tool.inputSchema["properties"]
     assert "body" notin tool.inputSchema["properties"]
-    assert not dirExists(home / "browse_sessions")
+    let (loaded, sess) = loadBrowseSession(home, "default")
+    assert loaded
+    assert sess.lastUrl == "https://example.com/x"
     removeDir(home)
 
   test "driver-level getOnly refuses POST directly, without fetching":

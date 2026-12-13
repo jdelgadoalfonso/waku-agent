@@ -57,9 +57,10 @@
 ##
 ## - `browse_navigate` (S23), only when the supplied `settings`
 ##   has `experimental` set (loop parity): the same factory in
-##   its GET-only worker variant — no forms, no POST, sessions
-##   never persisted. The live single-hop fetch is the default
-##   so the DNS SSRF guard runs; a recording seam rides the
+##   its GET-only worker variant — no forms, no POST; sessions
+##   persist like the loop (user ruling 2026-12-13, the accepted
+##   gmail-refresh style exception). The live single-hop fetch is
+##   the default so the DNS SSRF guard runs; a recording seam rides the
 ##   `browseFetch` parameter in tests.
 ##
 ## The tool implementations are the exact factories `buildRegistry`
