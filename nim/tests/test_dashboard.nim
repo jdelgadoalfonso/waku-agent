@@ -433,6 +433,28 @@ suite "phase 8a /api/data status":
     assert not bindTriageTurn(w).isNil
     removeDir(root)
 
+  test "bindTriageTurn offers the roster routes to the wired decision":
+    # S18: the binder knows the offered routes (quick/full plus the
+    # runnable roster); the decision seam reads them per turn through
+    # the cell wireMemory planted, so its prompt and validation offer
+    # exactly what the graph can receive.
+    let root = freshDir("waku-dash-s18routes")
+    let db = connectDb(root)
+    let settings = Settings(provider: "anthropic", home: root,
+      model: "m", smallModel: "mini")
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode =
+      raise newException(CatchableError, "no model call expected here"))
+    var w = newWaku(settings, client, db)
+    wireMemory(w, settings, db, client, @[])
+    assert not w.session.decisionRoutesCell.isNil
+    assert w.session.decisionRoutesCell.routes == @["quick", "full"]
+    assert not bindTriageTurn(w).isNil
+    let routes = w.session.decisionRoutesCell.routes
+    assert routes[0 .. 1] == @["quick", "full"], $routes
+    assert routes.len >= 2
+    db.close()
+    removeDir(root)
+
   test "turns default to an empty array, stats to zeros":
     # The Loop tab reads `d.turns.length` with no fallback: `undefined`
     # here is the TypeError that blanks the page, so the empty home must

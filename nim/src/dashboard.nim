@@ -3618,6 +3618,21 @@ proc bindTriageTurn*(w: Waku): GraphTurn =
     # `buildCliApp` pattern): `runFullTurn` takes a `var Waku`, which an
     # immutable by-value parameter cannot give it.
     var agent = w
+    # S18: this binder knows the offered routes (quick/full plus the
+    # whole runnable roster, the same list `triageGraphTurn` offers
+    # the gate). Refresh the wired decision's routes cell from it and
+    # hand the binder an adapter over the agent's per-turn decision
+    # cache, so a decision-resolved route skips classify's own call.
+    # A bare agent (no wireMemory) has neither cell nor seam: both
+    # stay nil-guarded and the graph is today's exactly.
+    if not agent.session.decisionRoutesCell.isNil:
+      agent.session.decisionRoutesCell.routes = @["quick", "full"] & roster
+    var decisionAdapter: proc(message: string): TurnDecision {.closure.} =
+      nil
+    if not agent.session.decisionFor.isNil:
+      decisionAdapter =
+        proc(m: string): TurnDecision {.closure.} =
+          agent.session.decisionFor(m, nil)
     result = triageGraphTurn(w.client, w.settings.smallModel,
       w.settings.home,
       proc(st: JsonNode, n: Observer, strm: bool): LoopResult =
@@ -3627,7 +3642,8 @@ proc bindTriageTurn*(w: Waku): GraphTurn =
         proc(): string = agent.tracer.turnId, defaultWorkerRunner,
         extra = pluginWorkerNames(roster),
         contextFn = proc(msg: string): string =
-          if agent.session.retrieve.isNil: "" else: agent.session.retrieve(msg, nil)))
+          if agent.session.retrieve.isNil: "" else: agent.session.retrieve(msg, nil)),
+      decisionFor = decisionAdapter)
   except CatchableError:
     result = nil
 

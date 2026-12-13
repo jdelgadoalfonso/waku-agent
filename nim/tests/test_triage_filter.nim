@@ -37,6 +37,8 @@ suite "triage topology with agent routes":
     assert d["nodes"].len == 5
     assert not hasNode(d, "delegate_agent")
     assert not hasEdge(d, "gather", "delegate_agent")
+    assert not hasNode(d, "decision_gate"),
+      "the described (unwired) topology carries no decision gate"
 
   test "agent routes add the delegate node and router edge":
     let d = triageTopology(@["brief", "gather"])

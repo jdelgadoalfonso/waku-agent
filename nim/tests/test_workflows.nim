@@ -21,6 +21,7 @@ import ../src/loop
 import ../src/memory
 import ../src/observability
 import ../src/observe
+import ../src/session
 import ../src/trace
 import ../src/triage
 import ../src/wire
@@ -284,6 +285,85 @@ suite "phase 4d triage binder":
     assert meta["model"].getStr() == "m"
     assert meta["graph"]["route"].getStr() == "full"
     db.close()
+
+suite "S18 triage consumes the decision":
+
+  proc nodeStarts(rec: Recorder): seq[string] =
+    for e in rec.events:
+      if e["kind"].getStr() == "node_start":
+        result.add(e["node"].getStr())
+
+  test "the decision gate jumps past classify when the route is decided":
+    var classifyCalls = 0
+    let g = buildTriageGraph(
+      classifyFn = proc(m: string): tuple[route, reason: string] =
+        inc classifyCalls
+        ("full", "must not be asked"),
+      calendarFn = proc(): string = "(nothing today)",
+      quickFn = proc(s: JsonNode): string = "hi!",
+      fullFn = proc(s: JsonNode, n: Observer): LoopResult =
+        raise newException(ValueError, "must not run"),
+      withDecisionGate = true)
+    var state = %*{"message": "thanks", "decision_route": "quick"}
+    let rec = Recorder()
+    discard runGraph(g, state, rec.observe())
+    assert classifyCalls == 0, "classify made no call of its own"
+    assert state["reply"].getStr() == "hi!"
+    let visited = nodeStarts(rec)
+    assert "decision_gate" in visited
+    assert "classify" notin visited, "the jump skipped classify entirely"
+    var sawDecided = false
+    for e in rec.events:
+      if e["kind"].getStr() == "triage":
+        sawDecided = true
+        assert e["route"].getStr() == "quick"
+        assert e["reason"].getStr() == "decision"
+    assert sawDecided, "the gate still announces the triage event"
+
+  test "with no decided route the gate falls through to classify":
+    var classifyCalls = 0
+    let g = buildTriageGraph(
+      classifyFn = proc(m: string): tuple[route, reason: string] =
+        inc classifyCalls
+        ("full", "needs tools"),
+      calendarFn = proc(): string = "",
+      quickFn = proc(s: JsonNode): string = raise
+        newException(ValueError, "must not run"),
+      fullFn = fullStub("did it"),
+      withDecisionGate = true)
+    var state = %*{"message": "schedule x"}
+    let rec = Recorder()
+    discard runGraph(g, state, rec.observe())
+    assert classifyCalls == 1
+    assert state["result"]["reply"].getStr() == "did it"
+    let visited = nodeStarts(rec)
+    assert "decision_gate" in visited and "classify" in visited
+
+  test "the binder routes from the decision with zero classify calls":
+    let script = Script(items: @[textResp("quick hi!")])
+    let turn = triageGraphTurn(scriptedClient(script), "mini",
+      freshHome("waku-s18-bindquick"),
+      proc(st: JsonNode, n: Observer, s: bool): LoopResult =
+        raise newException(ValueError, "must not run"),
+      decisionFor = proc(m: string): TurnDecision =
+        TurnDecision(hasDecision: true, routeResolved: true, route: "quick",
+          skillResolved: true, retrieveResolved: true, retrieve: false))
+    let (answered, res) = turn("thanks", nil, false)
+    assert answered and res.reply == "quick hi!"
+    assert script.seen.len == 1,
+      "only the quick reply called the model: classify stayed silent"
+
+  test "the binder falls through to classify when the route did not resolve":
+    let script = Script(items: @[textResp("{\"route\": \"quick\"}"),
+      textResp("hi again")])
+    let turn = triageGraphTurn(scriptedClient(script), "mini",
+      freshHome("waku-s18-bindfall"),
+      proc(st: JsonNode, n: Observer, s: bool): LoopResult =
+        raise newException(ValueError, "must not run"),
+      decisionFor = proc(m: string): TurnDecision = TurnDecision())
+    let (answered, res) = turn("thanks", nil, false)
+    assert answered and res.reply == "hi again"
+    assert script.seen.len == 2, "classify ran, then the quick reply"
 
 suite "phase 4d gather workflow":
   test "the router reads counts, never prose":

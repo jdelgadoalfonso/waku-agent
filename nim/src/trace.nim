@@ -206,7 +206,7 @@ proc event*(t: Tracer, kind: string, ev: JsonNode) =
   t.otel.event(kind, outp)
 
 proc turn*(t: Tracer, userMessage: string, sessionId = "",
-            skillStamps: seq[string] = @[]) =
+            skillStamps: seq[string] = @[], decision: JsonNode = nil) =
   ## One run opens with a `turn_start` marker (the root span in Python),
   ## carrying the fresh `turn_id` every row of the turn shares. A silent
   ## tracer (a worker's) returns first and mints nothing — like `event`
@@ -217,7 +217,9 @@ proc turn*(t: Tracer, userMessage: string, sessionId = "",
   ## the old shape, and a later session switch can never stale-stamp
   ## a turn opened under the old session. `skillStamps` (S8) rides the
   ## same snapshot way: `"name@bodyhash"` per prompt-loaded skill,
-  ## absent when the list is empty.
+  ## absent when the list is empty. `decision` (S18) rides the same
+  ## snapshot way: the resolved `{route, skill, retrieve, source}`
+  ## record, absent (nil) on unwired agents.
   if t.silent:
     return
   t.turnId = mintTurnId()
@@ -226,6 +228,8 @@ proc turn*(t: Tracer, userMessage: string, sessionId = "",
     rec["session_id"] = %sessionId
   if skillStamps.len > 0:
     rec["skills"] = %skillStamps
+  if not decision.isNil and decision.kind == JObject:
+    rec["decision"] = copy(decision)
   t.writeRecord("turn_start", rec)
   # After the row, like Python: `_write` runs before `start_as_current_span`.
   t.otel.turn(userMessage)

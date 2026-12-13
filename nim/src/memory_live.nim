@@ -38,6 +38,7 @@ import ./loop
 import ./session
 import ./skills
 import ./tools
+import ./triage  # triagePromptFor: the when_to_use cards classify injects
 import ./wire
 import ./worker_plugin  # pluginRunHeadless: a compiled skill as a worker turn
 
@@ -202,6 +203,18 @@ proc shouldRetrieve*(client: LlmClient, smallModel,
     let base = "gate failed open: " & errorText(exc)
     return (true, message, gateFailNote(base))
 
+proc retrieveByQuery*(db: DbConn, facts: FactStore, episodes: EpisodeStore,
+    query: string, topK: int): string =
+  ## Facts plus 3 episodes for one query, both through their contracts:
+  ## the episodic side grew its own backend (Obsidian), so sqlite-direct
+  ## reads here would silently ignore the vault. The search half of
+  ## `gatedRetrieve`, split out so a decision-resolved retrieve (S18)
+  ## searches the raw message without re-judging.
+  var found = facts.search(query, topK)
+  for e in episodes.search(query, 3):
+    found.add(e)
+  found.join("\n")
+
 proc gatedRetrieve*(db: DbConn, facts: FactStore, episodes: EpisodeStore,
     client: LlmClient,
     smallModel: string, topK: int, message: string,
@@ -218,13 +231,91 @@ proc gatedRetrieve*(db: DbConn, facts: FactStore, episodes: EpisodeStore,
                        "reason": reason})
   if not retrieve:
     return ""
-  # Facts and episodes both through their contracts now: the episodic side
-  # grew its own backend (Obsidian), so sqlite-direct reads here would
-  # silently ignore the vault.
-  var found = facts.search(query, topK)
-  for e in episodes.search(query, 3):
-    found.add(e)
-  return found.join("\n")
+  retrieveByQuery(db, facts, episodes, query, topK)
+
+proc decisionPrompt*(message: string, offeredRoutes: seq[string],
+                     home: string, bundled: seq[string]): string =
+  ## The S18 decision prompt: the triage prompt classify already builds
+  ## (route cards included — `triagePromptFor` injects each roster
+  ## agent's `when_to_use` line and the quick/full guidance, with the
+  ## user message filled in), then every distributable skill's
+  ## name+description, then the decision's own output instruction.
+  ## The doubled braces of the triage template's JSON example are
+  ## unescaped here because this prompt is filled by replacement, not
+  ## by `formatTemplate` (the user's message may hold braces).
+  var skillsText = ""
+  for info in listDistribSkills(home, bundled):
+    var desc = ""
+    try:
+      desc = frontmatterValue(frontmatterOf(readFile(info.path)),
+        "description")
+    except IOError:
+      desc = ""
+    skillsText.add("- " & info.name & ": " & desc & "\n")
+  let base = triagePromptFor(offeredRoutes)
+    .replace("{{", "{").replace("}}", "}").replace("{message}", message)
+  result = base &
+    "\n\nDistributable skills (name: description):\n" &
+    (if skillsText.len > 0: skillsText else: "(none)\n") &
+    "\nFinal answer: reply with ONLY this JSON, nothing else:\n" &
+    "{\"route\": \"<one offered route>\", " &
+    "\"skill\": \"<one skill name above, or null>\", " &
+    "\"retrieve\": true/false}"
+
+proc decideTurn*(client: LlmClient, smallModel, message: string,
+                 offeredRoutes: seq[string], home: string,
+                 bundled: seq[string],
+                 notify: Observer = nil): TurnDecision =
+  ## One small-model call for the whole turn (S18), metered as kind
+  ## "decision" like the gate's and triage's side calls. The reply is
+  ## sliced `{...}` and parsed defensively exactly like the gate's;
+  ## anything unparseable, a raising client, or a non-object yields
+  ## the all-fallback decision (`hasDecision` false). Each field then
+  ## resolves on its own: route must be an offered label, skill must
+  ## be null (resolved-none) or a distributable skill name, retrieve
+  ## must be a bool — anything else leaves that field unresolved and
+  ## its consumer falls back to today's own call or scorer.
+  var skillNames: seq[string] = @[]
+  for info in listDistribSkills(home, bundled):
+    skillNames.add(info.name)
+  if smallModel.len == 0:
+    return result  # no small model wired: no call, every field falls back
+  try:
+    let req = %*{"model": smallModel, "max_tokens": 600,
+                 "messages": @[%*{"role": "user",
+                   "content": decisionPrompt(message, offeredRoutes,
+                     home, bundled)}]}
+    let text = textOf(meteredClient(client, "decision", smallModel,
+      notify).create(req)["content"])
+    let a = text.find('{')
+    if a < 0:
+      return result
+    let b = text.rfind('}')
+    if b < a:
+      return result
+    let obj = parseJson(text[a .. b])
+    if obj.kind != JObject:
+      return result
+    result.hasDecision = true
+    let routeNode = obj.jget("route")
+    if routeNode.kind == JString and routeNode.getStr() in offeredRoutes:
+      result.routeResolved = true
+      result.route = routeNode.getStr()
+    # `jget` reads a missing skill as JNull too, so the hasKey check is
+    # what tells an explicit null (decided-none) from a field that
+    # never arrived (fallback).
+    let skillNode = obj.jget("skill")
+    if obj.hasKey("skill") and skillNode.kind == JNull:
+      result.skillResolved = true
+    elif skillNode.kind == JString and skillNode.getStr() in skillNames:
+      result.skillResolved = true
+      result.skill = skillNode.getStr()
+    let retrieveNode = obj.jget("retrieve")
+    if retrieveNode.kind == JBool:
+      result.retrieveResolved = true
+      result.retrieve = retrieveNode.getBool()
+  except CatchableError:
+    discard  # fail open: every field falls back to today's behaviour
 
 proc skillWords(text: string): seq[string] =
   ## Lowercase `[a-z0-9]{3,}` runs, like Python's
@@ -321,6 +412,21 @@ proc fnv1a64Hex*(text: string): string =
     h = h * prime
   result = h.toHex(16)
 
+proc skillNamed(home: string, bundled: seq[string],
+                name: string): tuple[found: bool, body: string] =
+  ## One distributable skill's body by exact name (S18): the chosen
+  ## skill's prompt chunk and stamp read the same file the scorer
+  ## reads, so a decision-chosen body is byte-identical to a scored
+  ## one. `found` false when no distributable skill carries the name
+  ## (or its file cannot be read).
+  for info in listDistribSkills(home, bundled):
+    if info.name == name:
+      try:
+        return (true, skillBodyOf(readFile(info.path)))
+      except IOError:
+        return (false, "")
+  (false, "")
+
 proc matchedSkillStamps*(home: string, bundled: seq[string],
                          message: string): seq[string] =
   ## S8 attribution stamps: `"name@bodyhash"` for the skills this
@@ -370,31 +476,13 @@ proc headlessSkillRun(settings: Settings = Settings(),
     pluginRunHeadless(home, skill, message, model, memText, client,
       settings = settings, mcpTools = mcpTools)
 
-proc skillWorkerTurn*(home: string, bundled: seq[string], message, memText,
-    model: string, client: LlmClient, run: SkillWorkerRun = nil,
-    notify: Observer = nil): SkillTurn =
-  ## S15/S15b: the first MATCHED skill that has an installed plugin answers
-  ## the turn; every other outcome answers `answered=false` with a reason
-  ## and leaves today's text path to answer it.
-  ##
-  ## The list is `scoredSkills`, capped exactly like `matchingSkills`, so
-  ## "matched" means one thing on both sides. The search takes the first
-  ## *installed* skill rather than only the top match, so a compiled skill
-  ## still runs when a better text match exists — and the line this emits
-  ## names which skill answered, so that choice is never a guess.
-  ##
-  ## Nothing escapes: a load failure, an ineligible manifest, an empty
-  ## reply and any raise all become a reason. S15b forbids a compiled
-  ## skill from failing a turn the text path would have answered, so this
-  ## proc declines instead of raising.
-  let scored = scoredSkills(home, bundled, message)
-  var chosen = ""
-  for i in 0 ..< min(skillPromptMax, scored.len):
-    if installedSkill(home, scored[i][1]):
-      chosen = scored[i][1]
-      break
-  if chosen.len == 0:
-    return  # nothing installed: today's path, and not one word about it
+proc runChosenSkill(home, chosen, message, memText, model: string,
+                    client: LlmClient, run: SkillWorkerRun,
+                    notify: Observer): SkillTurn =
+  ## The run half of `skillWorkerTurn`, shared by the scorer path and
+  ## the S18 decision path: execute `chosen` (already known installed)
+  ## headless and decline honestly on every failure, exactly as the
+  ## scorer path always has (S15b: book the spend, then fall back).
   let worker = if run.isNil: headlessSkillRun() else: run
   var turn: SkillTurn = (answered: false, skill: chosen, reply: "",
                          reason: "")
@@ -436,6 +524,45 @@ proc skillWorkerTurn*(home: string, bundled: seq[string], message, memText,
                         "in": usage.jget("in").getInt(0),
                         "out": usage.jget("out").getInt(0)})
   result = turn
+
+proc skillWorkerTurn*(home: string, bundled: seq[string], message, memText,
+    model: string, client: LlmClient, run: SkillWorkerRun = nil,
+    notify: Observer = nil): SkillTurn =
+  ## S15/S15b: the first MATCHED skill that has an installed plugin answers
+  ## the turn; every other outcome answers `answered=false` with a reason
+  ## and leaves today's text path to answer it.
+  ##
+  ## The list is `scoredSkills`, capped exactly like `matchingSkills`, so
+  ## "matched" means one thing on both sides. The search takes the first
+  ## *installed* skill rather than only the top match, so a compiled skill
+  ## still runs when a better text match exists — and the line this emits
+  ## names which skill answered, so that choice is never a guess.
+  ##
+  ## Nothing escapes: a load failure, an ineligible manifest, an empty
+  ## reply and any raise all become a reason. S15b forbids a compiled
+  ## skill from failing a turn the text path would have answered, so this
+  ## proc declines instead of raising.
+  let scored = scoredSkills(home, bundled, message)
+  var chosen = ""
+  for i in 0 ..< min(skillPromptMax, scored.len):
+    if installedSkill(home, scored[i][1]):
+      chosen = scored[i][1]
+      break
+  if chosen.len == 0:
+    return  # nothing installed: today's path, and not one word about it
+  runChosenSkill(home, chosen, message, memText, model, client, run, notify)
+
+proc skillWorkerTurnFor*(home, skill, message, memText, model: string,
+    client: LlmClient, run: SkillWorkerRun = nil,
+    notify: Observer = nil): SkillTurn =
+  ## S18: the decision path — `skill` is the decision's chosen skill,
+  ## taken as-is (no scorer). It answers iff installed, through the
+  ## same `runChosenSkill` core the scorer path uses; an empty skill
+  ## (decided-none) or one with nothing installed declines in silence,
+  ## exactly like the scorer path's nothing-installed case.
+  if skill.len == 0 or not installedSkill(home, skill):
+    return
+  runChosenSkill(home, skill, message, memText, model, client, run, notify)
 
 proc opsState*(fact: JsonNode): bool =
   ## True when a proposed fact is about the assistant's own
@@ -679,12 +806,25 @@ proc exportMarkdown*(db: DbConn, home: string) =
     (if eps.len > 0: eps.join("\n") else: "_none yet_") & "\n"
   writeFile(home / "MEMORY.md", text)
 
+type
+  DecisionCache = ref object
+    ## The per-turn decision cell (S18), the `recalledCell` pattern:
+    ## one computation per wired turn, shared by every seam closure
+    ## below. Keyed by message so a stray consult for another message
+    ## recomputes instead of answering from the wrong turn; cleared
+    ## by `respond` (through `decisionReset`) and by `afterTurn`.
+    message: string
+    computed: bool
+    decision: TurnDecision
+
 proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
     client: LlmClient, bundled: seq[string]) =
   ## Fill the seams the session/app modules declared for this phase:
   ## gated retrieval + skill matching behind the prompt, an installed
   ## compiled skill as the turn's answer (S15), consolidation +
-  ## MEMORY.md sync behind `afterTurn`. Builders (CLI, dashboard,
+  ## MEMORY.md sync behind `afterTurn`, and the S18 per-turn decision
+  ## every seam consults first (one small-model call per wired turn).
+  ## Builders (CLI, dashboard,
   ## gateways) call this once per agent; tests keep building unwired
   ## agents straight from `newWaku`.
   let cell = w.reportCell   ## the turn's saved report, read through a ref
@@ -695,6 +835,15 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
   ## must not keep what it read. A fresh cell per wiring (not per turn) is
   ## right because `afterTurn` consumes it every turn — nothing goes stale.
   var recalledCell = ""
+  ## The per-turn decision (S18): computed once, on the first seam
+  ## consult of a turn, then shared by retrieve/skillsFor/stamps/
+  ## skillTurn/researchNames and the triage binder — the seams used
+  ## to recompute independently 3-4 times a turn. The routes cell
+  ## starts at quick/full; `bindTriageTurn` refreshes it from the
+  ## live roster, and a decision for another route simply does not
+  ## resolve for the graph that cannot receive it.
+  let routesCell = DecisionRoutesCell(routes: @["quick", "full"])
+  let decisionCache = DecisionCache()
   let home = settings.home
   let smallModel = settings.smallModel
   let model = settings.model
@@ -702,17 +851,79 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
   let everyN = settings.consolidateEvery
   let skillRun = headlessSkillRun(settings,
     w.tools.tools.filterIt(it.name == "engram_mem_search"))
+  let decideFor: DecisionFn =
+    proc(message: string, notify: Observer): TurnDecision {.closure.} =
+      if decisionCache.computed and decisionCache.message == message:
+        return decisionCache.decision
+      let offered = if routesCell.routes.len > 0: routesCell.routes
+                    else: @["quick", "full"]
+      var d = decideTurn(client, smallModel, message, offered, home,
+        bundled, notify)
+      if not d.skillResolved:
+        # The recorded skill is the turn's resolved outcome: the
+        # deterministic scorer's top match (its full top-2 still
+        # drives the prompt on this fallback path below).
+        let scored = scoredSkills(home, bundled, message)
+        d.fallbackSkill = if scored.len > 0: scored[0][1] else: ""
+      decisionCache.message = message
+      decisionCache.decision = d
+      decisionCache.computed = true
+      d
+  w.session.decisionFor = decideFor
+  w.session.decisionRoutesCell = routesCell
+  w.session.decisionReset =
+    proc() {.closure.} =
+      decisionCache.computed = false
+      decisionCache.message = ""
+      decisionCache.decision = TurnDecision()
   w.session.retrieve =
     proc(userMessage: string, notify: Observer): string {.closure.} =
+      # S18: a resolved retrieve searches (or skips) on the decision
+      # alone — no gate judge call. The search query is the raw
+      # message: the decision carries no query field, unlike the
+      # gate's own answer on the fallback path below.
+      let d = decideFor(userMessage, notify)
+      if d.retrieveResolved:
+        if not notify.isNil:
+          notify("gate", %*{"decision": (if d.retrieve: "retrieve"
+                                             else: "skip"),
+                            "reason": "decision"})
+        if not d.retrieve:
+          recalledCell = ""
+          return ""
+        let found = retrieveByQuery(db, facts, episodes, userMessage, topK)
+        recalledCell = found
+        return found
       let found = gatedRetrieve(db, facts, episodes, client, smallModel, topK,
         userMessage, notify)
       recalledCell = found
       found
   w.session.skillsFor =
     proc(userMessage: string, notify: Observer): string {.closure.} =
+      # S18: a resolved skill loads its body only (null: none, as a
+      # no-match today); an unresolved one keeps the scorer's top-2.
+      let d = decideFor(userMessage, notify)
+      if d.skillResolved:
+        if d.skill.len == 0:
+          return ""
+        let named = skillNamed(home, bundled, d.skill)
+        if named.found:
+          return "### " & d.skill & "\n" & named.body
+        return ""
       matchingSkills(home, bundled, userMessage)
   w.session.skillStamps =
     proc(message: string): seq[string] {.closure.} =
+      # S18: stamps derive from the decision when it resolved
+      # (chosen: [name@bodyhash], null: []), keeping S8's format so
+      # distillation harvest is untouched; otherwise today's top-2.
+      let d = decideFor(message, nil)
+      if d.skillResolved:
+        if d.skill.len == 0:
+          return @[]
+        let named = skillNamed(home, bundled, d.skill)
+        if named.found:
+          return @[d.skill & "@" & fnv1a64Hex(named.body)]
+        return @[]
       matchedSkillStamps(home, bundled, message)
   w.session.skillTurn =
     proc(userMessage: string, notify: Observer): SkillTurn {.closure.} =
@@ -721,10 +932,20 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
       # gate's answer, filled by `buildSystem` a moment before the turn
       # asks — and it rides in as `mem_text`, the only memory channel a
       # compiled skill has (a worker runs no system prompt).
+      # S18: a resolved skill routes straight to that skill iff
+      # installed (null declines silently); unresolved keeps S15.
+      let d = decideFor(userMessage, notify)
+      if d.skillResolved:
+        return skillWorkerTurnFor(home, d.skill, userMessage, recalledCell,
+          model, client, run = skillRun, notify = notify)
       skillWorkerTurn(home, bundled, userMessage, recalledCell, model,
         client, run = skillRun, notify = notify)
   w.session.researchNames =
     proc(message: string): seq[string] {.closure.} =
+      # S18: research detection reads the chosen skill when resolved.
+      let d = decideFor(message, nil)
+      if d.skillResolved:
+        return if d.skill.len > 0: @[d.skill] else: @[]
       matchingSkillNames(home, bundled, message)
   w.afterTurn =
     proc(notify: Observer) {.closure.} =
@@ -742,6 +963,9 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
         else:
           recalledCell
       recalledCell = ""
+      decisionCache.computed = false
+      decisionCache.message = ""
+      decisionCache.decision = TurnDecision()
       saved[] = ""
       let fresh = consolidateIfDue(db, facts, episodes, client, smallModel, everyN,
         notify, reportBody, recalled)

@@ -26,6 +26,7 @@
 ## `manage_memory`, `update_soul`, `create_skill`...) that later phases port;
 ## until then the registry answers "unknown tool", honestly documented.
 
+import std/json
 import std/os
 import std/strutils
 import std/times
@@ -86,6 +87,40 @@ type
     ## and is "" when no compiled skill was involved at all (nothing
     ## installed is not a failure).
 
+  TurnDecision* = object
+    ## S18: one wired turn's unified decision, resolved PER FIELD.
+    ## `hasDecision` says a parseable decision object existed at all
+    ## (the record's `source`); each `*Resolved` flag says its consumer
+    ## may act on the field instead of running today's own call:
+    ## route resolved = a valid offered label; skill resolved = a valid
+    ## skill name OR an explicit null (`skill == ""` then means decided-
+    ## none, distinct from unresolved); retrieve resolved = a bool.
+    ## Unresolved fields fall back per consumer to today's behaviour.
+    ## `fallbackSkill` is filled by the wiring layer (memory_live) from
+    ## the deterministic scorer's top match when skill did not resolve,
+    ## so the recorded skill is the turn's resolved skill outcome.
+    hasDecision*: bool
+    routeResolved*: bool
+    route*: string
+    skillResolved*: bool
+    skill*: string
+    fallbackSkill*: string
+    retrieveResolved*: bool
+    retrieve*: bool
+
+  DecisionFn* = proc(message: string, notify: Observer): TurnDecision {.closure.}
+    ## The S18 seam: the turn's decision, computed once per wired turn
+    ## and cached by the wiring (`wireMemory` fills it; `respond`
+    ## resets the cache per turn and consults it before `turn_start`).
+    ## Nil on unwired agents — the old record shape and every seam's
+    ## own computation stay exactly as they were.
+
+  DecisionRoutesCell* = ref object
+    ## The routes the decision may offer this turn, shared by ref
+    ## between the wiring (which reads it at call time) and the triage
+    ## binder (which knows the live roster and writes it per bind).
+    routes*: seq[string]
+
   SkillTurnFn* = proc(userMessage: string, notify: Observer): SkillTurn {.closure.}
     ## `<home>/plugins/<skill>.so` seam: a matched skill that is installed
     ## answers the turn itself. Nil until `wireMemory` fills it, and nil
@@ -106,8 +141,37 @@ type
     ## `skillsFor`). Nil on unwired agents — `turn_start` then carries
     ## no `skills` key, exactly the old shape.
     skillStamps*: proc(message: string): seq[string] {.closure.} = nil
+    decisionFor*: DecisionFn = nil
+    ## S18: the per-turn decision every seam above consults first.
+    ## Nil until `wireMemory` fills it; a nil here means unwired and
+    ## `turn_start` carries no `decision` key, exactly the old shape.
+    decisionReset*: proc() {.closure.} = nil
+    ## Clears the per-turn decision cache; `respond` calls it at turn
+    ## start so a repeated message never reuses a stale decision.
+    decisionRoutesCell*: DecisionRoutesCell = nil
+    ## The offered-route list the decision validates against; the
+    ## triage binder refreshes it from the live roster at bind time.
     sessionId*: string
     history*: seq[Turn]
+
+proc decisionRecord*(d: TurnDecision): JsonNode =
+  ## The `turn_start` decision record (S18): `{route, skill, retrieve,
+  ## source}` with RESOLVED values — a field resolved from the decision
+  ## records its value (explicit skill null records null), the skill
+  ## records its scorer-resolved outcome when it fell back, and a field
+  ## whose consumer resolves later (route via classify, retrieve via
+  ## the gate) records null until that consumer's own event names it.
+  ## `source` is "decision" iff a parseable decision object existed.
+  result = newJObject()
+  result["route"] = if d.routeResolved: %d.route else: newJNull()
+  if d.skillResolved:
+    result["skill"] = if d.skill.len > 0: %d.skill else: newJNull()
+  elif d.fallbackSkill.len > 0:
+    result["skill"] = %d.fallbackSkill
+  else:
+    result["skill"] = newJNull()
+  result["retrieve"] = if d.retrieveResolved: %d.retrieve else: newJNull()
+  result["source"] = %(if d.hasDecision: "decision" else: "fallback")
 
 proc loadSoul*(home: string): string =
   ## The editable persona file, created on first run and never overwritten:

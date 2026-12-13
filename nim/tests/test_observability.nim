@@ -817,3 +817,78 @@ suite "payload":
     discard payload(home, "", "", "all", 0)
     assert buildTurnsCount() - start == 2
     removeDir(home)
+
+suite "S18 recorded stamps decide research":
+
+  test "groupTurns copies skills and decision off turn_start only":
+    let events = @[
+      %*{"type": "turn_start", "turn_id": "t_1",
+          "ts": "2026-10-05T10:00:00.000+00:00", "user_message": "hi",
+          "skills": @["swim@0123456789abcdef"],
+          "decision": {"route": "full", "skill": "swim",
+                       "retrieve": true, "source": "decision"}},
+      %*{"type": "turn_end", "turn_id": "t_1",
+          "ts": "2026-10-05T10:00:01.000+00:00", "reply": "yo",
+          "iterations": 1},
+      %*{"type": "turn_start", "turn_id": "t_2", "user_message": "old"},
+      %*{"type": "turn_end", "turn_id": "t_2", "reply": "done",
+          "iterations": 1}]
+    let turns = groupTurns(events)
+    assert turns[0]["skills"][0].getStr() == "swim@0123456789abcdef"
+    assert turns[0]["decision"]["skill"].getStr() == "swim"
+    assert turns[0]["decision"]["source"].getStr() == "decision"
+    assert not turns[1].hasKey("skills")
+    assert not turns[1].hasKey("decision")
+
+  proc researchHome(name: string, startLine: JsonNode): string =
+    result = freshHome(name)
+    createDir(result / "skills" / "research-report")
+    writeFile(result / "skills" / "research-report" / "SKILL.md",
+      "---\nname: research-report\ndescription: research competitors deeply\n---\n\nWrite it.\n")
+    writeTrace(result, "t.jsonl", @[$startLine,
+      $(%*{"type": "tool", "tool": "search_web", "turn_id": "t_1",
+           "args": {"query": "q"}, "output": "hits",
+           "ts": "2026-10-05T10:00:01.000+00:00"}),
+      $(%*{"type": "turn_end", "turn_id": "t_1",
+           "ts": "2026-10-05T10:00:02.000+00:00", "reply": "plain answer",
+           "iterations": 1})])
+
+  proc oneReportNote(home: string): string =
+    let p = payload(home, "", "", "all", 0)
+    for s in p["turns"][0]["scores"]:
+      if s["name"].getStr() == "one_report":
+        return s["note"].getStr()
+    "missing"
+
+  test "recorded stamps win over the recompute that would say research":
+    # The message matches research-report by token overlap, so today's
+    # recompute calls it research. The turn recorded a different skill
+    # (and a decision naming it): the record is what the turn loaded.
+    let start = %*{"type": "turn_start", "turn_id": "t_1",
+      "ts": "2026-10-05T10:00:00.000+00:00",
+      "user_message": "research competitors deeply please",
+      "skills": @["swim@0123456789abcdef"],
+      "decision": {"route": "full", "skill": "swim", "retrieve": true,
+                   "source": "decision"}}
+    let home = researchHome("obs-s18-recorded", start)
+    assert oneReportNote(home) == "not a research turn"
+    removeDir(home)
+
+  test "a decision with no stamps is a recorded no-skill, not a recompute":
+    let start = %*{"type": "turn_start", "turn_id": "t_1",
+      "ts": "2026-10-05T10:00:00.000+00:00",
+      "user_message": "research competitors deeply please",
+      "decision": {"route": "full", "skill": nil, "retrieve": false,
+                   "source": "decision"}}
+    let home = researchHome("obs-s18-nostamps", start)
+    assert oneReportNote(home) == "not a research turn"
+    removeDir(home)
+
+  test "a historic turn without stamps or decision recomputes as today":
+    let start = %*{"type": "turn_start", "turn_id": "t_1",
+      "ts": "2026-10-05T10:00:00.000+00:00",
+      "user_message": "research competitors deeply please"}
+    let home = researchHome("obs-s18-historic", start)
+    assert oneReportNote(home) ==
+      "a research turn with no report saved and none in the reply"
+    removeDir(home)

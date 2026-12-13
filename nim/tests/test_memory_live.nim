@@ -18,6 +18,7 @@ import ../src/db
 import ../src/episodes
 import ../src/factstore
 import ../src/loop
+import ../src/graph/agents
 import ../src/memory
 import ../src/session
 import ../src/memory_live
@@ -928,4 +929,269 @@ suite "S15c a matched skill reaches the prompt through the wiring":
     assert "### swim" in sys
     assert "Bring goggles." in sys
     db.close()
+    removeDir(home)
+
+# ── S18: unified per-turn decision (route + skill + retrieve) ───────────────
+#
+# One small-model call per wired turn, shared by every seam through a
+# per-turn cache, resolved per field with fail-open to today's paths.
+# Scripted clients only: call counts and request contents are the pins.
+
+type
+  ReqLog = ref object
+    reqs: seq[JsonNode]
+
+proc countingClient(reply: string, log: ReqLog): LlmClient =
+  LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+    log.reqs.add(copy(req))
+    %*{"content": [{"type": "text", "text": reply}],
+        "usage": {"in": 3, "out": 2}})
+
+suite "S18 decision core":
+
+  test "valid JSON resolves all three fields in one metered call":
+    let home = freshHome("waku-s18-valid")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    enrollAgent(%*{"name": "decagent", "kind": "graph",
+      "when_to_use": "decide greeting turns", "tasks": ["greet"]})
+    let log = ReqLog()
+    let client = countingClient(
+      """{"route": "quick", "skill": "swim", "retrieve": false}""", log)
+    var llms: seq[JsonNode] = @[]
+    let d = decideTurn(client, "mini", "plan a swim Saturday please",
+      @["quick", "full", "decagent"], home, @[],
+      notify = proc(kind: string, ev: JsonNode) {.closure.} =
+        if kind == "llm": llms.add(ev))
+    assert d.hasDecision
+    assert d.routeResolved and d.route == "quick"
+    assert d.skillResolved and d.skill == "swim"
+    assert d.retrieveResolved and d.retrieve == false
+    assert log.reqs.len == 1, "exactly one decision call"
+    assert llms.len == 1 and llms[0]["kind"].getStr() == "decision"
+    assert llms[0]["model"].getStr() == "mini"
+    let prompt = log.reqs[0]["messages"][0]["content"].getStr()
+    assert "plan a swim Saturday please" in prompt, "the user message rides"
+    assert "decagent — decide greeting turns" in prompt,
+      "the when_to_use card classify injects must ride too"
+    assert "swim" in prompt and "plan Saturday swim sessions" in prompt,
+      "every distributable skill name+description rides"
+    removeDir(home)
+
+  test "no JSON falls back every field":
+    let home = freshHome("waku-s18-nojson")
+    let log = ReqLog()
+    let d = decideTurn(countingClient("thinking thinking", log), "mini",
+      "hi", @["quick", "full"], home, @[])
+    assert not d.hasDecision
+    assert not d.routeResolved and not d.skillResolved and
+      not d.retrieveResolved
+    assert log.reqs.len == 1
+    removeDir(home)
+
+  test "no small model wired means no decision call at all":
+    let home = freshHome("waku-s18-nosmall")
+    let log = ReqLog()
+    let d = decideTurn(countingClient("anything", log), "", "hi",
+      @["quick", "full"], home, @[])
+    assert not d.hasDecision and not d.routeResolved and
+      not d.skillResolved and not d.retrieveResolved
+    assert log.reqs.len == 0
+    removeDir(home)
+
+  test "bad route only: route falls back, skill and retrieve still used":
+    let home = freshHome("waku-s18-badroute")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    let log = ReqLog()
+    let d = decideTurn(countingClient(
+      """{"route": "bogus", "skill": "swim", "retrieve": true}""", log),
+      "mini", "plan a swim Saturday", @["quick", "full"], home, @[])
+    assert d.hasDecision
+    assert not d.routeResolved, "an unoffered route is not resolved"
+    assert d.skillResolved and d.skill == "swim"
+    assert d.retrieveResolved and d.retrieve == true
+    removeDir(home)
+
+  test "bad skill name only: skill falls back, route and retrieve used":
+    let home = freshHome("waku-s18-badskill")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    let log = ReqLog()
+    let d = decideTurn(countingClient(
+      """{"route": "full", "skill": "nope", "retrieve": false}""", log),
+      "mini", "plan a swim Saturday", @["quick", "full"], home, @[])
+    assert d.hasDecision
+    assert d.routeResolved and d.route == "full"
+    assert not d.skillResolved, "an unknown skill name must not resolve"
+    assert d.retrieveResolved and d.retrieve == false
+    removeDir(home)
+
+  test "skill null is resolved-none, distinct from an invalid name":
+    let home = freshHome("waku-s18-nullskill")
+    let log = ReqLog()
+    let d = decideTurn(countingClient(
+      """{"route": "full", "skill": null, "retrieve": true}""", log),
+      "mini", "hi", @["quick", "full"], home, @[])
+    assert d.skillResolved and d.skill == "",
+      "explicit null means: decided, no skill"
+    removeDir(home)
+
+  test "the record carries resolved values, null where a field fell back":
+    var d = TurnDecision(hasDecision: true, routeResolved: true,
+      route: "full", skillResolved: true, skill: "swim",
+      retrieveResolved: true, retrieve: false)
+    var rec = decisionRecord(d)
+    assert rec["route"].getStr() == "full"
+    assert rec["skill"].getStr() == "swim"
+    assert rec["retrieve"].getBool() == false
+    assert rec["source"].getStr() == "decision"
+    d = TurnDecision(hasDecision: true, skillResolved: true, skill: "")
+    rec = decisionRecord(d)
+    assert rec["skill"].kind == JNull, "explicit null records null"
+    assert rec["source"].getStr() == "decision"
+    d = TurnDecision(hasDecision: false, fallbackSkill: "swim")
+    rec = decisionRecord(d)
+    assert rec["route"].kind == JNull and rec["retrieve"].kind == JNull
+    assert rec["skill"].getStr() == "swim",
+      "the scorer-resolved skill is the recorded resolved value"
+    assert rec["source"].getStr() == "fallback"
+
+  test "wired seams share one decision call per turn":
+    let home = freshHome("waku-s18-shared")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    writeSkill(home, "pool", "plan Saturday pool sessions", "Book a lane.")
+    let db = connectDb(home)
+    let log = ReqLog()
+    let client = countingClient(
+      """{"route": "full", "skill": "swim", "retrieve": true}""", log)
+    var w = newWaku(liveSettings(home), client, db)
+    wireMemory(w, liveSettings(home), db, client, @[])
+    let msg = "plan a swim Saturday"
+    discard w.session.retrieve(msg, nil)
+    let body = w.session.skillsFor(msg, nil)
+    assert "Bring goggles." in body
+    assert "Book a lane." notin body,
+      "the chosen skill only: the second scorer match stays out"
+    let stamps = w.session.skillStamps(msg)
+    assert stamps.len == 1 and stamps[0].startsWith("swim@"), $stamps
+    assert w.session.researchNames(msg) == @["swim"]
+    let turn = w.session.skillTurn(msg, nil)
+    assert not turn.answered and turn.skill == "" and turn.reason == "",
+      "chosen but not installed declines silently like today"
+    assert log.reqs.len == 1,
+      "retrieve/skillsFor/stamps/researchNames/skillTurn: one call total"
+    db.close()
+    removeDir(home)
+
+  test "retrieve true from the decision searches without a gate call":
+    let home = freshHome("waku-s18-retrieve")
+    let db = connectDb(home)
+    addFact(db, "Alex", "prefers morning meetings")
+    let log = ReqLog()
+    let client = countingClient(
+      """{"route": "full", "skill": null, "retrieve": true}""", log)
+    var w = newWaku(liveSettings(home), client, db)
+    wireMemory(w, liveSettings(home), db, client, @[])
+    var gateDecisions: seq[string] = @[]
+    let found = w.session.retrieve("when is Alex free?",
+      proc(kind: string, ev: JsonNode) {.closure.} =
+        if kind == "gate": gateDecisions.add(ev["decision"].getStr()))
+    assert "morning meetings" in found
+    assert log.reqs.len == 1, "the decision was the only model call"
+    assert gateDecisions == @["retrieve"]
+    db.close()
+    removeDir(home)
+
+  test "skill null: no bodies, no stamps, skillTurn declines silently":
+    let home = freshHome("waku-s18-none")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    let db = connectDb(home)
+    let log = ReqLog()
+    let client = countingClient(
+      """{"route": "full", "skill": null, "retrieve": false}""", log)
+    var w = newWaku(liveSettings(home), client, db)
+    wireMemory(w, liveSettings(home), db, client, @[])
+    let msg = "plan a swim Saturday"
+    assert w.session.retrieve(msg, nil) == ""
+    assert w.session.skillsFor(msg, nil) == ""
+    assert w.session.skillStamps(msg).len == 0
+    assert w.session.researchNames(msg).len == 0
+    var kinds: seq[string] = @[]
+    let turn = w.session.skillTurn(msg,
+      proc(kind: string, ev: JsonNode) {.closure.} = kinds.add(kind))
+    assert not turn.answered and turn.skill == "" and turn.reason == ""
+    assert kinds.len == 0, "an explicit no-skill declines in silence"
+    assert log.reqs.len == 1
+    db.close()
+    removeDir(home)
+
+  test "an invalid skill falls back to the scorer's top-2":
+    let home = freshHome("waku-s18-scorer")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    writeSkill(home, "pool", "plan Saturday pool sessions", "Book a lane.")
+    let db = connectDb(home)
+    let log = ReqLog()
+    let client = countingClient(
+      """{"route": "full", "skill": "nope", "retrieve": false}""", log)
+    var w = newWaku(liveSettings(home), client, db)
+    wireMemory(w, liveSettings(home), db, client, @[])
+    let msg = "plan a swim pool Saturday"
+    let body = w.session.skillsFor(msg, nil)
+    assert "Bring goggles." in body and "Book a lane." in body,
+      "today's top-2 semantics on the fallback path"
+    assert w.session.skillStamps(msg).len == 2
+    assert log.reqs.len == 1, "the scorer is deterministic: no more calls"
+    db.close()
+    removeDir(home)
+
+  test "no JSON from the decision: gate and scorer behave as today":
+    let home = freshHome("waku-s18-fallback")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    let db = connectDb(home)
+    var calls = 0
+    let replies = @["thinking thinking",
+      """{"retrieve": false, "query": "", "reason": "chat"}"""]
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      inc calls
+      %*{"content": [{"type": "text", "text": replies[calls - 1]}]})
+    var w = newWaku(liveSettings(home), client, db)
+    wireMemory(w, liveSettings(home), db, client, @[])
+    let msg = "plan a swim Saturday"
+    assert w.session.retrieve(msg, nil) == ""
+    assert calls == 2, "decision miss, then today's gate call"
+    assert "Bring goggles." in w.session.skillsFor(msg, nil)
+    assert w.session.skillStamps(msg).len == 1
+    assert calls == 2, "the cached decision is not re-asked"
+    db.close()
+    removeDir(home)
+
+suite "S18 skillWorkerTurn decision path":
+
+  test "the chosen installed skill answers even off the scorer":
+    let home = freshHome("waku-s18-worker")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    createDir(home / "plugins")
+    writeFile(home / "plugins" / "swim.so", "a file is the signal")
+    var got: seq[string] = @[]
+    let turn = skillWorkerTurnFor(home, "swim", "hello there", "mem", "m",
+      deadClient(),
+      run = proc(home, skill, message, memText, model: string,
+                 client: LlmClient): JsonNode {.closure.} =
+        got = @[skill, message]
+        %*{"reply": "chosen answer"})
+    assert turn.answered and turn.skill == "swim"
+    assert got == @["swim", "hello there"]
+    removeDir(home)
+
+  test "a chosen skill that is not installed declines silently":
+    let home = freshHome("waku-s18-notinstalled")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    var kinds: seq[string] = @[]
+    let turn = skillWorkerTurnFor(home, "swim", "plan a swim Saturday", "",
+      "m", deadClient(),
+      notify = proc(kind: string, ev: JsonNode) {.closure.} =
+        kinds.add(kind))
+    assert not turn.answered and turn.skill == "" and turn.reason == ""
+    assert kinds.len == 0
+    let none = skillWorkerTurnFor(home, "", "plan a swim Saturday", "", "m",
+      deadClient())
+    assert not none.answered and none.skill == "" and none.reason == ""
     removeDir(home)

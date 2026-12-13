@@ -298,6 +298,13 @@ proc groupTurns*(events: seq[JsonNode]): seq[JsonNode] =
         "ts": ev.jget("ts"),
         "user_message": (if msg.kind == JString: msg.getStr() else: ""),
         "events": newJArray()}
+      # S18: the recorded stamps/decision ride the grouped turn the
+      # same way session_id does, so research classification can
+      # prefer what the turn actually loaded over recomputing it.
+      if ev.hasKey("skills"):
+        current["skills"] = copy(ev["skills"])
+      if ev.hasKey("decision"):
+        current["decision"] = copy(ev["decision"])
     elif current.kind == JObject:
       if kind == "turn_end":
         current["end_ts"] = copy(ev.jget("ts"))
@@ -2094,6 +2101,27 @@ proc evalsInfo*(home: string, repo: string = "",
     "last_run": lastRun(report, history),
     "release": releaseInfo(releaseFile)}
 
+proc turnResearch(t: JsonNode, home: string,
+                  skillDirs: seq[string]): bool =
+  ## Whether a grouped turn is a research turn (S18): recorded stamps
+  ## win when the turn carries them — they name what the turn actually
+  ## loaded, decision-chosen or scorer-matched. A wired turn with a
+  ## decision but no stamps loaded no skill at all (chosen-none, or a
+  ## fallback with no match), which is also a recorded answer, not a
+  ## recompute. Only a historic turn with neither key recomputes from
+  ## `user_message` exactly as today.
+  let stamps = t.jget("skills")
+  if stamps.kind == JArray:
+    var names: seq[string] = @[]
+    for s in stamps:
+      if s.kind == JString:
+        names.add(s.getStr().split('@', 1)[0])
+    return isResearch(names)
+  if t.jget("decision").kind == JObject:
+    return false
+  isResearch(matchingSkillNames(home, skillDirs,
+    t.jget("user_message").getStr()))
+
 proc buildTurns(events: seq[JsonNode], home: string,
     servers: openArray[string], provider, model: string,
     stamp: seq[traceFileStamp]): seq[JsonNode] =
@@ -2143,8 +2171,7 @@ proc buildTurns(events: seq[JsonNode], home: string,
               break
         if not found:
           extra.add(ev)
-    let research = isResearch(matchingSkillNames(home, skillDirs,
-      t.jget("user_message").getStr()))
+    let research = turnResearch(t, home, skillDirs)
     result.add(buildTurn(t, servers, provider, model, extra, research))
   # Store only if the stamp still matches: a gateway in another
   # process may have appended mid-build, and binding these turns to

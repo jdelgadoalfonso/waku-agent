@@ -22,6 +22,7 @@ import ./graph/agents
 import ./graph/engine
 import ./graph/nodes
 import ./loop
+import ./session  # TurnDecision: the S18 route the gate may skip classify for
 import ./wire
 
 export app
@@ -214,7 +215,8 @@ proc buildTriageGraph*(classifyFn: ClassifyFn, calendarFn: CalendarFn,
                        quickFn: QuickFn, fullFn: FullFn,
                        agentRoutes: seq[string] = @[],
                        delegateFn: DelegateFn = nil,
-                       delegates: Delegates = @[]): Graph =
+                       delegates: Delegates = @[],
+                       withDecisionGate = false): Graph =
   ## Callables injected so evals script them, the dashboard builds it with
   ## stubs just to describe(), and the app binder below binds the real
   ## client/loop. The router waits on BOTH parallel branches (via the
@@ -228,7 +230,33 @@ proc buildTriageGraph*(classifyFn: ClassifyFn, calendarFn: CalendarFn,
   ## key; an unknown label is recorded as a router error instead, so a
   ## caller must never offer a route the graph cannot reach — the binder
   ## below keeps its answer domain equal to what it builds.)
+  ##
+  ## `withDecisionGate` (S18) adds the leading `decision_gate` node
+  ## described where it is built; it defaults off, so every topology
+  ## described from stubs (and every unwired graph) is byte-identical
+  ## to the plain five/six-node shape above.
   var g = Graph(name: "triage")
+
+  if withDecisionGate:
+    # S18: the leading decision gate. A plain fn node (no model call)
+    # in front of classify: when the turn's decision already resolved
+    # the route (seeded by the binder as `decision_route`, validated
+    # against what this graph offers), it writes `route` itself and
+    # its router jumps straight to `gather` — classify never runs.
+    # With nothing seeded, its router falls through to classify,
+    # which then decides exactly as today. The jump is safe under the
+    # engine's visited-once rule: `classify` has no static in-edge in
+    # this shape, so only the fallthrough jump can ever start it, and
+    # `gather`'s static deps are bypassed by the jump (the calendar
+    # branch already ran in the first wave beside the gate).
+    proc decisionGate(state: JsonNode, notify: Observer): JsonNode =
+      let decided = state.jget("decision_route").getStr()
+      if decided.len == 0:
+        return newJObject()
+      if not notify.isNil:  # the human-readable "why", as classify emits
+        notify("triage", %*{"route": decided, "reason": "decision"})
+      %*{"route": decided, "triage_reason": "decision"}
+    g.addNode(newNode("decision_gate", decisionGate, kind = "fn"))
 
   proc classify(state: JsonNode, notify: Observer): JsonNode =
     let (route, reason) = classifyFn(state.jget("message").getStr())
@@ -253,7 +281,16 @@ proc buildTriageGraph*(classifyFn: ClassifyFn, calendarFn: CalendarFn,
                       "iterations": turn.iterations}}, kind = "agent"))
   g.addNode(newNode("gather",
     proc(s: JsonNode, n: Observer): JsonNode = newJObject(), kind = "fn"))
-  g.addEdge(START, "classify")
+  if withDecisionGate:
+    g.addEdge(START, "decision_gate")
+    g.addRouter("decision_gate",
+      proc(state: JsonNode): string =
+        if state.jget("decision_route").getStr().len > 0: "decided"
+        else: "undecided",
+      @[(label: "decided", dst: "gather"),
+        (label: "undecided", dst: "classify")])
+  else:
+    g.addEdge(START, "classify")
   g.addEdge(START, "check_calendar")
   g.addEdge("classify", "gather")
   g.addEdge("check_calendar", "gather")
@@ -329,7 +366,8 @@ proc triageGraphTurn*(client: LlmClient, smallModel, home: string,
                stream: bool): LoopResult {.closure.},
     agents: seq[string] = @[],
     delegateFn: DelegateFn = nil,
-    delegates: Delegates = @[]): GraphTurn =
+    delegates: Delegates = @[],
+    decisionFor: proc(message: string): TurnDecision {.closure.} = nil): GraphTurn =
   ## The app binder: triage as a `Waku.graphTurn` seam. `stream` rides
   ## per call (like Python's closure over `respond`'s flag), not per
   ## bind. Returns `(answered, result)`; `(false, _)` whenever the graph
@@ -357,6 +395,18 @@ proc triageGraphTurn*(client: LlmClient, smallModel, home: string,
   result = proc(userMessage: string, notify: Observer,
                 stream: bool): tuple[answered: bool, res: LoopResult] =
     let offered = @["quick", "full"] & agentRoutes
+    # S18: a route the turn's decision already resolved (and this
+    # graph can receive) seeds the decision gate, so classify makes
+    # no llm call of its own. Any other outcome — no adapter bound,
+    # an unresolved route, a label this graph does not offer —
+    # leaves the gate to fall through to classify as today. The
+    # adapter consults the same per-turn cache `respond` warmed, so
+    # this costs no second model call.
+    var decidedRoute = ""
+    if not decisionFor.isNil:
+      let d = decisionFor(userMessage)
+      if d.routeResolved and d.route in offered:
+        decidedRoute = d.route
     let g = buildTriageGraph(
       classifyFn = proc(m: string): tuple[route, reason: string] =
         classifyMessage(client, smallModel, m, notify, offered),
@@ -367,8 +417,11 @@ proc triageGraphTurn*(client: LlmClient, smallModel, home: string,
         full(s, n, stream),
       agentRoutes = agentRoutesIn(offered),
       delegateFn = delegateFn,
-      delegates = delegates)
+      delegates = delegates,
+      withDecisionGate = not decisionFor.isNil)
     var state = %*{"message": userMessage}
+    if decidedRoute.len > 0:
+      state["decision_route"] = %decidedRoute
     discard runGraph(g, state, notify)
     if state.jget("result").kind == JObject:
       let r = state["result"]

@@ -1141,3 +1141,86 @@ suite "S15b a compiled skill never fails a turn the text path answers":
     assert "seam exploded" in seen[0]["reason"].getStr()
     db.close()
     removeDir(home)
+
+suite "S18 one decision per wired turn, recorded on turn_start":
+
+  test "a valid decision drives the seams and lands after turn_start":
+    # Script order is the pin: decision, then the loop — a gate call in
+    # between would consume the loop reply and break every count below.
+    # The decision's metered llm line still lands INSIDE the turn (after
+    # turn_start, carrying the turn id in the ledger), even though the
+    # call itself happens before the marker is written.
+    let home = freshHome("waku-app-s18-valid")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    writeSkill(home, "pool", "plan Saturday pool sessions", "Book a lane.")
+    let db = connectDb(home)
+    let settings = testSettings(home, consolidateEvery = 1000)
+    let script = Script(items: @[
+      textResp("""{"route": "full", "skill": "swim", "retrieve": false}"""),
+      textResp("here is the plan")])
+    let client = scriptedClient(script)
+    var w = newWaku(settings, client, db)
+    wireMemory(w, settings, db, client, @[])
+    let res = w.respond("plan a swim Saturday")
+    assert res.reply == "here is the plan"
+    assert script.seen.len == 2, "decision + loop: no gate judge call"
+    let system = script.seen[1]["system"].getStr()
+    assert "Bring goggles." in system
+    assert "Book a lane." notin system, "only the chosen skill's body loads"
+    let lines = traceLines(home)
+    assert lines[0]["type"].getStr() == "turn_start"
+    assert lines[0]["decision"]["route"].getStr() == "full"
+    assert lines[0]["decision"]["skill"].getStr() == "swim"
+    assert lines[0]["decision"]["retrieve"].getBool() == false
+    assert lines[0]["decision"]["source"].getStr() == "decision"
+    assert lines[0]["skills"].len == 1
+    assert lines[0]["skills"][0].getStr().startsWith("swim@")
+    assert lines[1]["type"].getStr() == "llm"
+    assert lines[1]["kind"].getStr() == "decision",
+      "the decision call is metered in-turn, not before the marker"
+    let usage = usageLines(home)
+    assert usage[0]["kind"].getStr() == "decision"
+    assert usage[0]["turn_id"].getStr() == lines[0]["turn_id"].getStr()
+    db.close()
+    removeDir(home)
+
+  test "no JSON records a fallback decision and today's paths answer":
+    let home = freshHome("waku-app-s18-fallback")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    let db = connectDb(home)
+    let settings = testSettings(home, consolidateEvery = 1000)
+    let script = Script(items: @[
+      textResp("thinking thinking"),
+      textResp("""{"retrieve": false, "query": "", "reason": "chat"}"""),
+      textResp("here is the plan")])
+    let client = scriptedClient(script)
+    var w = newWaku(settings, client, db)
+    wireMemory(w, settings, db, client, @[])
+    let res = w.respond("plan a swim Saturday")
+    assert res.reply == "here is the plan"
+    assert script.seen.len == 3, "decision miss, gate, loop: as today"
+    assert "Bring goggles." in script.seen[2]["system"].getStr()
+    let lines = traceLines(home)
+    assert lines[0]["decision"]["source"].getStr() == "fallback"
+    assert lines[0]["decision"]["route"].kind == JNull
+    assert lines[0]["decision"]["retrieve"].kind == JNull
+    assert lines[0]["decision"]["skill"].getStr() == "swim",
+      "the scorer-resolved skill is recorded as the resolved value"
+    db.close()
+    removeDir(home)
+
+  test "an unwired agent's turn_start carries no decision key":
+    let home = freshHome("waku-app-s18-unwired")
+    let db = connectDb(home)
+    let settings = testSettings(home, consolidateEvery = 1000)
+    let script = Script(items: @[textResp("plain answer")])
+    var w = newWaku(settings, scriptedClient(script), db)
+    let res = w.respond("hi")
+    assert res.reply == "plain answer"
+    let lines = traceLines(home)
+    assert lines[0]["type"].getStr() == "turn_start"
+    assert not lines[0].hasKey("decision"),
+      "unwired agents keep the old record shape byte for byte"
+    assert not lines[0].hasKey("skills")
+    db.close()
+    removeDir(home)

@@ -118,6 +118,26 @@ suite "turn ids":
     assert not lines[0].hasKey("session_id")
     removeDir(home)
 
+  test "turn stamps the decision record on turn_start only":
+    # S18: the resolved decision rides the marker snapshot the same way
+    # session_id and skills do — present on turn_start, absent elsewhere;
+    # no decision passed, no key (the byte-identical pin still holds).
+    let home = freshHome("waku-trace-decision")
+    var t = newTracer(home, "openrouter", "m")
+    t.turn("hi", "", @["swim@0123456789abcdef"],
+      %*{"route": "full", "skill": "swim", "retrieve": true,
+          "source": "decision"})
+    t.event("llm", %*{"usage": {"in": 3, "out": 1}})
+    t.endTurn("yo", 1)
+    let lines = readLines(t.path)
+    assert lines[0]["decision"]["route"].getStr() == "full"
+    assert lines[0]["decision"]["skill"].getStr() == "swim"
+    assert lines[0]["decision"]["retrieve"].getBool() == true
+    assert lines[0]["decision"]["source"].getStr() == "decision"
+    assert not lines[1].hasKey("decision")
+    assert not lines[2].hasKey("decision")
+    removeDir(home)
+
   test "a silent tracer with a session id still writes nothing":
     let home = freshHome("waku-trace-sessionid-silent")
     var t = newTracer(home, "openrouter", "m")

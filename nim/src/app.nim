@@ -422,10 +422,40 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
       captured["graph_path"] = copy(ev.jget("path"))
   let notify = compose(observer, w.tracer.tracerEvent(), capture)
   let t0 = getMonoTime()
+  # S18: the wired turn's decision is computed ONCE, here, before the
+  # graph runs — every seam (retrieve/skills/stamps/skillTurn/research
+  # and the triage binder) then reads the per-turn cache instead of
+  # deciding independently. The cache resets first so a repeated
+  # message never reuses a stale decision. The decision call happens
+  # before `turn_start` exists, so its metered events are buffered
+  # and replayed right after the marker: the trace order and the
+  # ledger's turn id stay honest, as if the call ran in-turn.
+  if not w.session.decisionReset.isNil:
+    try:
+      w.session.decisionReset()
+    except CatchableError:
+      discard  # a broken reset seam never costs the turn its answer
+  var decision = TurnDecision()
+  let decisionWired = not w.session.decisionFor.isNil
+  var buffered: seq[tuple[kind: string, ev: JsonNode]] = @[]
+  if decisionWired:
+    try:
+      decision = w.session.decisionFor(userMessage,
+        proc(kind: string, ev: JsonNode) {.closure.} =
+          buffered.add((kind, copy(ev))))
+    except CatchableError:
+      # Fail open like every seam here: an all-fallback decision and
+      # today's paths answer the turn (its buffered events drop with
+      # the call that produced them).
+      decision = TurnDecision()
+      buffered = @[]
   var skillStamps: seq[string] = @[]
   if not w.session.skillStamps.isNil:
     skillStamps = w.session.skillStamps(userMessage)
-  w.tracer.turn(userMessage, w.session.sessionId, skillStamps)
+  w.tracer.turn(userMessage, w.session.sessionId, skillStamps,
+    if decisionWired: decisionRecord(decision) else: nil)
+  for (kind, ev) in buffered:
+    notify(kind, ev)
 
   # The graph front door is optional and can NEVER make Waku worse:
   # seam unset → exactly the old code path; set → the graph decides
