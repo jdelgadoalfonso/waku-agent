@@ -22,6 +22,7 @@ import std/json
 import std/os
 import std/strutils
 
+import ./config  # Settings (S16 self_inventory binding)
 import ./delegation
 import ./gmail
 import ./graph/engine
@@ -29,6 +30,8 @@ import ./graph/hostfns
 import ./graph/plugins
 import ./loop
 import ./search
+import ./skills  # bundledSkillDirs (S16 default)
+import ./tools  # Tool (S16 MCP-presence list)
 import ./wire
 import ./worker_gather
 import ./workertools
@@ -131,7 +134,10 @@ proc pluginRunHeadless*(home, pluginName, message, model,
     gmailEnabled: bool = false,
     searchFetch: SearchFetchFn = liveSearchFetch,
     gmailFetch: GmailHttpFn = liveGmailFetch,
-    gmailNow: GmailClockFn = liveGmailNow): JsonNode =
+    gmailNow: GmailClockFn = liveGmailNow,
+    settings: Settings = Settings(),
+    mcpTools: seq[Tool] = @[],
+    bundled: seq[string] = bundledSkillDirs()): JsonNode =
   ## One headless plugin turn (T2): load the plugin from the worker
   ## home, refuse ineligible manifests, run the manifest graph with a
   ## local host scope, and answer the final state. Raises on load
@@ -149,8 +155,13 @@ proc pluginRunHeadless*(home, pluginName, message, model,
   ## when `gmailEnabled` — the caller's `settings.gmail`, threaded
   ## by `pluginTaskRunner` from the entrypoint that loaded
   ## settings; the default false is the safe gate for callers that
-  ## load none). The per-node `allowed` check in hostfns still
-  ## refuses a call the node did not declare, and the subset —
+  ## load none). S16: `settings`/`mcpTools`/`bundled` ride through
+  ## to that same binding for `self_inventory` — the caller's
+  ## loaded settings and bundled dirs, and a parent-side MCP-
+  ## presence list (never connected here); the defaults are the
+  ## safe gates for callers that load none. The per-node `allowed`
+  ## check in hostfns still refuses a call the node did not declare,
+  ## and the subset —
   ## never the parent's full registry — is what an eligible call
   ## executes against. The in-process graph path (`run_graph`)
   ## keeps its full registry; this binds only the worker scope.
@@ -165,7 +176,7 @@ proc pluginRunHeadless*(home, pluginName, message, model,
   let path = pluginDir(home) / pluginName & ".so"
   let table = newHostTable(client,
     buildWorkerTools(home, gmailEnabled, searchFetch, gmailFetch,
-      gmailNow), model)
+      gmailNow, settings, mcpTools, bundled), model)
   let plugin = loadPlugin(path, addr table[])
   if not pluginWorkerEligible(plugin.nodes):
     raise newException(CatchableError,
@@ -237,7 +248,10 @@ proc pluginTaskRunner*(home, pluginName, taskLine, model,
     gmailEnabled: bool = false,
     searchFetch: SearchFetchFn = liveSearchFetch,
     gmailFetch: GmailHttpFn = liveGmailFetch,
-    gmailNow: GmailClockFn = liveGmailNow): PluginFn =
+    gmailNow: GmailClockFn = liveGmailNow,
+    settings: Settings = Settings(),
+    mcpTools: seq[Tool] = @[],
+    bundled: seq[string] = bundledSkillDirs()): PluginFn =
   ## The `runWorkerCmd` closure as a testable unit: it parses the raw
   ## stdin line, reads the user text from the wire `task` field (not a
   ## `message` key — the triage state key with the same smell), and runs
@@ -246,10 +260,14 @@ proc pluginTaskRunner*(home, pluginName, taskLine, model,
   ## `gmailEnabled` and the fetch seams ride through to the headless
   ## run unchanged (`runWorkerCmd` passes its loaded
   ## `settings.gmail`; the defaults keep other callers' behaviour
-  ## bounded to search/fetch with the live adapters).
+  ## bounded to search/fetch with the live adapters). S16:
+  ## `settings`/`mcpTools`/`bundled` ride through the same way for
+  ## the `self_inventory` binding — `runWorkerCmd` passes its
+  ## loaded settings, its bundled dirs, and an explicit empty
+  ## presence list (a worker connects no MCP server; see there).
   let line = taskLine
   result = proc(): JsonNode {.closure.} =
     let task = parseJson(line.strip())
     pluginRunHeadless(home, pluginName, taskMessage(task), model,
       memoryText, client, gmailEnabled, searchFetch, gmailFetch,
-      gmailNow)
+      gmailNow, settings, mcpTools, bundled)

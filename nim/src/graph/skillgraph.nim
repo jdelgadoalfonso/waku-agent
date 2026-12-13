@@ -57,14 +57,15 @@ const
   ## The only needs a skill node may declare. fetch stays forbidden.
 
   skillToolNames* = @["search_web", "fetch_url", "gmail_search",
-    "gmail_read"]
-  ## S9: the read-only worker subset catalog — exactly the tool names
-  ## `buildWorkerTools` (`workertools.nim`) can bind in a worker
-  ## scope: web search/fetch always, the gmail read pair when Gmail
-  ## is enabled. A drift pin in `test_skillgraph` keeps the two lists
-  ## equal; the runtime subset remains the real boundary, this list
-  ## is the compile-time mirror so a manifest naming a loop-only tool
-  ## (`list_events`, `run_graph`, …) is refused here with its reason.
+    "gmail_read", "self_inventory"]
+  ## S9+S16: the read-only worker subset catalog — exactly the tool
+  ## names `buildWorkerTools` (`workertools.nim`) can bind in a
+  ## worker scope: web search/fetch and `self_inventory` always,
+  ## the gmail read pair when Gmail is enabled. A drift pin in
+  ## `test_skillgraph` keeps the two lists equal; the runtime subset
+  ## remains the real boundary, this list is the compile-time mirror
+  ## so a manifest naming a still-loop-only tool (`list_events`,
+  ## `run_graph`, …) is refused here with its reason.
 
   intOps = @["len_gt", "len_lt"]
   ## Condition operators whose value must be an integer.

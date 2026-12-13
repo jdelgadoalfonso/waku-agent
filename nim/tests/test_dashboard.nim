@@ -2922,6 +2922,28 @@ suite "S6 rehearsal at approve":
     assert not fileExists(root / "plugins" / "tidy.so")
     removeDir(root)
 
+  test "approve installs a self_inventory skill rehearsed through the subset (S16)":
+    # Rehearsal binds the same worker subset as the worker path:
+    # a self_inventory tool node answers live inventory there, so
+    # the rehearsed run produces a reply and approve installs.
+    let root = skillHome("waku-dash-graphapprove-rehearse-selfinv")
+    var d = testDeps(root, root / "static")
+    d.rehearsalClient = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      %*{"stop_reason": "end_turn", "usage": {"in": 4, "out": 2},
+          "content": [{"type": "text", "text": "done"}]},
+      stream: nil)
+    let graph = """{"name": "tidy", "abi": 1, "nodes": [
+      {"name": "inventory", "kind": "tool", "tool": "self_inventory",
+       "args": {}, "inKeys": [], "outKey": "summary", "needs": ["tool"]},
+      {"name": "answer", "kind": "llm", "inKeys": ["message", "summary"],
+       "outKey": "reply", "needs": ["llm"],
+       "prompt": "Answer {{summary}} about {{message}}"}]}"""
+    let node = parseJson(handlePost(d, "/api/memory",
+      $(%*{"action": "skill_graph_approve", "graph": graph}))[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert fileExists(root / "plugins" / "tidy.so")
+    removeDir(root)
+
 suite "T7a the graph draft and its prompt":
   test "propose returns the draft the model wrote, untouched":
     let root = skillHome("waku-dash-graphpropose-draft")
@@ -3168,7 +3190,12 @@ suite "T7a the graph draft and its prompt":
          "outKey": "reply", "needs": ["llm"],
          "prompt": "Answer {{message}}"}]}""")
       discard validateSkillGraph(graph)
-      assert "\"" & op & "\"" in skillGraphDraftPrompt
+      assert "\"" & op & "\"" in skillGraphDraftPrompt()
+    # S16: the draft prompt offers exactly the validator catalog —
+    # derived from skillToolNames, self_inventory included.
+    assert "self_inventory" in skillToolNames
+    for toolName in skillToolNames:
+      assert "\"" & toolName & "\"" in skillGraphDraftPrompt(), toolName
 
 suite "T7a2 the dashboard's own draft backend":
   test "a configured provider wires a draft that is a model call":
@@ -3287,7 +3314,7 @@ suite "skill graph propose distillation (S11)":
 
   test "a loop-only consensus falls through to the model draft":
     let root = skillHome("waku-dash-graphpropose-distilled-looponly")
-    writeDistillTraces(root, tidyStamp(root), "self_inventory")
+    writeDistillTraces(root, tidyStamp(root), "list_events")
     var d = testDeps(root, root / "static")
     d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
       %*{"text": tidyDraft, "in": 1, "out": 1}

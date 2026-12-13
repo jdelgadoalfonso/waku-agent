@@ -271,12 +271,14 @@ proc consensusToManifest*(cluster: ConsensusCluster,
         "prompt": prompt})
     of skTool:
       var args = newJObject()
-      var inKeys: seq[string] = @[]
-      if step.argKeys.len > 0:
-        let sourceKey = if prevOut.len > 0: prevOut else: "message"
-        for k in step.argKeys:
-          args[k] = %("{{" & sourceKey & "}}")
-        inKeys = @[sourceKey]
+      # The source key is always declared, even for a no-arg call
+      # (argKeys empty): omitting it leaves the previous node
+      # outKey unread, and the S3 dead-outKey rule then refuses
+      # the whole manifest at the S11 gate (stage-B shape).
+      let sourceKey = if prevOut.len > 0: prevOut else: "message"
+      for k in step.argKeys:
+        args[k] = %("{{" & sourceKey & "}}")
+      var inKeys = @[sourceKey]
       nodes.add(%*{"name": "tool_" & step.name & "_" & $(i + 1),
         "kind": "tool", "tool": step.name, "args": args,
         "inKeys": inKeys, "outKey": outKey, "needs": ["tool"]})

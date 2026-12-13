@@ -19,6 +19,7 @@ import ../src/loop  # LlmClient
 import ../src/graph/engine
 import ../src/graph/hostfns
 import ../src/tools  # ToolRegistry
+import ../src/workertools  # buildWorkerTools (S16 execution pin)
 import ../src/wire  # jget
 
 proc validGraph(): SkillGraph =
@@ -603,6 +604,65 @@ suite "S9 generated tool nodes":
     assert state["reply"].getStr() == "done"
     assert state["errors"].len == 0
     removeDir(dir)
+
+  test "generated self_inventory tool node runs against the worker subset (S16)":
+    # The stage-B shape (llm > tool:self_inventory > llm) as a
+    # generated plugin, executed through a buildWorkerTools-bound
+    # host table against a temp home fixture: the tool node must
+    # return live inventory text, not a catalog refusal.
+    let graph = validateSkillGraph(%*{
+      "name": "selfinv", "abi": 1, "nodes": [
+        {"name": "plan", "kind": "llm", "inKeys": ["message"],
+         "outKey": "out1", "needs": ["llm"],
+         "prompt": "Plan: {{message}}"},
+        {"name": "inventory", "kind": "tool", "tool": "self_inventory",
+         "args": {"section": "{{out1}}"}, "inKeys": ["out1"],
+         "outKey": "out2", "needs": ["tool"]},
+        {"name": "answer", "kind": "llm", "inKeys": ["out2"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Answer from {{out2}}"}]})
+    let dir = getTempDir() / "waku-skillgen-selfinv"
+    let home = getTempDir() / "waku-skillgen-selfinv-home"
+    for d in [dir, home]:
+      if dirExists(d):
+        removeDir(d)
+    createDir(dir)
+    createDir(home / "skills" / "selfinvfixture")
+    writeFile(home / "skills" / "selfinvfixture" / "SKILL.md",
+      "---\nname: selfinvfixture\ndescription: Fixture skill.\n---\n\n# Fixture\n")
+    let nimFile = dir / "selfinv.nim"
+    writeFile(nimFile, generateSkillNim(graph))
+    let nim = findExe("nim")
+    let soFile = dir / "selfinv.so"
+    let (output, code) = execCmdEx(nim &
+      " c --app:lib --panics:off --hints:off -o:" & soFile & " " & nimFile)
+    assert code == 0, "self_inventory tool-node skill failed to compile: " & output
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      # The plan node answers the section the tool node will ask for.
+      let answer = if req{"messages"}[0]{"content"}.getStr("").startsWith("Plan:"):
+                     "all"
+                   else: "done"
+      %*{"stop_reason": "end_turn", "usage": {"in": 5, "out": 2},
+          "content": [{"type": "text", "text": answer}]},
+      stream: nil)
+    let table = newHostTable(client, buildWorkerTools(home, false), "m")
+    let plugin = loadPlugin(soFile, addr table[])
+    assert plugin.name == "selfinv"
+    let handle = nextHostHandle()
+    var state = %*{"message": "what do you have?"}
+    try:
+      discard runGraph(buildPluginGraph(plugin, plugin.nodes, handle), state)
+    finally:
+      expireHandle(handle)
+    assert state["errors"].len == 0, $state["errors"]
+    let inventory = state["out2"].getStr()
+    assert "selfinvfixture" in inventory, inventory
+    assert "Skills (" in inventory, inventory
+    assert "Memory store: sqlite" in inventory, inventory
+    assert "Brain (Engram over MCP): not connected" in inventory, inventory
+    assert state["reply"].getStr() == "done"
+    removeDir(dir)
+    removeDir(home)
 
 suite "S13a generated next edges":
 

@@ -714,7 +714,7 @@ proc graphBuilderPrompt(task: JsonNode): string =
   ## The one drafting prompt: the fixed skill-graph schema plus the
   ## parcel the parent curated. The child never searches: goal,
   ## targets and context are the whole brief.
-  result = skillGraphDraftPrompt
+  result = skillGraphDraftPrompt()
   result.add("\n\nParent-curated parcel (use only this; do not search):\n")
   result.add("goal:\n" & pretty(taskGoal(task)) & "\n")
   result.add("targets:\n" & pretty(taskTargets(task)) & "\n")
@@ -891,6 +891,13 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
   ## The subset holds no db or store tool, so the single-writer rule
   ## holds; a gmail token refresh may rewrite the worker home's
   ## token file, the risk the user accepted in Log L5.
+  ##
+  ## S16: `self_inventory` binds from this app's loaded settings and
+  ## the live bundled dirs. MCP presence is an explicit empty list:
+  ## `buildWorkerApp` connects no MCP server and builds no registry,
+  ## and a worker never connects to one to learn presence — so in
+  ## worker scope the inventory's brain line answers from the
+  ## worker's own (absent) connection, never a fabricated one.
   if model.len > 0:
     w.settings.model = model
   if memoryText.strip().len > 0:
@@ -898,7 +905,8 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
     w.session.retrieve = proc(msg: string, notify: Observer): string =
       snapshot
   w.tools = buildWorkerTools(w.settings.home, w.settings.gmail,
-    searchFetch, gmailFetch, gmailNow)
+    searchFetch, gmailFetch, gmailNow, settings = w.settings,
+    mcpTools = @[], bundled = bundledSkillDirs())
   var totalIn, totalOut = 0
   var sawLlm = false
   var toolEvents: seq[JsonNode] = @[]
@@ -1022,9 +1030,17 @@ proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
       # headless run): this stays a one-line bind like gather/brief.
       let overrideModel = if model.len > 0: model
                           else: w.settings.model
+      # S16: the same loaded settings and bundled dirs reach the
+      # plugin worker's self_inventory binding. MCP presence stays
+      # an explicit empty list here too: this worker app connects
+      # no MCP server, and presence is derived parent-side only —
+      # never learned by connecting in the worker (see
+      # briefWorkerState).
       pluginRun = pluginTaskRunner(w.settings.home,
         role.agent[pluginGraphPrefix.len .. ^1], taskLine,
-        overrideModel, memoryText, w.client, w.settings.gmail)
+        overrideModel, memoryText, w.client, w.settings.gmail,
+        settings = w.settings, mcpTools = @[],
+        bundled = bundledSkillDirs())
     if isGraphBuilder:
       # The same-binary graph-builder: one model draft, then the
       # dry-run validator/generator over it. Both closures stay here so

@@ -199,13 +199,50 @@ suite "skill distillation consensus -> manifest (S10)":
     discard validateSkillGraph(manifest)
 
   test "a loop-only tool step refuses with the tool named":
-    let run = @[llmEv(), toolEv("self_inventory"), llmEv()]
+    let run = @[llmEv(), toolEv("list_events"), llmEv()]
     let c = clusterOf("greeter", @[run, run])
     let (ok, manifest, problems) = consensusToManifest(c)
     assert not ok
     assert manifest.kind == JObject and manifest.len == 0
     assert problems.len == 1
-    assert "self_inventory" in problems[0]
+    assert "list_events" in problems[0]
+
+  test "llm > tool:self_inventory > llm translates (S16, the stage-B shape)":
+    # S16: self_inventory joins the worker subset catalog, so the
+    # signature stage B falsified live now translates through the
+    # same catalog route as every subset tool — no separate list.
+    let run = @[llmEv(), toolEvA("self_inventory", %*{"section": "secret-value"}), llmEv()]
+    let c = clusterOf("self-knowledge", @[run, run])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("kind").getStr() == "tool"
+    assert nodes[1].jget("tool").getStr() == "self_inventory"
+    assert nodes[1].jget("args") == %*{"section": "{{out1}}"}
+    assert nodes[1].jget("inKeys") == %*["out1"]
+    assert nodes[1].jget("needs") == %*["tool"]
+    assert "secret-value" notin $manifest
+    discard validateSkillGraph(manifest)
+
+  test "llm > tool:self_inventory (no args) > llm translates (S16, recorded shape)":
+    # The shape stage B recorded live: self_inventory called with
+    # no args, so argKeys is empty. The tool node must still
+    # declare the previous outKey in inKeys — otherwise that
+    # outKey is dead, semanticProblems refuses the manifest, and
+    # the S11 propose gate falls through to the model draft.
+    let noArgInv = %*{"type": "tool", "tool": "self_inventory",
+      "ok": true, "args": newJObject()}
+    let run = @[llmEv(), noArgInv, llmEv()]
+    let c = clusterOf("self-knowledge", @[run, run])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("args") == %*{}
+    assert nodes[1].jget("inKeys") == %*["out1"]
+    assert skillGraphProblems(manifest).len == 0
+    discard validateSkillGraph(manifest)
 
   test "a delegation step refuses with the target named":
     let run = @[llmEv(), delEv("gather")]
@@ -310,7 +347,7 @@ suite "skill distillation harvest + body sections (S11)":
     assert not ok
 
   test "the best translatable cluster wins; untranslatable ones are tried past":
-    let loopRun = @[llmEv(), toolEv("self_inventory"), llmEv()]
+    let loopRun = @[llmEv(), toolEv("list_events"), llmEv()]
     let events = hEvents(@[
       hTurn("greeter@abc123", loopRun), hTurn("greeter@abc123", loopRun),
       hTurn("greeter@abc123", loopRun),
@@ -322,14 +359,14 @@ suite "skill distillation harvest + body sections (S11)":
     assert manifest.jget("nodes")[1].jget("tool").getStr() == "search_web"
 
   test "a loop-only consensus alone refuses with the tool named":
-    let loopRun = @[llmEv(), toolEv("self_inventory"), llmEv()]
+    let loopRun = @[llmEv(), toolEv("list_events"), llmEv()]
     let events = hEvents(@[
       hTurn("greeter@abc123", loopRun), hTurn("greeter@abc123", loopRun)])
     let (ok, _, problems) = distilledManifestFor(events,
       stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
     assert not ok
     assert problems.len == 1
-    assert "self_inventory" in problems[0]
+    assert "list_events" in problems[0]
 
 suite "skill distillation subsequence alignment (S12)":
 
@@ -393,7 +430,7 @@ suite "skill distillation subsequence alignment (S12)":
     assert manifest.jget("nodes").len == 1
 
   test "aligned rescues when the exact cluster is loop-only":
-    let loopRun = @[llmEv(), toolEv("self_inventory"), llmEv()]
+    let loopRun = @[llmEv(), toolEv("list_events"), llmEv()]
     let (ok, manifest, problems) = distilledManifestFor(
       aEvents(@[loopRun, loopRun, runA, runB, runC]),
       stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
@@ -516,7 +553,7 @@ suite "skill distillation router induction (S13b)":
     discard validateSkillGraph(manifest)
 
   test "one translatable cluster plus a loop-only one stays single-branch":
-    let loopRun = @[llmEv(), toolEv("self_inventory"), llmEv()]
+    let loopRun = @[llmEv(), toolEv("list_events"), llmEv()]
     var events: seq[JsonNode] = @[]
     for m in catMsgs:
       events.add(rTurn(m, catsRun))

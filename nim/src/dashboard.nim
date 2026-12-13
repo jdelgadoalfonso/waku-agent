@@ -2028,7 +2028,7 @@ proc validSkillDoc*(text: string): bool =
       hasDesc = true
   hasName and hasDesc
 
-const skillGraphDraftPrompt* = """You draft a Waku skill graph: a JSON
+const skillGraphDraftPromptHead* = """You draft a Waku skill graph: a JSON
 manifest that a fixed Nim template compiles into a plugin.
 
 Answer with ONE JSON object and nothing else — no prose, no code fence.
@@ -2053,8 +2053,9 @@ A node:
   ["tool"] and must not declare "llm"; an llm node must not declare "tool".
 - "prompt": llm nodes only, a plain string. Every {{key}} placeholder in
   it must be one of that node's inKeys.
-- "tool": tool nodes only, one of "search_web", "fetch_url",
-  "gmail_search", "gmail_read" — the read-only worker tools. "args":
+- "tool": tool nodes only, one of """
+
+const skillGraphDraftPromptTail* = """ — the read-only worker tools. "args":
   an object whose string values may carry {{key}} placeholders over
   the node's inKeys; the tool result lands in the node's outKey.
 
@@ -2075,6 +2076,8 @@ with, so a graph that ends in a router answers nothing and is refused.
 
 The skill to compile:
 """
+
+proc skillGraphDraftPrompt*(): string =
   ## What `skill_graph_propose` asks the model for. It describes what
   ## compilation accepts — the validator's schema (kinds, needs, route
   ## conditions, data flow), the optional `tasks` tags the approved card
@@ -2082,7 +2085,12 @@ The skill to compile:
   ## prompt that contradicts the validator only wastes the human's time on
   ## a draft that cannot compile. A field the prompt never names is a field
   ## the model never emits, which is why `tasks` is listed here even though
-  ## it is optional.
+  ## it is optional. The tool names are derived from `skillToolNames`
+  ## (S16) — the same list the validator refuses against, so the prompt
+  ## can never offer a tool compilation rejects, nor hide one it accepts.
+  result = skillGraphDraftPromptHead &
+    skillToolNames.mapIt("\"" & it & "\"").join(", ") &
+    skillGraphDraftPromptTail
 
 proc skillGraphSlugError(slug: string): string =
   ## Why `slug` cannot name a skill folder, or "" when it can: one plain
@@ -2201,7 +2209,7 @@ proc skillRedraftPrompt(skillDoc: string, reasons: seq[string]): string =
   ## named reasons, and the skill again — the model fixes its own draft
   ## against the reasons instead of the human re-pressing Propose and
   ## hoping for a different roll.
-  result = skillGraphDraftPrompt & skillDoc &
+  result = skillGraphDraftPrompt() & skillDoc &
     "\n\nYour previous draft was refused by the validator. Fix these " &
     "problems and answer with ONE JSON object and nothing else:\n"
   for reason in reasons:
@@ -2265,7 +2273,7 @@ proc skillGraphPropose*(d: DashboardDeps, payload: JsonNode): JsonNode =
   # `small_model or model`, like the judge's `judge_client`: a home with
   # no small model still drafts with the model every turn already uses.
   let model = if d.smallModel.len > 0: d.smallModel else: d.model
-  var promptText = skillGraphDraftPrompt & skillDoc
+  var promptText = skillGraphDraftPrompt() & skillDoc
   for attempt in 0 ..< 3:
     var answer: JsonNode
     try:
@@ -2428,9 +2436,20 @@ proc rehearseInstalledSkill(d: DashboardDeps, name: string):
   try:
     # S9: a rehearsed tool node must see the same gmail gate the
     # worker path will — the box settings' opt-in, never a default-on.
+    # S16: the same binding carries the box settings, the live
+    # bundled dirs, and MCP presence derived parent-side from the
+    # box's already-connected registry (built with the live MCP
+    # tools) — filtered to the brain tool name `self_inventory`
+    # checks. Nothing connects to an MCP server here; with no box
+    # there is no connected registry, so presence is explicitly
+    # empty rather than guessed.
     let gmailOn = if d.box.isNil: false else: d.box.settings.gmail
+    let invSettings = if d.box.isNil: Settings() else: d.box.settings
+    let mcpPresence = if d.box.isNil: @[]
+      else: d.box.waku.tools.tools.filterIt(it.name == "engram_mem_search")
     let state = pluginRunHeadless(d.home, name, "rehearse", d.model, "",
-      client, gmailEnabled = gmailOn)
+      client, gmailEnabled = gmailOn, settings = invSettings,
+      mcpTools = mcpPresence, bundled = bundledSkillDirs())
     if state.jget("reply").getStr().strip().len == 0:
       return (true, "the rehearsal run answered nothing")
   except CatchableError as exc:

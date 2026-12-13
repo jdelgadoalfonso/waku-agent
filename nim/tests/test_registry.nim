@@ -214,27 +214,55 @@ suite "buildRegistry":
     assert "1. T" in text
     removeDir(home)
 
-  test "worker subset is exactly search+fetch with gmail off":
+  test "worker subset is exactly search+fetch+self_inventory, gmail off":
     # worker-live-tools T3: one shared builder for the brief and
     # plugin worker scopes. fetch_url rides unconditionally here,
-    # unlike buildRegistry where experimental gates it.
+    # unlike buildRegistry where experimental gates it. S16:
+    # self_inventory (read-only, db-free) joins the subset.
     let home = freshHome("waku-reg-worker-off")
     let reg = buildWorkerTools(home, false, stubFetch)
-    assert toolNames(reg) == @["search_web", "fetch_url"]
+    assert toolNames(reg) == @["search_web", "fetch_url", "self_inventory"]
     removeDir(home)
 
   test "worker subset adds the gmail read pair, never gmail_send":
     let home = freshHome("waku-reg-worker-on")
     let reg = buildWorkerTools(home, true, stubFetch)
     assert toolNames(reg) == @["search_web", "fetch_url", "gmail_search",
-      "gmail_read"]
+      "gmail_read", "self_inventory"]
+    removeDir(home)
+
+  test "worker self_inventory answers from threaded settings, presence, bundled":
+    # S16: the one makeSelfInventoryTool binding, fed parent-side —
+    # settings name the store, the presence list answers the brain
+    # line by name only, bundled dirs list beside the home skills.
+    let home = freshHome("waku-reg-worker-selfinv")
+    createDir(home / "skills" / "plain")
+    writeFile(home / "skills" / "plain" / "SKILL.md",
+      "---\nname: plain\ndescription: Fixture skill.\n---\n\n# Plain\n")
+    let brain = Tool(name: "engram_mem_search", description: "fake")
+    var settings = baseSettings(home)
+    settings.semanticStore = "sqlite"
+    let reg = buildWorkerTools(home, false, stubFetch,
+      settings = settings, mcpTools = @[brain], bundled = @[])
+    let text = reg.execute("self_inventory", %*{})
+    assert "- plain — text skill (not compiled)" in text, text
+    assert "Memory store: sqlite" in text, text
+    assert "Brain (Engram over MCP): connected" in text, text
+    # Explicit empty presence is the honest no-connection answer.
+    let absent = buildWorkerTools(home, false, stubFetch,
+      settings = settings, mcpTools = @[], bundled = @[])
+    assert "Brain (Engram over MCP): not connected" in
+      absent.execute("self_inventory", %*{})
     removeDir(home)
 
   test "worker subset is disjoint from every write-capable tool":
     let home = freshHome("waku-reg-worker-disjoint")
+    # S16: self_inventory leaves this list — it is read-only and
+    # db-free, so it joins the worker subset above. list_events
+    # stays: calendar access needs a db the worker must not open.
     let writeCapable = @["create_event", "list_events", "save_note",
       "send_message", "manage_memory", "update_soul", "create_skill",
-      "self_inventory", "run_graph", "browse_navigate", "run_command",
+      "run_graph", "browse_navigate", "run_command",
       "schedule_task", "gmail_send", "github_read", "gitlab_write",
       "delete_event", "update_event", "memory_remember", "memory_forget"]
     for enabled in [false, true]:

@@ -22,6 +22,7 @@ import std/algorithm
 import std/json
 import std/os
 import std/re
+import std/sequtils
 import std/sets
 import std/strutils
 import std/times
@@ -36,6 +37,7 @@ import ./graph/plugins  # pluginDir: the one filesystem question S15 asks
 import ./loop
 import ./session
 import ./skills
+import ./tools
 import ./wire
 import ./worker_plugin  # pluginRunHeadless: a compiled skill as a worker turn
 
@@ -354,12 +356,19 @@ proc installedSkill*(home, name: string): bool =
   ## it is.
   fileExists(pluginDir(home) / name & ".so")
 
-proc headlessSkillRun(): SkillWorkerRun =
+proc headlessSkillRun(settings: Settings = Settings(),
+    mcpTools: seq[Tool] = @[]): SkillWorkerRun =
   ## The production runner: the skill's compiled graph, headless, through
   ## the one worker entry point the delegation path already uses.
+  ## S16: the caller threads its real settings and an MCP-presence
+  ## list (wireMemory snapshots both, dashboard-style) so a
+  ## self_inventory node here names the same store and brain state
+  ## the rehearsal and the worker subprocess name; the defaults
+  ## stay the safe gates for callers that loaded neither.
   result = proc(home, skill, message, memText, model: string,
                 client: LlmClient): JsonNode {.closure.} =
-    pluginRunHeadless(home, skill, message, model, memText, client)
+    pluginRunHeadless(home, skill, message, model, memText, client,
+      settings = settings, mcpTools = mcpTools)
 
 proc skillWorkerTurn*(home: string, bundled: seq[string], message, memText,
     model: string, client: LlmClient, run: SkillWorkerRun = nil,
@@ -691,6 +700,8 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
   let model = settings.model
   let topK = settings.retrievalTopK
   let everyN = settings.consolidateEvery
+  let skillRun = headlessSkillRun(settings,
+    w.tools.tools.filterIt(it.name == "engram_mem_search"))
   w.session.retrieve =
     proc(userMessage: string, notify: Observer): string {.closure.} =
       let found = gatedRetrieve(db, facts, episodes, client, smallModel, topK,
@@ -711,7 +722,7 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
       # asks — and it rides in as `mem_text`, the only memory channel a
       # compiled skill has (a worker runs no system prompt).
       skillWorkerTurn(home, bundled, userMessage, recalledCell, model,
-        client, notify = notify)
+        client, run = skillRun, notify = notify)
   w.session.researchNames =
     proc(message: string): seq[string] {.closure.} =
       matchingSkillNames(home, bundled, message)

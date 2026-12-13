@@ -800,6 +800,8 @@ suite "tool nodes (S9)":
   test "a tool node in the worker catalog validates":
     discard validateSkillGraph(toolGraph("search_web"))
     discard validateSkillGraph(toolGraph("gmail_read"))
+    # S16: self_inventory joins the catalog under the same rules.
+    discard validateSkillGraph(toolGraph("self_inventory"))
 
   test "a tool outside the worker catalog is refused by name":
     try:
@@ -909,6 +911,7 @@ suite "S13a next edges (multi-step branches) cont":
   test "the skill tool catalog matches the worker subset registry":
     # Drift pin: skillToolNames must stay exactly the names
     # buildWorkerTools can bind (gmail enabled, so the read pair is in).
+    # S16: self_inventory is in both; run_graph/list_events in neither.
     let reg = buildWorkerTools(getTempDir(), true)
     var names: seq[string] = @[]
     for t in reg.tools:
@@ -916,4 +919,7 @@ suite "S13a next edges (multi-step branches) cont":
     names.sort()
     var catalog = skillToolNames
     catalog.sort()
+    check "self_inventory" in catalog
+    check "run_graph" notin catalog
+    check "list_events" notin catalog
     check catalog == names
