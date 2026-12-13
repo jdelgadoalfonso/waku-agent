@@ -17,6 +17,7 @@
 ## the evals produce); a tz-aware start across a DST transition could differ
 ## by the transition amount. Documented, not planned.
 
+import std/algorithm
 import std/json
 import std/os
 import std/strutils
@@ -110,12 +111,76 @@ proc localEvents*(db: DbConn, start = "", finish = "", limit = 20): string =
       (if r[3].len > 0: " with " & r[3] else: ""))
   return lines.join("\n")
 
-proc listEventsComposed*(db: DbConn, home: string, googleFetch: GoogleHttpFn,
-    nowUnix: int64, start = "", finish = "", limit = 20): string =
-  ## Port of `list_events`: every connected source, labelled, plus the sentence
-  ## naming which ones were consulted. The Google section contributes only real
-  ## rows, so "No events found. Checked: ..." stays a true statement about
-  ## calendars that were actually read.
+proc expandedDt(compact: string): string =
+  ## `20260714T090000` -> `2026-07-14T09:00`, the db row's display
+  ## shape (seconds dropped, as the `[:16]` normalization stores).
+  if compact.len >= 15 and compact[8] == 'T':
+    result = compact[0 .. 3] & "-" & compact[4 .. 5] & "-" &
+      compact[6 .. 7] & "T" & compact[9 .. 10] & ":" & compact[11 .. 12]
+  else:
+    result = compact
+
+proc icsLocalEvents*(home, start = "", finish = "", limit = 20): string =
+  ## S20: the DbConn-free local half — `home/calendar.ics` parsed
+  ## with exactly `localEvents`' window, order, limit and framing.
+  ## The ICS is the complete local-created set (only `createEvent`
+  ## writes it, append-only; no update/delete-event tools exist).
+  ## A missing file is an empty local calendar, never an error.
+  let path = home / "calendar.ics"
+  if not fileExists(path):
+    return ""
+  type IcsEvent = tuple[title, start, finish, attendees: string]
+  var events: seq[IcsEvent] = @[]
+  var cur: IcsEvent
+  var inEvent = false
+  for line in readFile(path).splitLines():
+    if line == "BEGIN:VEVENT":
+      inEvent = true
+      cur = ("", "", "", "")
+    elif line == "END:VEVENT" and inEvent:
+      events.add(cur)
+      inEvent = false
+    elif inEvent:
+      if line.startsWith("SUMMARY:"):
+        cur.title = line[8 .. ^1]
+      elif line.startsWith("DTSTART:"):
+        cur.start = expandedDt(line[8 .. ^1])
+      elif line.startsWith("DTEND:"):
+        cur.finish = expandedDt(line[6 .. ^1])
+      elif line.startsWith("DESCRIPTION:"):
+        var rest = line[12 .. ^1]
+        if rest.startsWith("attendees:"):
+          rest = rest[10 .. ^1]
+        cur.attendees = rest.strip(leading = true)
+  let lo = if start.len > 0: start[0 ..< min(10, start.len)] else: ""
+  let hi = if finish.len > 0:
+             finish[0 ..< min(10, finish.len)] & "T23:59"
+           else:
+             ""
+  var kept: seq[IcsEvent] = @[]
+  for ev in events:
+    if lo.len > 0 and ev.start < lo:
+      continue
+    if hi.len > 0 and ev.start > hi:
+      continue
+    kept.add(ev)
+  kept.sort(proc(a, b: IcsEvent): int = cmp(a.start, b.start))
+  let effective = max(1, min(if limit == 0: 20 else: limit, 100))
+  var lines: seq[string] = @[]
+  for ev in kept:
+    if lines.len >= effective:
+      break
+    lines.add("- " & ev.title & ": " & ev.start & " → " & ev.finish &
+      (if ev.attendees.len > 0: " with " & ev.attendees else: ""))
+  lines.join("\n")
+
+proc listEventsComposedFromLocal*(local, home: string,
+    googleFetch: GoogleHttpFn, nowUnix: int64, start = "", finish = "",
+    limit = 20): string =
+  ## The composition half of `list_events`, local source already
+  ## framed by the caller (db rows in the loop, ICS rows in the
+  ## worker — S20): every connected source, labelled, plus the
+  ## sentence naming which ones were consulted.
   var sections: seq[string] = @[]
   var checked: seq[string] = @[]
 
@@ -127,7 +192,6 @@ proc listEventsComposed*(db: DbConn, home: string, googleFetch: GoogleHttpFn,
       sections.add("From Google Calendar:\n" & google)
 
   checked.add("waku's local calendar")
-  let local = localEvents(db, start, finish, limit)
   if local.len > 0:
     sections.add("From waku's local calendar (events waku created):\n" & local)
 
@@ -137,6 +201,15 @@ proc listEventsComposed*(db: DbConn, home: string, googleFetch: GoogleHttpFn,
     " between " & start & " and " & finish
   else: ""
   return "No events found" & window & ". Checked: " & checked.join(", ") & "."
+
+proc listEventsComposed*(db: DbConn, home: string, googleFetch: GoogleHttpFn,
+    nowUnix: int64, start = "", finish = "", limit = 20): string =
+  ## Port of `list_events`: every connected source, labelled, plus the sentence
+  ## naming which ones were consulted. The Google section contributes only real
+  ## rows, so "No events found. Checked: ..." stays a true statement about
+  ## calendars that were actually read.
+  listEventsComposedFromLocal(localEvents(db, start, finish, limit), home,
+    googleFetch, nowUnix, start, finish, limit)
 
 proc listEventsLocal*(db: DbConn, start = "", finish = "",
                       limit = 20): string =
@@ -162,10 +235,16 @@ proc makeCreateEventTool*(db: DbConn, home: string): Tool =
       createEvent(db, home, strArg(args, "title"), strArg(args, "start"),
                   strArg(args, "end"), strArg(args, "attendees"), strArg(args, "notes")))
 
-proc makeListEventsTool*(db: DbConn, home = "",
+type
+  LocalEventsFn* = proc(start, finish: string, limit: int): string {.closure.}
+    ## One framed local-calendar read (the loop's db rows or the
+    ## worker's ICS rows, S20) — the seam between the two tools.
+
+proc makeListEventsToolWith*(local: LocalEventsFn, home = "",
     googleFetch: GoogleHttpFn = liveGoogleFetch,
     clock: GoogleClockFn = nil): Tool =
-  ## Registry wiring for `list_events` across every connected source. `home`
+  ## Shared `list_events` wiring (S20): one factory, the local
+  ## source decides the seam. `home`
   ## decides whether Google is even a candidate (its token file); `googleFetch`
   ## is the injected socket, nil in the default build tests, and `clock` pins
   ## "today" so a test never races midnight.
@@ -185,5 +264,27 @@ proc makeListEventsTool*(db: DbConn, home = "",
       "required": []},
     fn: proc(args: JsonNode): string =
       let nowUnix = if clock == nil: getTime().toUnix else: clock()
-      listEventsComposed(db, home, googleFetch, nowUnix, strArg(args, "start"),
-        strArg(args, "end"), intArg(args, "limit", 20)))
+      let winStart = strArg(args, "start")
+      let winEnd = strArg(args, "end")
+      let lim = intArg(args, "limit", 20)
+      listEventsComposedFromLocal(local(winStart, winEnd, lim), home,
+        googleFetch, nowUnix, winStart, winEnd, lim))
+
+proc makeListEventsTool*(db: DbConn, home = "",
+    googleFetch: GoogleHttpFn = liveGoogleFetch,
+    clock: GoogleClockFn = nil): Tool =
+  ## The loop's tool: local rows from the parent DbConn.
+  makeListEventsToolWith(
+    proc(start, finish: string, limit: int): string {.closure.} =
+      localEvents(db, start, finish, limit),
+    home, googleFetch, clock)
+
+proc makeListEventsToolFromHome*(home: string,
+    googleFetch: GoogleHttpFn = liveGoogleFetch,
+    clock: GoogleClockFn = nil): Tool =
+  ## S20: the worker's tool — the same factory over the home ICS,
+  ## holding no DbConn, so a subprocess worker can bind it.
+  makeListEventsToolWith(
+    proc(start, finish: string, limit: int): string {.closure.} =
+      icsLocalEvents(home, start, finish, limit),
+    home, googleFetch, clock)

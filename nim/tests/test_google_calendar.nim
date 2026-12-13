@@ -216,6 +216,23 @@ suite "list_events: every connected source, labelled":
     db.close()
     removeDir(home)
 
+  test "the home (ICS) variant composes the same labelled sections (S20)":
+    let (home, db) = freshHome("waku-gcal-home")
+    tokenFile(home, nowUnix + 3600)
+    writeIcs(home, "Dentist", "2026-10-28T09:00", "2026-10-28T10:00", "")
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (200, itemsBody(@[%*{"summary": "Reunión",
+        "start": {"dateTime": "2026-10-28T20:00:00+01:00"}}])))
+    let text = makeListEventsToolFromHome(home, rec.fetchOf(),
+      proc(): int64 = nowUnix).fn(%*{"start": "2026-10-28",
+        "end": "2026-10-28"})
+    assert text == "From Google Calendar:\n" &
+      "Reunión | 2026-10-28T20:00:00+01:00\n\n" &
+      "From waku's local calendar (events waku created):\n" &
+      "- Dentist: 2026-10-28T09:00 → 2026-10-28T10:00"
+    db.close()
+    removeDir(home)
+
   test "an empty Google day is not a section, but the checked line names it":
     ## The bug this whole module exists for: the reply has to say whether
     ## Google was read, so "no events" is never mistaken for "not looked at".

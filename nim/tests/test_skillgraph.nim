@@ -805,13 +805,15 @@ suite "tool nodes (S9)":
     discard validateSkillGraph(toolGraph("self_inventory"))
     # S19: engram_mem_search joins under the same rules.
     discard validateSkillGraph(toolGraph("engram_mem_search"))
+    # S20: list_events joins via the ICS home variant.
+    discard validateSkillGraph(toolGraph("list_events"))
 
   test "a tool outside the worker catalog is refused by name":
     try:
-      discard validateSkillGraph(toolGraph("list_events"))
+      discard validateSkillGraph(toolGraph("run_graph"))
       check false
     except SkillGraphError as e:
-      check e.msg.contains("list_events")
+      check e.msg.contains("run_graph")
       check e.msg.contains("catalog")
 
   test "a tool node must declare the tool need":
@@ -928,5 +930,5 @@ suite "S13a next edges (multi-step branches) cont":
     check "self_inventory" in catalog
     check "engram_mem_search" in catalog
     check "run_graph" notin catalog
-    check "list_events" notin catalog
+    check "list_events" in catalog
     check catalog == names

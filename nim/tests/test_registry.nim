@@ -15,6 +15,7 @@ import ../src/config
 import ../src/db
 import ../src/episodes
 import ../src/factstore
+import ../src/calendar
 import ../src/experimental
 import ../src/mcp
 import ../src/registry
@@ -222,14 +223,15 @@ suite "buildRegistry":
     # self_inventory (read-only, db-free) joins the subset.
     let home = freshHome("waku-reg-worker-off")
     let reg = buildWorkerTools(home, false, stubFetch)
-    assert toolNames(reg) == @["search_web", "fetch_url", "self_inventory"]
+    assert toolNames(reg) == @["search_web", "fetch_url", "self_inventory",
+      "list_events"]
     removeDir(home)
 
   test "worker subset adds the gmail read pair, never gmail_send":
     let home = freshHome("waku-reg-worker-on")
     let reg = buildWorkerTools(home, true, stubFetch)
     assert toolNames(reg) == @["search_web", "fetch_url", "gmail_search",
-      "gmail_read", "self_inventory"]
+      "gmail_read", "self_inventory", "list_events"]
     removeDir(home)
 
   test "worker self_inventory answers from threaded settings, presence, bundled":
@@ -277,7 +279,7 @@ suite "buildRegistry":
     let reg = buildWorkerTools(home, false, stubFetch,
       mcpTools = @[brain, save, other, nearMiss], bundled = @[])
     assert toolNames(reg) == @["search_web", "fetch_url",
-      "self_inventory", "engram_mem_search"]
+      "self_inventory", "list_events", "engram_mem_search"]
     assert reg.execute("engram_mem_search", %*{"query": "nim"}) ==
       "hits:nim"
     removeDir(home)
@@ -311,12 +313,23 @@ suite "buildRegistry":
     assert "found it" in found[0].fn(%*{"query": "nim"})
     removeDir(home)
 
+  test "worker list_events reads the home ICS, no db (S20)":
+    let home = freshHome("waku-reg-worker-listevents")
+    writeIcs(home, "Dentist", "2026-07-14T09:00", "2026-07-14T10:00", "amy")
+    let reg = buildWorkerTools(home, false, stubFetch, bundled = @[])
+    let text = reg.execute("list_events",
+      %*{"start": "2026-07-14", "end": "2026-07-14"})
+    assert text == "From waku's local calendar (events waku created):\n" &
+      "- Dentist: 2026-07-14T09:00 → 2026-07-14T10:00 with amy", text
+    removeDir(home)
+
   test "worker subset is disjoint from every write-capable tool":
     let home = freshHome("waku-reg-worker-disjoint")
     # S16: self_inventory leaves this list — it is read-only and
-    # db-free, so it joins the worker subset above. list_events
-    # stays: calendar access needs a db the worker must not open.
-    let writeCapable = @["create_event", "list_events", "save_note",
+    # db-free, so it joins the worker subset above. S20:
+    # list_events leaves it too — the worker variant reads the
+    # home ICS and holds no DbConn (see workertools.nim).
+    let writeCapable = @["create_event", "save_note",
       "send_message", "manage_memory", "update_soul", "create_skill",
       "run_graph", "browse_navigate", "run_command",
       "schedule_task", "gmail_send", "github_read", "gitlab_write",

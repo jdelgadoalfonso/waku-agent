@@ -3337,7 +3337,9 @@ suite "skill graph propose distillation (S11)":
 
   test "a loop-only consensus falls through to the model draft":
     let root = skillHome("waku-dash-graphpropose-distilled-looponly")
-    writeDistillTraces(root, tidyStamp(root), "list_events")
+    # S20: list_events now translates (ICS seam); run_graph stays
+    # the loop-only example (excluded per L18).
+    writeDistillTraces(root, tidyStamp(root), "run_graph")
     var d = testDeps(root, root / "static")
     d.skillGraphDraftFn = proc(prompt, model: string): JsonNode {.closure.} =
       %*{"text": tidyDraft, "in": 1, "out": 1}

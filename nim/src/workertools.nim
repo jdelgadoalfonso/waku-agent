@@ -35,6 +35,12 @@
 ##   no connected registry exists — a worker learns it from the one filtered scrubbed spawn
 ##   made for it (S19)); see `buildWorkerTools`.
 ##
+## - `list_events` (S20), unconditionally: the same factory the
+##   loop registers, bound home-based (`makeListEventsToolFromHome`)
+##   — local rows parsed from `home/calendar.ics`, Google merged
+##   when signed in. It holds no DbConn, so a worker subprocess
+##   can bind it; the loop's db-bound variant stays loop-side.
+##
 ## The tool implementations are the exact factories `buildRegistry`
 ## registers (`makeSearchTool`, `makeFetchTool`, `makeGmailTools`
 ## in `search.nim`/`gmail.nim`): this module composes them, it
@@ -43,8 +49,11 @@
 ## can import it without pulling the full registry (and its db)
 ## into the plugin worker, and without an import cycle.
 
+import ./calendar
 import ./config
 import ./gmail
+import ./google_auth
+import ./google_calendar
 import ./search
 import ./selfinventory
 import ./skills
@@ -56,9 +65,12 @@ proc buildWorkerTools*(home: string, gmailEnabled: bool,
     gmailNow: GmailClockFn = liveGmailNow,
     settings: Settings = Settings(),
     mcpTools: seq[Tool] = @[],
-    bundled: seq[string] = bundledSkillDirs()): ToolRegistry =
+    bundled: seq[string] = bundledSkillDirs(),
+    googleFetch: GoogleHttpFn = liveGoogleFetch,
+    googleNow: GoogleClockFn = nil): ToolRegistry =
   ## The worker subset, in registration order: search, fetch, then
-  ## the gmail pair when enabled, then `self_inventory` (S16).
+  ## the gmail pair when enabled, then `self_inventory` (S16),
+  ## then `list_events` (S20, the ICS home variant).
   ## `home` is the worker's home (the gmail token file lives under
   ## it); `gmailEnabled` is the caller's `settings.gmail` — the same
   ## opt-in the full registry gates on, never an env read at build
@@ -89,6 +101,7 @@ proc buildWorkerTools*(home: string, gmailEnabled: bool,
       if t.name != "gmail_send":
         result.register(t)
   result.register(makeSelfInventoryTool(home, settings, mcpTools, bundled))
+  result.register(makeListEventsToolFromHome(home, googleFetch, googleNow))
   # S19 allowlist, defense in depth at the registry door: even a
   # caller that hands over a broader list sees exactly the one
   # read-only search tool admitted — never a write tool, never

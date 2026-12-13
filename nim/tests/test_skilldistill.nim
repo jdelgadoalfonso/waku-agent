@@ -208,13 +208,13 @@ suite "skill distillation consensus -> manifest (S10)":
     discard validateSkillGraph(manifest)
 
   test "a loop-only tool step refuses with the tool named":
-    let run = @[llmEv(), toolEv("list_events"), llmEv()]
+    let run = @[llmEv(), toolEv("run_graph"), llmEv()]
     let c = clusterOf("greeter", @[run, run])
     let (ok, manifest, problems) = consensusToManifest(c)
     assert not ok
     assert manifest.kind == JObject and manifest.len == 0
     assert problems.len == 1
-    assert "list_events" in problems[0]
+    assert "run_graph" in problems[0]
 
   test "llm > tool:self_inventory > llm translates (S16, the stage-B shape)":
     # S16: self_inventory joins the worker subset catalog, so the
@@ -256,6 +256,25 @@ suite "skill distillation consensus -> manifest (S10)":
     assert nodes[1].jget("needs") == %*["tool"]
     assert "secret query alpha" notin $manifest
     assert "secret query beta" notin $manifest
+    discard validateSkillGraph(manifest)
+
+  test "llm > tool:list_events > llm translates (S20)":
+    # S20: the ICS home variant joins the catalog, so a recorded
+    # calendar-read signature translates through the same route.
+    # Varying windows template from the previous outKey and
+    # neither recorded value may appear.
+    let runA = @[llmEv(), toolEvA("list_events", %*{"start": "secret start a", "end": "secret end a"}), llmEv()]
+    let runB = @[llmEv(), toolEvA("list_events", %*{"start": "secret start b", "end": "secret end b"}), llmEv()]
+    let c = clusterOf("brief", @[runA, runB])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("tool").getStr() == "list_events"
+    assert nodes[1].jget("args") == %*{"end": "{{out1}}", "start": "{{out1}}"}
+    assert nodes[1].jget("needs") == %*["tool"]
+    assert "secret start a" notin $manifest
+    assert "secret end b" notin $manifest
     discard validateSkillGraph(manifest)
 
   test "llm > tool:self_inventory (no args) > llm translates (S16, recorded shape)":
@@ -380,7 +399,7 @@ suite "skill distillation harvest + body sections (S11)":
     assert not ok
 
   test "the best translatable cluster wins; untranslatable ones are tried past":
-    let loopRun = @[llmEv(), toolEv("list_events"), llmEv()]
+    let loopRun = @[llmEv(), toolEv("run_graph"), llmEv()]
     let events = hEvents(@[
       hTurn("greeter@abc123", loopRun), hTurn("greeter@abc123", loopRun),
       hTurn("greeter@abc123", loopRun),
@@ -392,14 +411,14 @@ suite "skill distillation harvest + body sections (S11)":
     assert manifest.jget("nodes")[1].jget("tool").getStr() == "search_web"
 
   test "a loop-only consensus alone refuses with the tool named":
-    let loopRun = @[llmEv(), toolEv("list_events"), llmEv()]
+    let loopRun = @[llmEv(), toolEv("run_graph"), llmEv()]
     let events = hEvents(@[
       hTurn("greeter@abc123", loopRun), hTurn("greeter@abc123", loopRun)])
     let (ok, _, problems) = distilledManifestFor(events,
       stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
     assert not ok
     assert problems.len == 1
-    assert "list_events" in problems[0]
+    assert "run_graph" in problems[0]
 
 suite "skill distillation subsequence alignment (S12)":
 
@@ -463,7 +482,7 @@ suite "skill distillation subsequence alignment (S12)":
     assert manifest.jget("nodes").len == 1
 
   test "aligned rescues when the exact cluster is loop-only":
-    let loopRun = @[llmEv(), toolEv("list_events"), llmEv()]
+    let loopRun = @[llmEv(), toolEv("run_graph"), llmEv()]
     let (ok, manifest, problems) = distilledManifestFor(
       aEvents(@[loopRun, loopRun, runA, runB, runC]),
       stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
@@ -591,7 +610,7 @@ suite "skill distillation router induction (S13b)":
     discard validateSkillGraph(manifest)
 
   test "one translatable cluster plus a loop-only one stays single-branch":
-    let loopRun = @[llmEv(), toolEv("list_events"), llmEv()]
+    let loopRun = @[llmEv(), toolEv("run_graph"), llmEv()]
     var events: seq[JsonNode] = @[]
     for m in catMsgs:
       events.add(rTurn(m, catsRun))

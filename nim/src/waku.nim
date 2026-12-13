@@ -58,6 +58,8 @@ import ./gather
 import ./gateway
 import ./github
 import ./gmail
+import ./google_auth
+import ./google_calendar
 import ./graph/hostfns
 import ./graph/plugins
 import ./graph/skillgen
@@ -861,7 +863,9 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
     searchFetch: SearchFetchFn = liveSearchFetch,
     gmailFetch: GmailHttpFn = liveGmailFetch,
     gmailNow: GmailClockFn = liveGmailNow,
-    mcpTools: seq[Tool] = @[]): JsonNode =
+    mcpTools: seq[Tool] = @[],
+    googleFetch: GoogleHttpFn = liveGoogleFetch,
+    googleNow: GoogleClockFn = nil): JsonNode =
   ## One brief worker turn as state (T3): the loop run of
   ## `runBriefHeadless` (`brief.nim`) under a collecting observer, so
   ## the loop's own llm usage sums into `state["usage"]` — only when
@@ -908,7 +912,8 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
       snapshot
   w.tools = buildWorkerTools(w.settings.home, w.settings.gmail,
     searchFetch, gmailFetch, gmailNow, settings = w.settings,
-    mcpTools = mcpTools, bundled = bundledSkillDirs())
+    mcpTools = mcpTools, bundled = bundledSkillDirs(),
+    googleFetch = googleFetch, googleNow = googleNow)
   var totalIn, totalOut = 0
   var sawLlm = false
   var toolEvents: seq[JsonNode] = @[]

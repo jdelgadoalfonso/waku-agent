@@ -102,3 +102,35 @@ suite "phase 2b registry wiring":
       "create_event needs at least")
     db.close()
     removeDir(home)
+
+suite "S20 list_events from the home ICS (worker seam)":
+  proc icsHome(name: string): string =
+    result = getTempDir() / name
+    if dirExists(result):
+      removeDir(result)
+    createDir(result)
+
+  test "ICS rows window, order, limit and format like the db rows":
+    let home = icsHome("waku-cal-ics")
+    writeIcs(home, "New", "2026-07-20T09:00", "2026-07-20T10:00", "")
+    writeIcs(home, "Mid", "2026-07-10T09:00", "2026-07-10T10:00", "bob")
+    writeIcs(home, "Old", "2026-07-01T09:00", "2026-07-01T10:00", "")
+    assert icsLocalEvents(home, "2026-07-10", "2026-07-10") ==
+      "- Mid: 2026-07-10T09:00 → 2026-07-10T10:00 with bob"
+    assert icsLocalEvents(home, "", "", 2).splitLines() == @[
+      "- Old: 2026-07-01T09:00 → 2026-07-01T10:00",
+      "- Mid: 2026-07-10T09:00 → 2026-07-10T10:00 with bob"]
+    assert "Old" notin icsLocalEvents(home, "2026-07-10")
+    # Finish-only window mirrors the db branch (start <= finish day).
+    assert icsLocalEvents(home, "", "2026-07-10").splitLines() == @[
+      "- Old: 2026-07-01T09:00 → 2026-07-01T10:00",
+      "- Mid: 2026-07-10T09:00 → 2026-07-10T10:00 with bob"]
+    # Limit 0 means the default 20: all three rows survive.
+    assert icsLocalEvents(home, "", "", 0).splitLines().len == 3
+    removeDir(home)
+
+  test "a missing ICS answers the honest empty through the home tool":
+    let home = icsHome("waku-cal-ics-empty")
+    assert makeListEventsToolFromHome(home).fn(%*{}) ==
+      "No events found. Checked: waku's local calendar."
+    removeDir(home)

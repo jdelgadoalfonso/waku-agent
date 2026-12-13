@@ -57,10 +57,11 @@ const
   ## The only needs a skill node may declare. fetch stays forbidden.
 
   skillToolNames* = @["search_web", "fetch_url", "gmail_search",
-    "gmail_read", "self_inventory", "engram_mem_search"]
+    "gmail_read", "self_inventory", "engram_mem_search", "list_events"]
   ## S9+S16+S19: the read-only worker subset catalog — exactly the
   ## tool names `buildWorkerTools` (`workertools.nim`) can bind in
-  ## a worker scope: web search/fetch and `self_inventory` always,
+  ## a worker scope: web search/fetch, `self_inventory` and
+  ## `list_events` always (S20, the ICS home variant),
   ## the gmail read pair when Gmail is enabled, and S19's
   ## `engram_mem_search` when a filtered search connection is
   ## supplied (in-process reuse or the subprocess's one scrubbed
