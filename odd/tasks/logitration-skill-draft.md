@@ -239,6 +239,40 @@ Jev/SystemOne) may later sit behind this same seam; no such
 dependency is added here — a 35B/BF16/CUDA/Python model cannot
 embed in the local-first Nim binary.
 
+S19: `engram_mem_search` joins the worker/skill subset (amends
+S16's never-connects invariant narrowly; `run_graph` stays
+excluded per L18, `list_events` stays loop-only). The tool is
+not a Nim factory: it is the `mem_search` tool of the `engram`
+MCP server, already connected parent-side in the loop registry
+under the name `engram_mem_search` (its schema is the server's,
+copied at connect time; no new schema is invented here).
+Admission is by exact name only, in three parts. (1) Catalog:
+`skillToolNames` grows by `engram_mem_search`, so skill
+manifests and distillation signatures naming it validate and
+translate exactly as `self_inventory` did in S16; the drift pin
+compares the catalog against `buildWorkerTools` bound with a
+connected search tool (this tool is conditional on a filtered
+connection, unlike the unconditional subset entries). (2)
+Registry: `buildWorkerTools` registers a supplied `mcpTools`
+entry iff its name is exactly `engram_mem_search` — every other
+MCP tool passed in (writes included) is refused by construction,
+whatever any caller hands it; the tool rides the existing
+`mcpTools` threading (headlessSkillRun, approve rehearsal,
+pluginTaskRunner) unchanged, so in-process paths reuse the
+loop's already-connected tool and spawn nothing. (3) Subprocess:
+`runWorkerCmd` (plugin and brief roles) spawns exactly one
+filtered connection at worker start via a new
+`engramSearchTools` helper — only the stdio spec named `engram`
+from `mcp.json` connects, only its `mem_search` tool survives —
+with a scrubbed environment (PATH+HOME plus the spec's own
+`env`, never the parent's full env; a pure helper pins the
+scrub), replacing the explicit empty presence there and its
+comment. Fail-open everywhere, as MCP already is: no spec, a
+dead server or a failed call leaves the tool absent or answering
+honest error text, never a fabricated result. Free-text `query`
+args template from the previous outKey under S17 unchanged;
+closed-shape constant queries literalize by the same rule.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -266,6 +300,7 @@ T17: S17 constant-arg literalization — capture + intersection + emission in `s
 T18a: S18 decision core — prompt/parse/per-field fallback, per-turn cache, recorded decision+stamps in `respond`/`memory_live`/`session` seams, scripted-client pins — route: worker — commit: 45f0c09
 T18b: S18 consumption — triage classify node + retrieval gate consume the cached decision (no own llm calls when present), observability prefers recorded stamps, pins — route: worker — commit: 45f0c09
 T19: S18 decision prompt/cap iteration — standalone decision prompt (own JSON schema, shared routeLegendFor), reasoning off, cap 1200 (`decisionMaxTokens`) in `memory_live.nim`/`triage.nim`, pins in `test_memory_live.nim` — route: parent inline — commit: 3596c4a
+T20: S19 `engram_mem_search` into worker/skill subset — scrubbed filtered spawn (`mcp.nim`, `registry.nim` `engramSearchTools`), name-allowlist registration (`workertools.nim`), catalog (`skillgraph.nim`), subprocess threading (`waku.nim` plugin+brief), pins in `test_mcp.nim`/`test_registry.nim`/`test_skillgraph.nim`/`test_skilldistill.nim` (+ execution pin where the fake-registry pattern fits) — route: parent inline — commit: 8ca80ac
 
 ## Log
 
@@ -307,3 +342,5 @@ L35: S18 live samples 2-3 (2026-12-13): full-match question (13:49Z) recorded de
 L36: T19 implemented parent-inline from the L34/L35 diagnosis: standalone decision prompt (decision schema first and last, quick/full guidance mirrored, agent legend via the extracted `routeLegendFor` — `triagePromptFor` output byte-identical by construction), reasoning disabled on the decision call (mechanical classification, S15 router precedent), cap 600->1200. RED first (new pin: reasoning/cap/prompt shape), then GREEN: test_memory_live 64 OK, workflows/app/triage_filter/dashboard neighbors green. Live re-falsification of the contrast pair pending (rebuild + dashboard).
 L37: Live re-falsification after T19 (2026-12-13, binary 3596c4a) PASS for the seam: both contrast questions recorded `source:"decision"` with all fields resolved (variant: route full chosen by `decision_gate`, gate `retrieve` with no own calls, plugin answered `mode=worker` cost 1011in/2022out; full-match: same decision shape, plugin ran but answered nothing after burning its 4096 cap, declined `mode=text` reason "the skill answered nothing", and the loop rescued with its own `self_inventory` call — S15b decline working as designed). Decision output collapsed from cap-saturated 600 to 21 tokens with reasoning off. Pre-T19 the same pair resolved 0 fields in 2 samples; the prompt/cap iteration is live-validated. Remaining flake is the generated-llm empty-reply class on the free model (pre-existing S15/S6 territory), not the seam.
 L38: One more live sample (2026-12-13): the variant question repeated post-T19 again resolved fully via the decision (`source:"decision"`, skill stamp present, 21-out decision call, no classify/gate calls) and the plugin answered (`mode=worker`, cost 995in/1231out). Post-T19 tally: decision fields resolved 3/3 turns; plugin answered 2/3 (one empty-reply decline rescued by the loop, L37). The seam's routing is consistent; remaining variance is the generated-llm empty-reply class only.
+L39: User: "vamos a tirar por engram_mem_search" — seam decided by ask_user_choice: hybrid (in-process paths reuse the loop's connected filtered tool; the worker subprocess spawns one filtered `engram`/`mem_search` connection at startup) with a scrubbed child env (PATH+HOME plus the spec's own env). Scoped as S19/T20; no `list_events`, no other MCP tool, `run_graph` still excluded per L18.
+L40: T20 committed 8ca80ac (S19). `engramSearchTools` spawns only the stdio `engram` spec through the scrubbed-env factory (`mcpScrubbedEnv`: parent PATH/HOME + spec env, no merge on that path) and keeps only `mem_search`; `buildWorkerTools` registers a supplied `mcpTools` entry iff its name is exactly `engram_mem_search` (near-miss and write tools pinned refused); `runWorkerCmd` supplies the filtered spawn for plugin and brief, in-process paths reuse the loop's filtered tool unchanged; catalog + distillation admit by the shared check. RED first in all four owning suites, then GREEN (skillgraph/registry/mcp/skilldistill + neighbors); full `make nim-test` EXIT=0, 2542 OK. Independent verification (Risk item 2) PASS V1-V8 with minors (stale header wording and two pin gaps fixed parent-side, targeted re-runs green; eager-once spawn on a dying task line noted, waste only). RDD assess medium/under_budget, reviewDue=false. Remaining loop-only read: `list_events` only (`run_graph` excluded per L18). Live falsification pending: rebuild + dashboard, a skill whose graph calls `engram_mem_search` distilled/rehearsed/installed and answering in worker mode.
