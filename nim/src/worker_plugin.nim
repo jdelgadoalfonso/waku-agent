@@ -28,7 +28,6 @@ import ./github
 import ./gitlab
 import ./gmail
 import ./google_auth
-import ./google_calendar
 import ./graph/engine
 import ./graph/hostfns
 import ./graph/plugins

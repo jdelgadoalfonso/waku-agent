@@ -120,7 +120,8 @@ proc expandedDt(compact: string): string =
   else:
     result = compact
 
-proc icsLocalEvents*(home, start = "", finish = "", limit = 20): string =
+proc icsLocalEvents*(home: string, start = "", finish = "",
+    limit = 20): string =
   ## S20: the DbConn-free local half — `home/calendar.ics` parsed
   ## with exactly `localEvents`' window, order, limit and framing.
   ## The ICS is the complete local-created set (only `createEvent`

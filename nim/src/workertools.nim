@@ -79,7 +79,6 @@ import ./github
 import ./gitlab
 import ./gmail
 import ./google_auth
-import ./google_calendar
 import ./search
 import ./selfinventory
 import ./skills
