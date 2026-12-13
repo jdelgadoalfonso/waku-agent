@@ -326,6 +326,61 @@ when the gate is on; with the gate off the tool is absent and
 a manifest naming it rehearses/fails honestly, exactly like
 the gmail pair. `run_graph` stays excluded per L18.
 
+S22: `gitlab_read` joins the worker/skill subset, gated
+exactly as the loop gates it — `settings.gitlabTool` or a
+present `settings.gitlabToken` (user: "vamos a por la
+siguiente" after the S21 inventory; GitLab was next). The
+tool is the existing `makeGitlabTool` factory bound from the
+`settings` snapshot `buildWorkerTools` already receives
+(url, token, default project — the subprocess loads its own
+settings, the rehearsal and headless paths pass theirs, so
+no new threading of the token itself is needed or done; the
+token only ever lives in the worker process's own settings,
+never serialized into a plugin). One new seam:
+`gitlabGet` (live default) threaded like the gmail/gh
+fetches, with a `DashboardDeps.gitlabGet` rehearsal seam
+(nil resolves live). The factory's closed allowlist (mr/
+issue list/view/diff, GET-only, project validated, output
+capped) is the boundary; a flag-only registration with no
+token answers the factory's honest not-connected sentence,
+loop parity. Catalog and distillation admit the name by the
+shared check; the drift pin binds the registry with a
+gitlab-enabled settings snapshot. `run_graph` stays
+excluded per L18.
+
+S23: `browse_navigate` joins the worker/skill subset
+GET-ONLY (user, 2026-12-13: "por ahora solo GET"). The loop
+tool's surface is `{url, session_id?, method?, body?}` — no
+form parsing exists; pure navigation is method absent/GET
+with no body. The worker variant is the same factory with a
+`getOnly` flag (loop default false, unchanged): schema and
+description drop `method`/`body`, and the tool refuses
+before any fetch when the method is not GET or a body is
+present (defense-in-depth refusal also at the driver entry;
+the live seam's silent POST->GET coercion is never relied
+on, and 307/308 method preservation becomes unreachable).
+The worker binds `liveBrowseFetch` by default — never
+`adaptSearchFetch`, which would silently drop the DNS SSRF
+check and the redirect walk; the driver's per-hop literal
+SSRF guard runs on every hop either way. Gate: the settings
+snapshot's `experimental` flag, loop parity (the fetch_url
+unconditional-worker precedent does not carry over: this
+tool drives a sessionful browser, fetch_url is one-shot).
+Session persistence — OPEN DOUBT for the user (raised
+2026-12-13 while away): `browseInSession` saves and prunes
+`<home>/browse_sessions` on every successful visit, i.e. a
+worker would write/delete runtime files like the accepted
+gmail-token-refresh exception (L5) but un-named there.
+Prudent default implemented: the worker variant never saves
+or prunes (existing jar loads read-only, cookies fold
+in-memory within the call; cross-call continuity only via a
+parent-created session file). If the user prefers the
+gmail-style exception, persistence becomes one driver flag.
+Catalog and distillation admit the name when gated on;
+distilled `url` templates under S17 as always, a recorded
+POST arg refuses honestly at runtime in the worker.
+`run_graph` stays excluded per L18.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -356,6 +411,8 @@ T19: S18 decision prompt/cap iteration — standalone decision prompt (own JSON 
 T20: S19 `engram_mem_search` into worker/skill subset — scrubbed filtered spawn (`mcp.nim`, `registry.nim` `engramSearchTools`), name-allowlist registration (`workertools.nim`), catalog (`skillgraph.nim`), subprocess threading (`waku.nim` plugin+brief), pins in `test_mcp.nim`/`test_registry.nim`/`test_skillgraph.nim`/`test_skilldistill.nim` (+ execution pin where the fake-registry pattern fits) — route: parent inline — commit: 8ca80ac
 T21: S20 `list_events` into worker/skill subset via ICS — shared factory + ICS local source (`calendar.nim`), registry/catalog (`workertools.nim`, `skillgraph.nim`), seam threading (`worker_plugin.nim`, `waku.nim` brief), pins in `test_calendar.nim`/`test_registry.nim`/`test_skillgraph.nim`/`test_skilldistill.nim` + boundary-pin updates (refusal examples move to `run_graph`) — route: parent inline — commit: 56e8c12
 T22: S21 `github_read` into worker/skill subset — gate+runner threading (`workertools.nim`, `worker_plugin.nim`, `waku.nim` brief/subprocess, `dashboard.nim` rehearsal + `DashboardDeps.ghRun` seam, `memory_live.nim` headless snapshot), catalog (`skillgraph.nim`), pins in `test_registry.nim`/`test_skillgraph.nim`/`test_skilldistill.nim`/`test_dashboard.nim` — route: parent inline — commit: 6d9aada
+T23: S22 `gitlab_read` into worker/skill subset — settings-gate registration + `gitlabGet` seam (`workertools.nim`, `worker_plugin.nim`, `waku.nim` brief, `dashboard.nim` rehearsal seam), catalog (`skillgraph.nim`), pins in `test_registry.nim`/`test_skillgraph.nim`/`test_skilldistill.nim`/`test_dashboard.nim` — route: parent inline — commit: 060e502
+T24: S23 `browse_navigate` GET-only into worker/skill subset — `getOnly` factory flag + refusals + no-persist driver flag (`search.nim`), registry/catalog (`workertools.nim`, `skillgraph.nim`), seam threading (`worker_plugin.nim`, `waku.nim` brief, `dashboard.nim` rehearsal seam), pins in `test_browse_session.nim`/`test_registry.nim`/`test_skillgraph.nim`/`test_skilldistill.nim`/`test_dashboard.nim` (+ pins beside loop POST pins, loop behavior unchanged) — route: parent inline — commit: pending
 
 ## Log
 
@@ -402,4 +459,7 @@ L41: User: "vamos ahora con otra herramienta" — the remaining loop-only read i
 L42: T21 committed 56e8c12 (S20). One shared `makeListEventsToolWith` factory (single Tool literal): the loop binds the db local source as today, `buildWorkerTools` binds `makeListEventsToolFromHome` — `icsLocalEvents` parses `home/calendar.ics` with `localEvents`' exact window/order/limit/framing and the Google half (token gate, fetch/clock seams threaded with live defaults through worker_plugin/brief) composes identically, Checked-line honesty preserved. No DbConn on the worker path (single-writer intact); catalog + distillation admit `list_events`, refusal examples moved to `run_graph` (still excluded per L18), dashboard fallthrough fixture swapped likewise. RED first in five suites, then GREEN core + neighbors; full `make nim-test` EXIT=0, 2547 OK. Independent verification (Risk item 2) PASS V1-V8, no blockers (minors: date-only/non-canonical ICS window edge, foreign-ICS framing degradation, unpinned ICS limit clamp — the clamp/finish-only pins added parent-side and re-run green; redundant-import warnings cosmetic). RDD assess medium/under_budget, reviewDue=false. All read-only loop-only tools now admitted (`self_inventory` S16, `engram_mem_search` S19, `list_events` S20); `run_graph` remains excluded per L18. Live falsification pending: rebuild + dashboard, a skill whose graph calls `list_events` distilled/rehearsed/installed answering in worker mode.
 L43: User: "adelante" — go ahead with the next read-only candidate from the S20 inventory: `github_read` (gh allowlist factory exists; needs ghEnabled/ghRepo/runner threading like the gmail pair). Scoped as S21/T22.
 L44: T22 committed 6d9aada (S21). `github_read` binds in the subset iff `ghEnabled` — the exact loop factory (`makeGithubTool(ghRun, ghRepo)`, allowlist verbs refused factory-side, `--repo` default from settings) threaded through subprocess plugin+brief, approve rehearsal (new `DashboardDeps.ghRun` seam, nil resolves live; gate+repo derived from box settings only) and the `headlessSkillRun` snapshot, which now also passes `settings.gmail` so the in-process path binds the same subset as rehearsal/subprocess (pre-S21 asymmetry closed). No credential threaded — `gh` keeps its own auth. Catalog/drift and distillation admit the name; "pr list" templates under S17 (space), pinned honestly. RED first (compile + assert), then GREEN core+neighbors; full `make nim-test` EXIT=0, 2551 OK. Independent verification (Risk item 2) PASS V1-V8, no blockers (minors: nil-runner guard is seam-level not factory-level — all live paths guarded/defaulted; gh child env inheritance is status-quo-identical to the loop, bounded by the same ghTool opt-in). RDD assess medium/under_budget, reviewDue=false. Live falsification pending: rebuild + dashboard, a skill whose graph calls `github_read` with WAKU_GH_TOOL on rehearsed/installed answering in worker mode.
+L45: User: "ok, vamos a por la siguiente" — next read-only candidate after `github_read`: `gitlab_read`. Scoped as S22/T23 with the loop's own gate (gitlabTool flag or token present) read off the settings snapshot the worker binding already receives.
+L46: User: "por ahora solo GET" — `browse_navigate` worker admission is GET-only for now (no form submission, no non-GET). Explorer map raised one open doubt: session persistence writes/deletes `<home>/browse_sessions` from the worker process; prudent default (no save/prune in the worker variant) recorded in S23 pending the user's ruling on return. Experimental gate follows the loop (settings snapshot), unlike fetch_url's unconditional worker precedent.
+L47: T23 committed 060e502 (S22). `gitlab_read` binds iff the settings snapshot has `gitlabTool` or a present token (loop gate parity incl. strip), url/token/project from that snapshot via the `gitlabGet` seam threaded through plugin/brief with live defaults; rehearsal gains `DashboardDeps.gitlabGet` (nil resolves live) and gate-off/gate-on pins mirror S21. No token channel added (subprocess loads own settings; token never serialized). RED first, then GREEN core+neighbors; full `make nim-test` EXIT=0, 2555 OK. Independent verification (Risk item 2) PASS V1-V8, no blockers (minors: duplicate dashboard import removed parent-side; flag-only empty-token worker execution traced/loop-pinned, same factory). RDD assess medium/under_budget, reviewDue=false. Live falsification pending: rebuild + dashboard, a skill whose graph calls `gitlab_read` with GitLab settings on rehearsed/installed answering in worker mode.
 L40: T20 committed 8ca80ac (S19). `engramSearchTools` spawns only the stdio `engram` spec through the scrubbed-env factory (`mcpScrubbedEnv`: parent PATH/HOME + spec env, no merge on that path) and keeps only `mem_search`; `buildWorkerTools` registers a supplied `mcpTools` entry iff its name is exactly `engram_mem_search` (near-miss and write tools pinned refused); `runWorkerCmd` supplies the filtered spawn for plugin and brief, in-process paths reuse the loop's filtered tool unchanged; catalog + distillation admit by the shared check. RED first in all four owning suites, then GREEN (skillgraph/registry/mcp/skilldistill + neighbors); full `make nim-test` EXIT=0, 2542 OK. Independent verification (Risk item 2) PASS V1-V8 with minors (stale header wording and two pin gaps fixed parent-side, targeted re-runs green; eager-once spawn on a dying task line noted, waste only). RDD assess medium/under_budget, reviewDue=false. Remaining loop-only read: `list_events` only (`run_graph` excluded per L18). Live falsification pending: rebuild + dashboard, a skill whose graph calls `engram_mem_search` distilled/rehearsed/installed and answering in worker mode.
