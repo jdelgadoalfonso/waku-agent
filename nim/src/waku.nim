@@ -865,7 +865,10 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
     gmailNow: GmailClockFn = liveGmailNow,
     mcpTools: seq[Tool] = @[],
     googleFetch: GoogleHttpFn = liveGoogleFetch,
-    googleNow: GoogleClockFn = nil): JsonNode =
+    googleNow: GoogleClockFn = nil,
+    ghEnabled: bool = false,
+    ghRun: GhRunner = liveGhRun,
+    ghRepo: string = ""): JsonNode =
   ## One brief worker turn as state (T3): the loop run of
   ## `runBriefHeadless` (`brief.nim`) under a collecting observer, so
   ## the loop's own llm usage sums into `state["usage"]` — only when
@@ -913,7 +916,8 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
   w.tools = buildWorkerTools(w.settings.home, w.settings.gmail,
     searchFetch, gmailFetch, gmailNow, settings = w.settings,
     mcpTools = mcpTools, bundled = bundledSkillDirs(),
-    googleFetch = googleFetch, googleNow = googleNow)
+    googleFetch = googleFetch, googleNow = googleNow,
+    ghEnabled = ghEnabled, ghRun = ghRun, ghRepo = ghRepo)
   var totalIn, totalOut = 0
   var sawLlm = false
   var toolEvents: seq[JsonNode] = @[]
@@ -1032,7 +1036,8 @@ proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
     let memoryText = taskLineContext(taskLine)
     gather = proc(): JsonNode = gatherWorkerState(w, model, memoryText)
     brief = proc(): JsonNode = briefWorkerState(w, model, memoryText,
-      mcpTools = engramSearchTools(w.settings.home))
+      mcpTools = engramSearchTools(w.settings.home),
+      ghEnabled = w.settings.ghTool, ghRepo = w.settings.ghRepo)
     if isPluginAgent(role.agent):
       # The tested unit owns the whole handoff (parse, wire field,
       # headless run): this stays a one-line bind like gather/brief.
@@ -1050,7 +1055,8 @@ proc runWorkerCmd*(args: seq[string], dotenvStart = ""): int =
         overrideModel, memoryText, w.client, w.settings.gmail,
         settings = w.settings,
         mcpTools = engramSearchTools(w.settings.home),
-        bundled = bundledSkillDirs())
+        bundled = bundledSkillDirs(),
+        ghEnabled = w.settings.ghTool, ghRepo = w.settings.ghRepo)
     if isGraphBuilder:
       # The same-binary graph-builder: one model draft, then the
       # dry-run validator/generator over it. Both closures stay here so

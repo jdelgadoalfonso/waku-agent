@@ -486,7 +486,9 @@ proc headlessSkillRun(settings: Settings = Settings(),
   result = proc(home, skill, message, memText, model: string,
                 client: LlmClient): JsonNode {.closure.} =
     pluginRunHeadless(home, skill, message, model, memText, client,
-      settings = settings, mcpTools = mcpTools)
+      gmailEnabled = settings.gmail, settings = settings,
+      mcpTools = mcpTools, ghEnabled = settings.ghTool,
+      ghRepo = settings.ghRepo)
 
 proc runChosenSkill(home, chosen, message, memText, model: string,
                     client: LlmClient, run: SkillWorkerRun,

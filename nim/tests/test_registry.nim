@@ -17,6 +17,7 @@ import ../src/episodes
 import ../src/factstore
 import ../src/calendar
 import ../src/experimental
+import ../src/github
 import ../src/mcp
 import ../src/registry
 import ../src/tools
@@ -323,6 +324,26 @@ suite "buildRegistry":
       "- Dentist: 2026-07-14T09:00 → 2026-07-14T10:00 with amy", text
     removeDir(home)
 
+  test "worker github_read binds only when ghEnabled, same factory (S21)":
+    let home = freshHome("waku-reg-worker-gh")
+    var seenArgv: seq[string] = @[]
+    let stubGhRun: GhRunner =
+      proc(argv: seq[string]): tuple[ok: bool, text: string] {.closure.} =
+        seenArgv = argv
+        (true, """[{"number": 7, "title": "Fix", "author": {"login": "amy"}, "updatedAt": "2026-07-14T09:00:00Z", "url": "https://x/7"}]""")
+    let off = buildWorkerTools(home, false, stubFetch, bundled = @[])
+    assert "github_read" notin toolNames(off)
+    let on = buildWorkerTools(home, false, stubFetch, ghEnabled = true,
+      ghRun = stubGhRun, ghRepo = "octocat/Hello-World", bundled = @[])
+    assert "github_read" in toolNames(on)
+    let text = on.execute("github_read", %*{"command": "pr list"})
+    assert text == "#7 Fix — @amy (updated 2026-07-14)", text
+    assert "--repo" in seenArgv and "octocat/Hello-World" in seenArgv
+    assert on.execute("github_read",
+      %*{"command": "pr merge", "number": 7}).startsWith(
+        "Waku's GitHub tool is read-only")
+    removeDir(home)
+
   test "worker subset is disjoint from every write-capable tool":
     let home = freshHome("waku-reg-worker-disjoint")
     # S16: self_inventory leaves this list — it is read-only and
@@ -332,7 +353,7 @@ suite "buildRegistry":
     let writeCapable = @["create_event", "save_note",
       "send_message", "manage_memory", "update_soul", "create_skill",
       "run_graph", "browse_navigate", "run_command",
-      "schedule_task", "gmail_send", "github_read", "gitlab_write",
+      "schedule_task", "gmail_send", "gitlab_write",
       "delete_event", "update_event", "memory_remember", "memory_forget"]
     for enabled in [false, true]:
       let reg = buildWorkerTools(home, enabled, stubFetch)

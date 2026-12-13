@@ -57,7 +57,8 @@ const
   ## The only needs a skill node may declare. fetch stays forbidden.
 
   skillToolNames* = @["search_web", "fetch_url", "gmail_search",
-    "gmail_read", "self_inventory", "engram_mem_search", "list_events"]
+    "gmail_read", "self_inventory", "engram_mem_search", "list_events",
+    "github_read"]
   ## S9+S16+S19: the read-only worker subset catalog — exactly the
   ## tool names `buildWorkerTools` (`workertools.nim`) can bind in
   ## a worker scope: web search/fetch, `self_inventory` and
@@ -65,7 +66,8 @@ const
   ## the gmail read pair when Gmail is enabled, and S19's
   ## `engram_mem_search` when a filtered search connection is
   ## supplied (in-process reuse or the subprocess's one scrubbed
-  ## spawn). A drift pin in
+  ## spawn) and `github_read` when `ghEnabled` (S21, the caller's
+  ## `settings.ghTool`). A drift pin in
   ## `test_skillgraph` keeps the two lists equal; the runtime subset
   ## remains the real boundary, this list is the compile-time mirror
   ## so a manifest naming a still-loop-only tool (`list_events`,

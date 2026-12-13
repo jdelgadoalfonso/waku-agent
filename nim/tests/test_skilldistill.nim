@@ -277,6 +277,23 @@ suite "skill distillation consensus -> manifest (S10)":
     assert "secret end b" notin $manifest
     discard validateSkillGraph(manifest)
 
+  test "llm > tool:github_read > llm translates, command templated (S21)":
+    # "pr list" carries a space, so S17 never literalizes it: the
+    # arg templates from the previous outKey like every free-text
+    # value, and the recorded command must not appear verbatim.
+    let run = @[llmEv(), toolEvA("github_read", %*{"command": "pr list"}), llmEv()]
+    let c = clusterOf("review", @[run, run])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("tool").getStr() == "github_read"
+    assert nodes[1].jget("args") == %*{"command": "{{out1}}"}
+    assert "pr list" notin $manifest
+    assert nodes[1].jget("inKeys") == %*["out1"]
+    assert nodes[1].jget("needs") == %*["tool"]
+    discard validateSkillGraph(manifest)
+
   test "llm > tool:self_inventory (no args) > llm translates (S16, recorded shape)":
     # The shape stage B recorded live: self_inventory called with
     # no args, so argKeys is empty. The tool node must still

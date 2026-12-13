@@ -41,6 +41,13 @@
 ##   when signed in. It holds no DbConn, so a worker subprocess
 ##   can bind it; the loop's db-bound variant stays loop-side.
 ##
+## - `github_read` (S21), only when the caller says the gh tool
+##   is enabled (`settings.ghTool` at every live call site): the
+##   same `makeGithubTool` factory and `GhRunner` seam the loop
+##   binds, repo default from `settings.ghRepo`. The gh allowlist
+##   verbs only — merge/comment/push are refused by the factory
+##   itself, never by caller discipline.
+##
 ## The tool implementations are the exact factories `buildRegistry`
 ## registers (`makeSearchTool`, `makeFetchTool`, `makeGmailTools`
 ## in `search.nim`/`gmail.nim`): this module composes them, it
@@ -51,6 +58,7 @@
 
 import ./calendar
 import ./config
+import ./github
 import ./gmail
 import ./google_auth
 import ./google_calendar
@@ -67,7 +75,10 @@ proc buildWorkerTools*(home: string, gmailEnabled: bool,
     mcpTools: seq[Tool] = @[],
     bundled: seq[string] = bundledSkillDirs(),
     googleFetch: GoogleHttpFn = liveGoogleFetch,
-    googleNow: GoogleClockFn = nil): ToolRegistry =
+    googleNow: GoogleClockFn = nil,
+    ghEnabled: bool = false,
+    ghRun: GhRunner = liveGhRun,
+    ghRepo: string = ""): ToolRegistry =
   ## The worker subset, in registration order: search, fetch, then
   ## the gmail pair when enabled, then `self_inventory` (S16),
   ## then `list_events` (S20, the ICS home variant).
@@ -100,6 +111,8 @@ proc buildWorkerTools*(home: string, gmailEnabled: bool,
       # tool and stays out whatever the send switch says.
       if t.name != "gmail_send":
         result.register(t)
+  if ghEnabled:
+    result.register(makeGithubTool(ghRun, ghRepo))
   result.register(makeSelfInventoryTool(home, settings, mcpTools, bundled))
   result.register(makeListEventsToolFromHome(home, googleFetch, googleNow))
   # S19 allowlist, defense in depth at the registry door: even a

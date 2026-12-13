@@ -24,6 +24,7 @@ import std/strutils
 
 import ./config  # Settings (S16 self_inventory binding)
 import ./delegation
+import ./github
 import ./gmail
 import ./google_auth
 import ./google_calendar
@@ -141,7 +142,10 @@ proc pluginRunHeadless*(home, pluginName, message, model,
     mcpTools: seq[Tool] = @[],
     bundled: seq[string] = bundledSkillDirs(),
     googleFetch: GoogleHttpFn = liveGoogleFetch,
-    googleNow: GoogleClockFn = nil): JsonNode =
+    googleNow: GoogleClockFn = nil,
+    ghEnabled: bool = false,
+    ghRun: GhRunner = liveGhRun,
+    ghRepo: string = ""): JsonNode =
   ## One headless plugin turn (T2): load the plugin from the worker
   ## home, refuse ineligible manifests, run the manifest graph with a
   ## local host scope, and answer the final state. Raises on load
@@ -182,8 +186,8 @@ proc pluginRunHeadless*(home, pluginName, message, model,
   let path = pluginDir(home) / pluginName & ".so"
   let table = newHostTable(client,
     buildWorkerTools(home, gmailEnabled, searchFetch, gmailFetch,
-      gmailNow, settings, mcpTools, bundled, googleFetch, googleNow),
-    model)
+      gmailNow, settings, mcpTools, bundled, googleFetch, googleNow,
+      ghEnabled, ghRun, ghRepo), model)
   let plugin = loadPlugin(path, addr table[])
   if not pluginWorkerEligible(plugin.nodes):
     raise newException(CatchableError,
@@ -260,7 +264,10 @@ proc pluginTaskRunner*(home, pluginName, taskLine, model,
     mcpTools: seq[Tool] = @[],
     bundled: seq[string] = bundledSkillDirs(),
     googleFetch: GoogleHttpFn = liveGoogleFetch,
-    googleNow: GoogleClockFn = nil): PluginFn =
+    googleNow: GoogleClockFn = nil,
+    ghEnabled: bool = false,
+    ghRun: GhRunner = liveGhRun,
+    ghRepo: string = ""): PluginFn =
   ## The `runWorkerCmd` closure as a testable unit: it parses the raw
   ## stdin line, reads the user text from the wire `task` field (not a
   ## `message` key — the triage state key with the same smell), and runs
@@ -279,4 +286,5 @@ proc pluginTaskRunner*(home, pluginName, taskLine, model,
     let task = parseJson(line.strip())
     pluginRunHeadless(home, pluginName, taskMessage(task), model,
       memoryText, client, gmailEnabled, searchFetch, gmailFetch,
-      gmailNow, settings, mcpTools, bundled, googleFetch, googleNow)
+      gmailNow, settings, mcpTools, bundled, googleFetch, googleNow,
+      ghEnabled, ghRun, ghRepo)

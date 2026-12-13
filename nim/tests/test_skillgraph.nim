@@ -807,6 +807,8 @@ suite "tool nodes (S9)":
     discard validateSkillGraph(toolGraph("engram_mem_search"))
     # S20: list_events joins via the ICS home variant.
     discard validateSkillGraph(toolGraph("list_events"))
+    # S21: github_read joins, gated at runtime on ghEnabled.
+    discard validateSkillGraph(toolGraph("github_read"))
 
   test "a tool outside the worker catalog is refused by name":
     try:
@@ -920,7 +922,8 @@ suite "S13a next edges (multi-step branches) cont":
     # S19: engram_mem_search is conditional on a filtered connection,
     # so the registry side binds it from a supplied search tool.
     let reg = buildWorkerTools(getTempDir(), true,
-    mcpTools = @[Tool(name: "engram_mem_search", description: "fake")])
+    mcpTools = @[Tool(name: "engram_mem_search", description: "fake")],
+    ghEnabled = true)
     var names: seq[string] = @[]
     for t in reg.tools:
       names.add(t.name)

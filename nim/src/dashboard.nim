@@ -362,6 +362,10 @@ type
       ## installed plugin through it (tests inject a scripted client);
       ## when nil, rehearsal resolves the box's real client, and with
       ## none available it is skipped fail-open.
+    ghRun*: GhRunner
+      ## S21 rehearsal `gh` seam: when set, approve rehearsals run
+      ## github_read through it (tests inject a recording); nil
+      ## resolves the live runner at rehearsal time.
     memoryRunFn*: MemoryRunFn
     judgmentRaceFn*: JudgmentRaceFn
     hostedListFn*: HostedListFn
@@ -2445,12 +2449,18 @@ proc rehearseInstalledSkill(d: DashboardDeps, name: string):
     # there is no connected registry, so presence is explicitly
     # empty rather than guessed.
     let gmailOn = if d.box.isNil: false else: d.box.settings.gmail
+    # S21: same derivation for the gh gate — box settings only,
+    # never a default-on; the runner seam defaults live.
+    let ghOn = if d.box.isNil: false else: d.box.settings.ghTool
+    let ghRepo = if d.box.isNil: "" else: d.box.settings.ghRepo
+    let ghRunner = if d.ghRun.isNil: liveGhRun else: d.ghRun
     let invSettings = if d.box.isNil: Settings() else: d.box.settings
     let mcpPresence = if d.box.isNil: @[]
       else: d.box.waku.tools.tools.filterIt(it.name == "engram_mem_search")
     let state = pluginRunHeadless(d.home, name, "rehearse", d.model, "",
       client, gmailEnabled = gmailOn, settings = invSettings,
-      mcpTools = mcpPresence, bundled = bundledSkillDirs())
+      mcpTools = mcpPresence, bundled = bundledSkillDirs(),
+      ghEnabled = ghOn, ghRun = ghRunner, ghRepo = ghRepo)
     if state.jget("reply").getStr().strip().len == 0:
       return (true, "the rehearsal run answered nothing")
   except CatchableError as exc:
