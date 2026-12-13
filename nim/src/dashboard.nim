@@ -2439,8 +2439,9 @@ proc rehearseInstalledSkill(d: DashboardDeps, name: string):
     # S16: the same binding carries the box settings, the live
     # bundled dirs, and MCP presence derived parent-side from the
     # box's already-connected registry (built with the live MCP
-    # tools) — filtered to the brain tool name `self_inventory`
-    # checks. Nothing connects to an MCP server here; with no box
+    # tools) — filtered to the brain tool name: presence for
+    # `self_inventory` and, S19, the callable search tool itself.
+    # Nothing connects to an MCP server here; with no box
     # there is no connected registry, so presence is explicitly
     # empty rather than guessed.
     let gmailOn = if d.box.isNil: false else: d.box.settings.gmail

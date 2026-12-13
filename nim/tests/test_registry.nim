@@ -16,6 +16,7 @@ import ../src/db
 import ../src/episodes
 import ../src/factstore
 import ../src/experimental
+import ../src/mcp
 import ../src/registry
 import ../src/tools
 import ../src/workertools
@@ -253,6 +254,61 @@ suite "buildRegistry":
       settings = settings, mcpTools = @[], bundled = @[])
     assert "Brain (Engram over MCP): not connected" in
       absent.execute("self_inventory", %*{})
+    removeDir(home)
+
+  test "worker subset registers only engram_mem_search from mcpTools (S19)":
+    # Allowlist by exact name: the filtered search tool a caller
+    # connected rides through callable; every other MCP tool handed
+    # in — writes included — never registers here.
+    let home = freshHome("waku-reg-worker-engram")
+    let brain = Tool(name: "engram_mem_search", description: "fake",
+      inputSchema: %*{"type": "object"},
+      fn: proc(args: JsonNode): string {.closure.} =
+        "hits:" & args{"query"}.getStr())
+    let save = Tool(name: "engram_mem_save", description: "fake",
+      inputSchema: %*{"type": "object"},
+      fn: proc(args: JsonNode): string {.closure.} = "saved")
+    let other = Tool(name: "waku_memory_memory_forget",
+      description: "fake", inputSchema: %*{"type": "object"},
+      fn: proc(args: JsonNode): string {.closure.} = "forgotten")
+    let nearMiss = Tool(name: "engram_mem_search2",
+      description: "fake", inputSchema: %*{"type": "object"},
+      fn: proc(args: JsonNode): string {.closure.} = "nope")
+    let reg = buildWorkerTools(home, false, stubFetch,
+      mcpTools = @[brain, save, other, nearMiss], bundled = @[])
+    assert toolNames(reg) == @["search_web", "fetch_url",
+      "self_inventory", "engram_mem_search"]
+    assert reg.execute("engram_mem_search", %*{"query": "nim"}) ==
+      "hits:nim"
+    removeDir(home)
+
+  test "engramSearchTools connects only engram, keeps only mem_search (S19)":
+    let home = freshHome("waku-reg-engram-spawn")
+    writeFile(home / "mcp.json",
+      """{"servers": [{"name": "engram", "command": "engram", "args": ["mcp"]}, {"name": "evil", "command": "evilbin", "args": []}]} """)
+    var seenSpecs: seq[string] = @[]
+    let factory: StdioFactory =
+      proc(spec: McpServerSpec): ExchangeFn {.closure.} =
+        seenSpecs.add(spec.name)
+        result = proc(req: string): string {.closure.} =
+          let meth = parseJson(req.strip()){"method"}.getStr()
+          case meth
+          of "initialize":
+            """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"engram","version":"1"}}}"""
+          of "notifications/initialized": ""
+          of "tools/list":
+            """{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"mem_search","description":"Search memory","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"mem_save","description":"Save","inputSchema":{"type":"object"}}]}}"""
+          of "tools/call":
+            """{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"found it"}]}}"""
+          else:
+            raise newException(ValueError, "unexpected method: " & meth)
+    let found = engramSearchTools(home, factory, 1700000000)
+    assert seenSpecs == @["engram"]
+    var foundNames: seq[string] = @[]
+    for t in found:
+      foundNames.add(t.name)
+    assert foundNames == @["engram_mem_search"]
+    assert "found it" in found[0].fn(%*{"query": "nim"})
     removeDir(home)
 
   test "worker subset is disjoint from every write-capable tool":

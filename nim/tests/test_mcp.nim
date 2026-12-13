@@ -75,6 +75,21 @@ suite "phase 6a config parse":
     assert parseMcpConfig("""{}""").len == 0
     assert parseMcpConfig("""{"servers": []}""").len == 0
 
+  test "mcpScrubbedEnv keeps PATH+HOME and the spec env, drops parent secrets (S19)":
+    putEnv("WAKU_TEST_SECRET_X", "shh")
+    let scrubbed = mcpScrubbedEnv(envOf([("ENGRAM_HOME", "/x"),
+      ("PATH", "/spec/bin")]))
+    assert scrubbed.getOrDefault("WAKU_TEST_SECRET_X") == ""
+    assert scrubbed["ENGRAM_HOME"] == "/x"
+    assert scrubbed["PATH"] == "/spec/bin"
+    for k in scrubbed.keys:
+      assert k in ["PATH", "HOME", "ENGRAM_HOME"], k
+    # Without a spec override the parent PATH/HOME are retained.
+    let bare = mcpScrubbedEnv(envOf([]))
+    assert bare.getOrDefault("PATH") == getEnv("PATH")
+    assert bare.getOrDefault("HOME") == getEnv("HOME")
+    delEnv("WAKU_TEST_SECRET_X")
+
   test "invalid JSON raises ValueError":
     expect ValueError:
       discard parseMcpConfig("{nope")

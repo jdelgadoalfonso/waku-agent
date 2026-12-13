@@ -477,8 +477,9 @@ proc headlessSkillRun(settings: Settings = Settings(),
     mcpTools: seq[Tool] = @[]): SkillWorkerRun =
   ## The production runner: the skill's compiled graph, headless, through
   ## the one worker entry point the delegation path already uses.
-  ## S16: the caller threads its real settings and an MCP-presence
-  ## list (wireMemory snapshots both, dashboard-style) so a
+  ## S16/S19: the caller threads its real settings and the MCP
+  ## list (presence plus the filtered callable search tool,
+  ## wireMemory snapshots both, dashboard-style) so a
   ## self_inventory node here names the same store and brain state
   ## the rehearsal and the worker subprocess name; the defaults
   ## stay the safe gates for callers that loaded neither.

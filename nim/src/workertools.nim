@@ -16,6 +16,13 @@
 ##   may rewrite that file — a write the user explicitly accepted
 ##   for workers (Log L5). `gmail_send` never registers here, in
 ##   either the draft or the sending form.
+## - `engram_mem_search` (S19), conditionally: only when the
+##   caller supplies it in `mcpTools` — the loop's already-connected
+##   filtered search tool in-process, or the one filtered,
+##   scrubbed-env spawn a worker subprocess makes at startup
+##   (`engramSearchTools`). Registration here is by exact name:
+##   no other MCP tool ever enters this subset, whatever a caller
+##   hands in. Every other tool in `mcpTools` stays presence-only.
 ## - `self_inventory` (S16), unconditionally: the same factory the
 ##   full registry registers (`makeSelfInventoryTool`), bound with
 ##   the caller's `settings`, bundled skill dirs and an MCP-presence
@@ -25,8 +32,8 @@
 ##   reads MCP presence off the supplied list by name only. Presence
 ##   is derived parent-side by the caller (the dashboard box's
 ##   already-connected registry, or an explicit empty list where
-##   no connected registry exists — a worker never connects to an
-##   MCP server to learn it); see `buildWorkerTools`.
+##   no connected registry exists — a worker learns it from the one filtered scrubbed spawn
+##   made for it (S19)); see `buildWorkerTools`.
 ##
 ## The tool implementations are the exact factories `buildRegistry`
 ## registers (`makeSearchTool`, `makeFetchTool`, `makeGmailTools`
@@ -65,10 +72,14 @@ proc buildWorkerTools*(home: string, gmailEnabled: bool,
   ## callers that loaded none), lists bundled skills from `bundled`
   ## (default `bundledSkillDirs()`, the registry's own derivation),
   ## and answers the brain line from `mcpTools` presence by name.
-  ## `mcpTools` is a presence list only — never called here — and
-  ## callers derive it parent-side from an already-connected
-  ## registry or pass an explicit `@[]` where none exists (the
-  ## worker subprocess connects no MCP server; see `waku.nim`).
+  ## `mcpTools` is a presence list for `self_inventory` — names
+  ## only there — plus, by exact name, the one callable filtered
+  ## search tool (S19): an `engram_mem_search` entry registers
+  ## here and runs; every other entry is never called. Callers
+  ## derive it parent-side from an already-connected registry
+  ## (in-process paths), pass the subprocess's single filtered
+  ## spawn (`engramSearchTools`, scrubbed env), or pass an
+  ## explicit `@[]` where no connection exists.
   result.register(makeSearchTool(searchFetch))
   result.register(makeFetchTool(searchFetch))
   if gmailEnabled:
@@ -78,3 +89,11 @@ proc buildWorkerTools*(home: string, gmailEnabled: bool,
       if t.name != "gmail_send":
         result.register(t)
   result.register(makeSelfInventoryTool(home, settings, mcpTools, bundled))
+  # S19 allowlist, defense in depth at the registry door: even a
+  # caller that hands over a broader list sees exactly the one
+  # read-only search tool admitted — never a write tool, never
+  # another server's tool.
+  for t in mcpTools:
+    if t.name == "engram_mem_search":
+      result.register(t)
+      break

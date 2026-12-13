@@ -69,6 +69,41 @@ proc mcpRegistryTools*(home: string, env: Table[string, string],
   return connectAll(ready, env, home, 30.0, makeExchange, httpPost,
     nowUnix).tools
 
+proc engramSearchTools*(home: string,
+    makeExchange: StdioFactory = nil,
+    nowUnix: int64 = 0): seq[Tool] =
+  ## S19: the one filtered MCP spawn a worker subprocess may make:
+  ## connect only the stdio spec named `engram` from `mcp.json`
+  ## (never another server, never an HTTP spec), through the
+  ## scrubbed-env factory, and keep only its `mem_search` tool —
+  ## as `engram_mem_search`, the name the loop registry gives it.
+  ## Fail-open like every MCP connect: no spec, a dead server or a
+  ## failed call leaves the tool absent or answering honestly.
+  ## `makeExchange` rides the same test seam as `mcpRegistryTools`;
+  ## nil means the live scrubbed spawner.
+  var specs: seq[McpServerSpec] = @[]
+  try:
+    specs = loadMcpServers(home)
+  except ValueError:
+    return @[]
+  var ready: seq[McpServerSpec] = @[]
+  for s in specs:
+    if s.name != "engram" or s.url.len > 0:
+      continue
+    if s.oauth and not hasToken(home, s) and s.authEnv.len == 0:
+      continue
+    ready.add(s)
+  if ready.len == 0:
+    return @[]
+  let factory = if makeExchange.isNil: liveScrubbedStdioFactory()
+                else: makeExchange
+  let noHttp: HttpPostFn = nil
+  let tools = connectAll(ready, mcpScrubbedEnv(ready[0].env), home,
+    30.0, factory, noHttp, nowUnix).tools
+  for t in tools:
+    if t.name == "engram_mem_search":
+      result.add(t)
+
 proc buildRegistry*(db: DbConn, home: string, settings: Settings,
     searchFetch: SearchFetchFn, ghRun: GhRunner, pi: PiSeams,
     apple: AppleSeams, facts: FactStore, episodes: EpisodeStore,

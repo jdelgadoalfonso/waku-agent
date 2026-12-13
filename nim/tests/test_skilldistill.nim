@@ -238,6 +238,26 @@ suite "skill distillation consensus -> manifest (S10)":
     assert "\"secret-value-b\"" notin $manifest
     discard validateSkillGraph(manifest)
 
+  test "llm > tool:engram_mem_search > llm translates (S19)":
+    # S19: the filtered MCP search tool joins the catalog, so a
+    # recorded memory-search signature translates through the same
+    # route. Varying free-text queries template from the previous
+    # outKey (S17: spaces never literalize) and neither value may
+    # appear in the manifest.
+    let runA = @[llmEv(), toolEvA("engram_mem_search", %*{"query": "secret query alpha"}), llmEv()]
+    let runB = @[llmEv(), toolEvA("engram_mem_search", %*{"query": "secret query beta"}), llmEv()]
+    let c = clusterOf("recall", @[runA, runB])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("tool").getStr() == "engram_mem_search"
+    assert nodes[1].jget("args") == %*{"query": "{{out1}}"}
+    assert nodes[1].jget("needs") == %*["tool"]
+    assert "secret query alpha" notin $manifest
+    assert "secret query beta" notin $manifest
+    discard validateSkillGraph(manifest)
+
   test "llm > tool:self_inventory (no args) > llm translates (S16, recorded shape)":
     # The shape stage B recorded live: self_inventory called with
     # no args, so argKeys is empty. The tool node must still

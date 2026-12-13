@@ -382,18 +382,25 @@ proc expectsReply*(line: string): bool =
   except JsonParsingError:
     result = true
 
-proc startStdioExchange*(command: string, args: seq[string],
-                         env: Table[string, string]): ExchangeFn =
-  ## Live stdio transport: launch the server and trade newline-delimited
-  ## JSON-RPC lines with it. Real subprocess — never called in tests
-  ## (they inject `ExchangeFn` fakes with recorded responses).
-  var merged = initTable[string, string]()
+proc mcpScrubbedEnv*(specEnv: Table[string, string]):
+    Table[string, string] =
+  ## S19: the environment a filtered worker spawn may see — PATH
+  ## and HOME from the parent (binary lookup and the server's own
+  ## home-relative state), overlaid with the spec's declared env.
+  ## Every other parent variable (provider keys, tokens) stays
+  ## out: the spec's own `env` table is server configuration the
+  ## user wrote for this server, the parent env is not.
+  result = initTable[string, string]()
   for k, v in envPairs():
-    merged[k] = v
-  for k, v in env:
-    merged[k] = v
+    if k == "PATH" or k == "HOME":
+      result[k] = v
+  for k, v in specEnv:
+    result[k] = v
+
+proc spawnStdioExchange(command: string, args: seq[string],
+                        fullEnv: Table[string, string]): ExchangeFn =
   var stab = newStringTable()
-  for k, v in merged:
+  for k, v in fullEnv:
     stab[k] = v
   let child = startProcess(command, args = args, env = stab,
     options = {poUsePath, poStdErrToStdOut})
@@ -403,6 +410,28 @@ proc startStdioExchange*(command: string, args: seq[string],
     if not expectsReply(requestLine):
       return ""
     return child.outputStream.readLine() & "\n"
+
+proc startStdioExchange*(command: string, args: seq[string],
+                         env: Table[string, string]): ExchangeFn =
+  ## Live stdio transport: launch the server and trade newline-delimited
+  ## JSON-RPC lines with it. Real subprocess — never called in tests
+  ## (they inject `ExchangeFn` fakes with recorded responses). The
+  ## child inherits the full parent env overlaid with `env` — the
+  ## loop's own long-lived servers, connected by the user.
+  var merged = initTable[string, string]()
+  for k, v in envPairs():
+    merged[k] = v
+  for k, v in env:
+    merged[k] = v
+  spawnStdioExchange(command, args, merged)
+
+proc startStdioExchangeScrubbed*(command: string, args: seq[string],
+                                env: Table[string, string]): ExchangeFn =
+  ## S19: like `startStdioExchange` but the child sees exactly
+  ## `env` — the caller passes `mcpScrubbedEnv(spec.env)`. Used by
+  ## the filtered worker spawn so a compiled skill's memory search
+  ## never runs beside the parent's secrets.
+  spawnStdioExchange(command, args, env)
 
 ## Phase 6b — streamable HTTP + bridge + `waku mcp` CLI helpers.
 ##
@@ -467,6 +496,13 @@ type
     ## live seams. The triple mirrors `oauthSignIn`: `timedOut` keeps
     ## the CLI's special-case message honest. Defined here (next to
     ## the other seams) because `mcpLogin` below takes one.
+
+proc liveScrubbedStdioFactory*(): StdioFactory =
+  ## S19: the filtered worker spawner — a scrubbed-env exchange per
+  ## spec (`mcpScrubbedEnv`), for `engramSearchTools` only.
+  result = proc(spec: McpServerSpec): ExchangeFn {.closure.} =
+    startStdioExchangeScrubbed(spec.command, spec.args,
+      mcpScrubbedEnv(spec.env))
 
 proc sanitizeServerName*(name: string): string =
   ## Port of `_sanitise` in `mcp_oauth.py`: a user-supplied server name

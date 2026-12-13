@@ -157,9 +157,11 @@ proc pluginRunHeadless*(home, pluginName, message, model,
   ## settings; the default false is the safe gate for callers that
   ## load none). S16: `settings`/`mcpTools`/`bundled` ride through
   ## to that same binding for `self_inventory` — the caller's
-  ## loaded settings and bundled dirs, and a parent-side MCP-
-  ## presence list (never connected here); the defaults are the
-  ## safe gates for callers that load none. The per-node `allowed`
+  ## loaded settings and bundled dirs, and the caller's MCP list
+  ## (parent-side presence, plus S19's filtered callable
+  ## `engram_mem_search` when supplied — connected by the caller,
+  ## never here); the defaults are the safe gates for callers
+  ## that load none. The per-node `allowed`
   ## check in hostfns still refuses a call the node did not declare,
   ## and the subset —
   ## never the parent's full registry — is what an eligible call
@@ -263,8 +265,8 @@ proc pluginTaskRunner*(home, pluginName, taskLine, model,
   ## bounded to search/fetch with the live adapters). S16:
   ## `settings`/`mcpTools`/`bundled` ride through the same way for
   ## the `self_inventory` binding — `runWorkerCmd` passes its
-  ## loaded settings, its bundled dirs, and an explicit empty
-  ## presence list (a worker connects no MCP server; see there).
+  ## loaded settings, its bundled dirs, and the one filtered
+  ## `engramSearchTools` spawn (S19, scrubbed env; see there).
   let line = taskLine
   result = proc(): JsonNode {.closure.} =
     let task = parseJson(line.strip())

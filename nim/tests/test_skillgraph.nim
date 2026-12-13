@@ -12,6 +12,7 @@ import std/tables
 import std/unittest
 
 import ../src/graph/skillgraph
+import ../src/tools
 import ../src/workertools
 
 proc validGraph(): JsonNode =
@@ -802,6 +803,8 @@ suite "tool nodes (S9)":
     discard validateSkillGraph(toolGraph("gmail_read"))
     # S16: self_inventory joins the catalog under the same rules.
     discard validateSkillGraph(toolGraph("self_inventory"))
+    # S19: engram_mem_search joins under the same rules.
+    discard validateSkillGraph(toolGraph("engram_mem_search"))
 
   test "a tool outside the worker catalog is refused by name":
     try:
@@ -912,7 +915,10 @@ suite "S13a next edges (multi-step branches) cont":
     # Drift pin: skillToolNames must stay exactly the names
     # buildWorkerTools can bind (gmail enabled, so the read pair is in).
     # S16: self_inventory is in both; run_graph/list_events in neither.
-    let reg = buildWorkerTools(getTempDir(), true)
+    # S19: engram_mem_search is conditional on a filtered connection,
+    # so the registry side binds it from a supplied search tool.
+    let reg = buildWorkerTools(getTempDir(), true,
+    mcpTools = @[Tool(name: "engram_mem_search", description: "fake")])
     var names: seq[string] = @[]
     for t in reg.tools:
       names.add(t.name)
@@ -920,6 +926,7 @@ suite "S13a next edges (multi-step branches) cont":
     var catalog = skillToolNames
     catalog.sort()
     check "self_inventory" in catalog
+    check "engram_mem_search" in catalog
     check "run_graph" notin catalog
     check "list_events" notin catalog
     check catalog == names
