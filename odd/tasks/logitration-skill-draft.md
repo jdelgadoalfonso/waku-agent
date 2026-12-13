@@ -303,6 +303,29 @@ through `pluginRunHeadless`/`pluginTaskRunner`/
 `briefWorkerState` like the gmail pair; existing callers keep
 working via defaults. `run_graph` stays excluded per L18.
 
+S21: `github_read` joins the worker/skill subset, gated on
+`settings.ghTool` exactly as the loop gates it (user:
+"adelante" after the S20 close-out inventory). The tool is
+the existing `makeGithubTool` factory — `gh` CLI allowlist
+(issue/pr list/view/diff verbs only, numbers required where
+the allowlist demands, `owner/name` repo validated, output
+truncated), the same `GhRunner` seam and live adapter the
+loop binds, and `settings.ghRepo` as the default repo.
+Admission is conditional: `buildWorkerTools` registers it iff
+the caller passes `ghEnabled` (the loaded `settings.ghTool`,
+threaded through `pluginRunHeadless`/`pluginTaskRunner`, the
+brief binding and the approve rehearsal — plus the
+`headlessSkillRun` settings snapshot, which also starts
+passing `settings.gmail`/`settings.ghTool` so the in-process
+path binds the same subset the rehearsal and subprocess name,
+closing the pre-S21 gmail asymmetry there). No credential is
+threaded or read by waku code: `gh` keeps its own auth
+(config under HOME, inherited by the subprocess as today).
+Catalog and distillation admit the name by the shared check
+when the gate is on; with the gate off the tool is absent and
+a manifest naming it rehearses/fails honestly, exactly like
+the gmail pair. `run_graph` stays excluded per L18.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -332,6 +355,7 @@ T18b: S18 consumption — triage classify node + retrieval gate consume the cach
 T19: S18 decision prompt/cap iteration — standalone decision prompt (own JSON schema, shared routeLegendFor), reasoning off, cap 1200 (`decisionMaxTokens`) in `memory_live.nim`/`triage.nim`, pins in `test_memory_live.nim` — route: parent inline — commit: 3596c4a
 T20: S19 `engram_mem_search` into worker/skill subset — scrubbed filtered spawn (`mcp.nim`, `registry.nim` `engramSearchTools`), name-allowlist registration (`workertools.nim`), catalog (`skillgraph.nim`), subprocess threading (`waku.nim` plugin+brief), pins in `test_mcp.nim`/`test_registry.nim`/`test_skillgraph.nim`/`test_skilldistill.nim` (+ execution pin where the fake-registry pattern fits) — route: parent inline — commit: 8ca80ac
 T21: S20 `list_events` into worker/skill subset via ICS — shared factory + ICS local source (`calendar.nim`), registry/catalog (`workertools.nim`, `skillgraph.nim`), seam threading (`worker_plugin.nim`, `waku.nim` brief), pins in `test_calendar.nim`/`test_registry.nim`/`test_skillgraph.nim`/`test_skilldistill.nim` + boundary-pin updates (refusal examples move to `run_graph`) — route: parent inline — commit: 56e8c12
+T22: S21 `github_read` into worker/skill subset — gate+runner threading (`workertools.nim`, `worker_plugin.nim`, `waku.nim` brief/subprocess, `dashboard.nim` rehearsal + `DashboardDeps.ghRun` seam, `memory_live.nim` headless snapshot), catalog (`skillgraph.nim`), pins in `test_registry.nim`/`test_skillgraph.nim`/`test_skilldistill.nim`/`test_dashboard.nim` — route: parent inline — commit: 6d9aada
 
 ## Log
 
@@ -376,4 +400,6 @@ L38: One more live sample (2026-12-13): the variant question repeated post-T19 a
 L39: User: "vamos a tirar por engram_mem_search" — seam decided by ask_user_choice: hybrid (in-process paths reuse the loop's connected filtered tool; the worker subprocess spawns one filtered `engram`/`mem_search` connection at startup) with a scrubbed child env (PATH+HOME plus the spec's own env). Scoped as S19/T20; no `list_events`, no other MCP tool, `run_graph` still excluded per L18.
 L41: User: "vamos ahora con otra herramienta" — the remaining loop-only read is `list_events`. Seam decided by ask_user_question after a live spike proved db_connector has no URI read-only open: ICS read in the worker (home-based factory variant, Google merge kept identical) over sqlite-query_only and parent-bound in-process-only. Scoped as S20/T21.
 L42: T21 committed 56e8c12 (S20). One shared `makeListEventsToolWith` factory (single Tool literal): the loop binds the db local source as today, `buildWorkerTools` binds `makeListEventsToolFromHome` — `icsLocalEvents` parses `home/calendar.ics` with `localEvents`' exact window/order/limit/framing and the Google half (token gate, fetch/clock seams threaded with live defaults through worker_plugin/brief) composes identically, Checked-line honesty preserved. No DbConn on the worker path (single-writer intact); catalog + distillation admit `list_events`, refusal examples moved to `run_graph` (still excluded per L18), dashboard fallthrough fixture swapped likewise. RED first in five suites, then GREEN core + neighbors; full `make nim-test` EXIT=0, 2547 OK. Independent verification (Risk item 2) PASS V1-V8, no blockers (minors: date-only/non-canonical ICS window edge, foreign-ICS framing degradation, unpinned ICS limit clamp — the clamp/finish-only pins added parent-side and re-run green; redundant-import warnings cosmetic). RDD assess medium/under_budget, reviewDue=false. All read-only loop-only tools now admitted (`self_inventory` S16, `engram_mem_search` S19, `list_events` S20); `run_graph` remains excluded per L18. Live falsification pending: rebuild + dashboard, a skill whose graph calls `list_events` distilled/rehearsed/installed answering in worker mode.
+L43: User: "adelante" — go ahead with the next read-only candidate from the S20 inventory: `github_read` (gh allowlist factory exists; needs ghEnabled/ghRepo/runner threading like the gmail pair). Scoped as S21/T22.
+L44: T22 committed 6d9aada (S21). `github_read` binds in the subset iff `ghEnabled` — the exact loop factory (`makeGithubTool(ghRun, ghRepo)`, allowlist verbs refused factory-side, `--repo` default from settings) threaded through subprocess plugin+brief, approve rehearsal (new `DashboardDeps.ghRun` seam, nil resolves live; gate+repo derived from box settings only) and the `headlessSkillRun` snapshot, which now also passes `settings.gmail` so the in-process path binds the same subset as rehearsal/subprocess (pre-S21 asymmetry closed). No credential threaded — `gh` keeps its own auth. Catalog/drift and distillation admit the name; "pr list" templates under S17 (space), pinned honestly. RED first (compile + assert), then GREEN core+neighbors; full `make nim-test` EXIT=0, 2551 OK. Independent verification (Risk item 2) PASS V1-V8, no blockers (minors: nil-runner guard is seam-level not factory-level — all live paths guarded/defaulted; gh child env inheritance is status-quo-identical to the loop, bounded by the same ghTool opt-in). RDD assess medium/under_budget, reviewDue=false. Live falsification pending: rebuild + dashboard, a skill whose graph calls `github_read` with WAKU_GH_TOOL on rehearsed/installed answering in worker mode.
 L40: T20 committed 8ca80ac (S19). `engramSearchTools` spawns only the stdio `engram` spec through the scrubbed-env factory (`mcpScrubbedEnv`: parent PATH/HOME + spec env, no merge on that path) and keeps only `mem_search`; `buildWorkerTools` registers a supplied `mcpTools` entry iff its name is exactly `engram_mem_search` (near-miss and write tools pinned refused); `runWorkerCmd` supplies the filtered spawn for plugin and brief, in-process paths reuse the loop's filtered tool unchanged; catalog + distillation admit by the shared check. RED first in all four owning suites, then GREEN (skillgraph/registry/mcp/skilldistill + neighbors); full `make nim-test` EXIT=0, 2542 OK. Independent verification (Risk item 2) PASS V1-V8 with minors (stale header wording and two pin gaps fixed parent-side, targeted re-runs green; eager-once spawn on a dying task line noted, waste only). RDD assess medium/under_budget, reviewDue=false. Remaining loop-only read: `list_events` only (`run_graph` excluded per L18). Live falsification pending: rebuild + dashboard, a skill whose graph calls `engram_mem_search` distilled/rehearsed/installed and answering in worker mode.
