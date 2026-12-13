@@ -203,6 +203,42 @@ never literalized. This makes recorded constant args (the
 stage-B `section="all"` shape) reproduce instead of templating
 the previous llm's prose into an enum parameter.
 
+S18: Unified per-turn decision seam (route + skill + retrieve).
+One small-model call per wired turn, computed in `respond`
+before the graph runs and shared by every consumer through a
+per-turn cached decision (the seams today compute independently
+3-4x per turn). Input: the user message, the triage route cards
+(the `when_to_use` cards classify already injects), and every
+distributable skill's name+description. Output JSON
+`{route, skill, retrieve}`: route is one of the offered route
+labels, skill is one skill name or null, retrieve is bool.
+Resolution is per-field fail-open to today's behavior: an
+invalid/missing route takes the current triage fallback, an
+invalid skill name takes the deterministic token scorer
+(top-2 semantics retained only on this fallback path), an
+invalid retrieve takes today's gate call. When a field resolves
+from the decision, its consumer makes NO llm call of its own:
+the triage classify node reads the recorded route from state,
+the retrieval gate is skipped or taken per `retrieve`, prompt
+loading injects the chosen skill's body only (null => no skill
+bodies, as a no-match today), `skillTurn` routes to the chosen
+skill iff installed, and research detection reads the chosen
+skill. The resolved decision `{route, skill, retrieve, source}`
+is recorded on `turn_start` beside the existing stamps; stamps
+keep today's `name@bodyhash` format (derived from the decision),
+so distillation harvest is unchanged. Observability prefers
+recorded stamps/decision over recomputing from `user_message`,
+falling back to today's deterministic recompute for historic
+turns. One metered `decision` ledger call, only when wired
+with a small model; unwired agents stay byte-identical to
+today. Pins are seam-level with scripted clients (valid,
+no-JSON, per-field fallbacks, recorded shape, observability
+preference); live selection quality is falsification-measured,
+not pinned. A hosted classifier provider (e.g. Clef-2 via
+Jev/SystemOne) may later sit behind this same seam; no such
+dependency is added here — a 35B/BF16/CUDA/Python model cannot
+embed in the local-first Nim binary.
+
 S7: Existing contracts hold: approve still compiles exactly the JSON
 the human submitted (strict tasks equality stays as an assert,
 order-insensitive set compare), propose still never compiles, and all
@@ -227,6 +263,8 @@ T14: S14 draft-source label — status message in `proposeSkillGraph` (`data/sta
 T13: S13b router induction — `ExecutionRecord.message` + harvest capture, token guards + `routerManifestFor` + precedence in `distilledManifestFor` (`skilldistill.nim`), pins in `test_skilldistill.nim` + `test_dashboard.nim` — route: parent inline — commit: 3628797
 T16: S16 `self_inventory` into worker/skill subset — catalog (`skillgraph.nim`), registry + threading (`workertools.nim`, `waku.nim`, `worker_plugin.nim`), rehearsal threading (`dashboard.nim`), pins in `test_skillgraph.nim`/`test_registry.nim`/`test_skilldistill.nim`/`test_skillgen.nim` — route: worker — commit: 6be51db
 T17: S17 constant-arg literalization — capture + intersection + emission in `skilldistill.nim`, pins in `test_skilldistill.nim` (recorded shape literalizes, varying/long/spacey template, scalar literal, signature unchanged) — route: worker — commit: 4e1a88e
+T18a: S18 decision core — prompt/parse/per-field fallback, per-turn cache, recorded decision+stamps in `respond`/`memory_live`/`session` seams, scripted-client pins — route: worker
+T18b: S18 consumption — triage classify node + retrieval gate consume the cached decision (no own llm calls when present), observability prefers recorded stamps, pins — route: worker
 
 ## Log
 
@@ -260,3 +298,5 @@ L27: User approved the closed-shape predicate (ask_user_choice, 2026-12-13): str
 L28: T17 committed 4e1a88e (S17). Harvest captures only closed-shape candidates (strings 1..32 over [A-Za-z0-9_.-], number/bool scalars); a key literalizes iff identical in every clustered execution (exact fold and aligned greedy-embedding fold share the intersection), otherwise templates as S10; signatures remain keys-only and `inKeys` always declares the source key. Independent verification (Risk item 2) PASS with no blockers (predicate exactness, unanimity traced on both paths, rescoped pins honest, router flow, degenerate refusal). Full `make nim-test` EXIT=0, 2510 OK / 0 FAILED; RDD assess medium/under_budget reviewDue=false. Dashboard distill pin rescoped parent-side (varying `secret-t1`/`secret-t2` per turn). Live stage C2 pending: rebuild + repropose `self-knowledge` (expect literal `section`) + approve rehearsal with full inventory.
 L29: Live falsification stage C2 PASS (2026-12-13, binary at 4e1a88e): repropose served the distilled manifest instantly with the literal `args {section:"all"}` on `tool_self_inventory_2`; Approve rehearsed the full graph (llm1 -> real inventory -> llm3) and installed `.waku/plugins/self-knowledge.so` (367888 bytes + marker, compiled: true). The next chat inventory question was answered by the installed plugin itself: trace carries `skill self-knowledge mode=worker reason=""` plus cost `kind=skill:self-knowledge in=1011 out=1313` — the in-process `headlessSkillRun` path (V7 threading) exercised live, tokens booked to the skill ledger line. Loop-only shortcut answers from session context, seen in stage B, no longer apply to this skill: matched turns route to the compiled graph. Falsification chain complete: stage A (llm-only distillation + install), stage B (loop-only refusal + honest fallthrough), stage C (S16 tool node served, S6 refusal on empty inventory), stage C2 (S17 literal arg, rehearsal + install + live worker-mode answer). Remaining welcomed items unchanged: `list_events` (DbConn-free seam) and `engram_mem_search` (MCP worker seam) as future slices; `run_graph` excluded per L18.
 L30: Live second sample (2026-12-13): the variant question «¿Qué grafos tienes disponibles?» was answered by the LOOP, not the installed plugin (trace: no `skills` stamp, no `skill`/`cost` events; the loop called `self_inventory` with `section="graphs"` itself and answered from the 26-graph inventory). Cause: the variant shares only 1 scorer token with the `self-knowledge` description (`grafos`; `disponibles` != `dispones`), below the >=2 match threshold, so `skillTurn`'s chosen set is empty and the text path answers — the same threshold falsified live in stage A (`hello`). Full-match prompts still route to the plugin (stage C2). The matcher remains exact-token; stemming is a known future limitation, out of scope here.
+L31: Live second plugin sample (2026-12-13): the full-match question «¿Qué herramientas tienes disponibles? ¿Qué skills y grafos dispones?» in a fresh session WAS answered by the installed plugin (trace: stamp `self-knowledge@08B54439CBBD906D`, `skill mode=worker reason=""`, cost `kind=skill:self-knowledge in=1011 out=2054`; the waterfall's `full_agent` duration is the triage frame node hosting the seam, plugin tokens book via the cost event, not loop tool rows). Contrast pair complete: full-match prompts route to the compiled graph (two samples), 1-token variants fall to the loop (L30) or no-load (stage A). The selection quality problem is the exact-token scorer, and replacing/refining it is the next scoped slice.
+L32: User chose the unified-decision direction over stemming/trigram (ask_user_choice) after evaluating Cloudflare Clef-2 (multimodal decision model on Qwen4-35B-A3B BF16, Apache-2.0, one-pass choice probabilities over typed questions — the right interface, the wrong body: ~70GB CUDA/Python cannot embed in the local-first Nim binary, and the hosted Jev/SystemOne API contradicts the local-first default; tracked only as a future optional provider behind the same seam). Approved design: one smallModel decision per turn (route+skill+retrieve), shared via per-turn cache, recorded on `turn_start`, per-field deterministic fallback. Scoped as S18/T18a/T18b; implementation pending go-ahead. Stemming remains a possible later refinement of the fallback scorer, not this slice.
