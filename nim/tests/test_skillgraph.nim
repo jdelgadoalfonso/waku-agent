@@ -812,6 +812,8 @@ suite "tool nodes (S9)":
     discard validateSkillGraph(toolGraph("github_read"))
     # S22: gitlab_read joins, gated at runtime on settings.
     discard validateSkillGraph(toolGraph("gitlab_read"))
+    # S23: browse_navigate joins GET-only, gated on experimental.
+    discard validateSkillGraph(toolGraph("browse_navigate"))
 
   test "a tool outside the worker catalog is refused by name":
     try:
@@ -926,7 +928,8 @@ suite "S13a next edges (multi-step branches) cont":
     # so the registry side binds it from a supplied search tool.
     let reg = buildWorkerTools(getTempDir(), true,
     mcpTools = @[Tool(name: "engram_mem_search", description: "fake")],
-    ghEnabled = true, settings = Settings(gitlabTool: true))
+    ghEnabled = true, settings = Settings(gitlabTool: true,
+      experimental: true))
     var names: seq[string] = @[]
     for t in reg.tools:
       names.add(t.name)

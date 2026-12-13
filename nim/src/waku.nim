@@ -870,7 +870,8 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
     ghEnabled: bool = false,
     ghRun: GhRunner = liveGhRun,
     ghRepo: string = "",
-    gitlabGet: GitlabGetFn = liveGitlabGet): JsonNode =
+    gitlabGet: GitlabGetFn = liveGitlabGet,
+    browseFetch: BrowseFetchFn = liveBrowseFetch): JsonNode =
   ## One brief worker turn as state (T3): the loop run of
   ## `runBriefHeadless` (`brief.nim`) under a collecting observer, so
   ## the loop's own llm usage sums into `state["usage"]` — only when
@@ -920,7 +921,7 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
     mcpTools = mcpTools, bundled = bundledSkillDirs(),
     googleFetch = googleFetch, googleNow = googleNow,
     ghEnabled = ghEnabled, ghRun = ghRun, ghRepo = ghRepo,
-    gitlabGet = gitlabGet)
+    gitlabGet = gitlabGet, browseFetch = browseFetch)
   var totalIn, totalOut = 0
   var sawLlm = false
   var toolEvents: seq[JsonNode] = @[]

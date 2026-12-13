@@ -369,6 +369,9 @@ type
     gitlabGet*: GitlabGetFn
       ## S22 rehearsal GitLab seam, same pattern: nil resolves
       ## the live GET at rehearsal time.
+    browseFetch*: BrowseFetchFn
+      ## S23 rehearsal browse seam, same pattern: nil resolves
+      ## the live single-hop fetch at rehearsal time.
     memoryRunFn*: MemoryRunFn
     judgmentRaceFn*: JudgmentRaceFn
     hostedListFn*: HostedListFn
@@ -2458,6 +2461,8 @@ proc rehearseInstalledSkill(d: DashboardDeps, name: string):
     let ghRepo = if d.box.isNil: "" else: d.box.settings.ghRepo
     let ghRunner = if d.ghRun.isNil: liveGhRun else: d.ghRun
     let glGet = if d.gitlabGet.isNil: liveGitlabGet else: d.gitlabGet
+    let brFetch = if d.browseFetch.isNil: liveBrowseFetch
+                  else: d.browseFetch
     let invSettings = if d.box.isNil: Settings() else: d.box.settings
     let mcpPresence = if d.box.isNil: @[]
       else: d.box.waku.tools.tools.filterIt(it.name == "engram_mem_search")
@@ -2465,7 +2470,7 @@ proc rehearseInstalledSkill(d: DashboardDeps, name: string):
       client, gmailEnabled = gmailOn, settings = invSettings,
       mcpTools = mcpPresence, bundled = bundledSkillDirs(),
       ghEnabled = ghOn, ghRun = ghRunner, ghRepo = ghRepo,
-      gitlabGet = glGet)
+      gitlabGet = glGet, browseFetch = brFetch)
     if state.jget("reply").getStr().strip().len == 0:
       return (true, "the rehearsal run answered nothing")
   except CatchableError as exc:

@@ -58,7 +58,7 @@ const
 
   skillToolNames* = @["search_web", "fetch_url", "gmail_search",
     "gmail_read", "self_inventory", "engram_mem_search", "list_events",
-    "github_read", "gitlab_read"]
+    "github_read", "gitlab_read", "browse_navigate"]
   ## S9+S16+S19: the read-only worker subset catalog — exactly the
   ## tool names `buildWorkerTools` (`workertools.nim`) can bind in
   ## a worker scope: web search/fetch, `self_inventory` and
@@ -68,7 +68,9 @@ const
   ## supplied (in-process reuse or the subprocess's one scrubbed
   ## spawn), `github_read` when `ghEnabled` (S21, the caller's
   ## `settings.ghTool`) and `gitlab_read` when the settings
-  ## snapshot enables GitLab (S22). A drift pin in
+  ## snapshot enables GitLab (S22) and `browse_navigate` when
+  ## it sets `experimental` (S23, GET-only variant). A drift
+  ## pin in
   ## `test_skillgraph` keeps the two lists equal; the runtime subset
   ## remains the real boundary, this list is the compile-time mirror
   ## so a manifest naming a still-loop-only tool (`list_events`,

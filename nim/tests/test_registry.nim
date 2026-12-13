@@ -20,6 +20,7 @@ import ../src/experimental
 import ../src/github
 import ../src/gitlab
 import ../src/mcp
+import ../src/search
 import ../src/registry
 import ../src/tools
 import ../src/workertools
@@ -373,6 +374,31 @@ suite "buildRegistry":
           "Waku's GitLab tool is read-only")
     removeDir(home)
 
+  test "worker browse_navigate is GET-only under settings.experimental (S23)":
+    let home = freshHome("waku-reg-worker-browse")
+    var seenMeth = ""
+    let stubBrowse: BrowseFetchFn =
+      proc(url, meth, body, agent, cookie: string): tuple[ok: bool,
+          text: string, setCookies: seq[string], status: int,
+          location: string] {.closure.} =
+        seenMeth = meth
+        (true, "<html><body>hello browse</body></html>", @[], 200, "")
+    let off = buildWorkerTools(home, false, stubFetch, bundled = @[])
+    assert "browse_navigate" notin toolNames(off)
+    var exp = baseSettings(home)
+    exp.experimental = true
+    let on = buildWorkerTools(home, false, stubFetch, settings = exp,
+      browseFetch = stubBrowse, bundled = @[])
+    assert "browse_navigate" in toolNames(on)
+    let text = on.execute("browse_navigate", %*{"url": "https://example.com/x"})
+    assert "hello browse" in text, text
+    assert seenMeth == "GET"
+    assert on.execute("browse_navigate",
+      %*{"url": "https://example.com/x", "method": "POST",
+        "body": "a=1"}).startsWith("refused:")
+    assert not dirExists(home / "browse_sessions")
+    removeDir(home)
+
   test "worker subset is disjoint from every write-capable tool":
     let home = freshHome("waku-reg-worker-disjoint")
     # S16: self_inventory leaves this list — it is read-only and
@@ -381,7 +407,7 @@ suite "buildRegistry":
     # home ICS and holds no DbConn (see workertools.nim).
     let writeCapable = @["create_event", "save_note",
       "send_message", "manage_memory", "update_soul", "create_skill",
-      "run_graph", "browse_navigate", "run_command",
+      "run_graph", "run_command",
       "schedule_task", "gmail_send", "gitlab_write",
       "delete_event", "update_event", "memory_remember", "memory_forget"]
     for enabled in [false, true]:

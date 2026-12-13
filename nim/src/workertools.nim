@@ -55,6 +55,13 @@
 ##   The token lives only in this process's settings snapshot —
 ##   never serialized into a plugin.
 ##
+## - `browse_navigate` (S23), only when the supplied `settings`
+##   has `experimental` set (loop parity): the same factory in
+##   its GET-only worker variant — no forms, no POST, sessions
+##   never persisted. The live single-hop fetch is the default
+##   so the DNS SSRF guard runs; a recording seam rides the
+##   `browseFetch` parameter in tests.
+##
 ## The tool implementations are the exact factories `buildRegistry`
 ## registers (`makeSearchTool`, `makeFetchTool`, `makeGmailTools`
 ## in `search.nim`/`gmail.nim`): this module composes them, it
@@ -89,7 +96,8 @@ proc buildWorkerTools*(home: string, gmailEnabled: bool,
     ghEnabled: bool = false,
     ghRun: GhRunner = liveGhRun,
     ghRepo: string = "",
-    gitlabGet: GitlabGetFn = liveGitlabGet): ToolRegistry =
+    gitlabGet: GitlabGetFn = liveGitlabGet,
+    browseFetch: BrowseFetchFn = liveBrowseFetch): ToolRegistry =
   ## The worker subset, in registration order: search, fetch, then
   ## the gmail pair when enabled, then `self_inventory` (S16),
   ## then `list_events` (S20, the ICS home variant).
@@ -127,6 +135,9 @@ proc buildWorkerTools*(home: string, gmailEnabled: bool,
   if settings.gitlabTool or settings.gitlabToken.strip().len > 0:
     result.register(makeGitlabTool(gitlabGet, settings.gitlabUrl,
       settings.gitlabToken, settings.gitlabProject))
+  if settings.experimental:
+    result.register(makeBrowseNavigateTool(browseFetch, home,
+      getOnly = true))
   result.register(makeSelfInventoryTool(home, settings, mcpTools, bundled))
   result.register(makeListEventsToolFromHome(home, googleFetch, googleNow))
   # S19 allowlist, defense in depth at the registry door: even a

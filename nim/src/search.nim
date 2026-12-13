@@ -690,11 +690,15 @@ proc browseNowUnix*(): int64 =
   toUnix(getTime())
 
 proc browseInSession*(fetch: BrowseFetchFn, home, sessionId, url: string,
-    meth = "GET", body = "", maxLinks = 20, nowUnix: int64 = 0): string =
+    meth = "GET", body = "", maxLinks = 20, nowUnix: int64 = 0,
+    getOnly = false, persist = true): string =
   ## Fase B with a session: per-hop cookies, redirect walk (max 5) with
   ## a literal SSRF check on every hop, history + jar on disk, retention
   ## enforced after every successful visit. Fails closed on bad session
-  ## ids, schemes and SSRF hosts before dialing.
+  ## ids, schemes and SSRF hosts before dialing. S23: `getOnly` refuses
+  ## any non-GET method or body before loading/fetching (worker seam);
+  ## `persist=false` skips the save+prune (jar loads read-only, cookies
+  ## fold in-memory within the call) so a worker writes nothing.
   if not validBrowseSessionId(sessionId):
     return "refused: browse_navigate needs a session id of " &
       "[a-z0-9-]{1,64}, got: " &
@@ -703,6 +707,10 @@ proc browseInSession*(fetch: BrowseFetchFn, home, sessionId, url: string,
   if not (first.startsWith("http://") or first.startsWith("https://")):
     return "refused: browse_navigate only reads http:// and https:// " &
       "URLs, got: " & (if first.len > 0: first else: "(empty)")
+  if getOnly and (meth.toUpperAscii().strip() notin ["", "GET"] or
+      body.len > 0):
+    return "refused: browse_navigate in a worker is GET-only " &
+      "(no forms, no POST)"
   let now = if nowUnix != 0: nowUnix else: browseNowUnix()
   let (found, loaded) = loadBrowseSession(home, sessionId)
   var sess = if found: loaded
@@ -753,11 +761,12 @@ proc browseInSession*(fetch: BrowseFetchFn, home, sessionId, url: string,
                 else: "HTTP " & $res.status
       return "could not fetch " & curUrl & " (" & why & ")"
     recordBrowseVisit(sess, curUrl, now)
-    if not saveBrowseSession(home, sess):
-      return renderBrowsePage(curUrl, res.text, maxLinks) &
-        "\n\n(note: session was not saved)"
-    discard pruneBrowseSessions(home, now, browseSessionMaxAgeSec,
-      browseSessionMaxCount)
+    if persist:
+      if not saveBrowseSession(home, sess):
+        return renderBrowsePage(curUrl, res.text, maxLinks) &
+          "\n\n(note: session was not saved)"
+      discard pruneBrowseSessions(home, now, browseSessionMaxAgeSec,
+        browseSessionMaxCount)
     return renderBrowsePage(curUrl, res.text, maxLinks)
 
 proc makeFetchTool*(fetch: SearchFetchFn): Tool =
@@ -846,24 +855,36 @@ proc liveBrowseFetch*(url, meth, body, agent, cookie: string): tuple[
       discard
     return (false, e.msg, @[], 0, "")
 
-proc makeBrowseNavigateTool*(fetch: BrowseFetchFn, home: string): Tool =
+proc makeBrowseNavigateTool*(fetch: BrowseFetchFn, home: string,
+    getOnly = false): Tool =
   ## Registry wiring for `browse_navigate` (fase B): session links +
   ## basic forms behind `WAKU_EXPERIMENTAL`, SSRF guard on every hop.
+  ## S23: `getOnly` (the worker variant) drops `method`/`body` from
+  ## the schema, refuses them before any fetch, and never persists
+  ## the session; the loop default is byte-identical to before.
+  let props = %*{
+    "url": {"type": "string",
+      "description": "the http(s) page or form target to open"},
+    "session_id": {"type": "string",
+      "description": "browse session id [a-z0-9-] (default default)"}}
+  if not getOnly:
+    props["method"] = %*{"type": "string",
+      "description": "GET (default) or POST for a basic form"}
+    props["body"] = %*{"type": "string",
+      "description": "form body for POST (url-encoded)"}
   Tool(name: "browse_navigate",
-    description: "Navigate the public web with a session: read a page " &
-      "with numbered links, follow one, or submit a basic form. " &
-      "Private/local hosts are refused. Uses session_id in the agent " &
-      "home's browse_sessions dir to keep cookies and history.",
-    inputSchema: %*{"type": "object",
-      "properties": {
-        "url": {"type": "string",
-          "description": "the http(s) page or form target to open"},
-        "session_id": {"type": "string",
-          "description": "browse session id [a-z0-9-] (default default)"},
-        "method": {"type": "string",
-          "description": "GET (default) or POST for a basic form"},
-        "body": {"type": "string",
-          "description": "form body for POST (url-encoded)"}},
+    description: (if getOnly:
+      "Navigate the public web read-only with a session: read a page " &
+        "with numbered links and follow one. GET only in a worker — " &
+        "forms and POST are refused. Private/local hosts are refused. " &
+        "Cookies are read from an existing session under session_id; " &
+        "worker sessions are not saved."
+    else:
+      "Navigate the public web with a session: read a page " &
+        "with numbered links, follow one, or submit a basic form. " &
+        "Private/local hosts are refused. Uses session_id in the agent " &
+        "home's browse_sessions dir to keep cookies and history."),
+    inputSchema: %*{"type": "object", "properties": props,
       "required": ["url"]},
     fn: proc(args: JsonNode): string =
       let sid = strArg(args, "session_id", "default")
@@ -873,5 +894,9 @@ proc makeBrowseNavigateTool*(fetch: BrowseFetchFn, home: string): Tool =
       if meth notin ["GET", "POST"]:
         return "refused: browse_navigate method must be GET or POST, " &
           "got: " & strArg(args, "method", "(empty)")
+      if getOnly and (meth != "GET" or strArg(args, "body").len > 0):
+        return "refused: browse_navigate in a worker is GET-only " &
+          "(no forms, no POST)"
       browseInSession(fetch, home, sid, strArg(args, "url"), meth,
-        strArg(args, "body"), 20, browseNowUnix()))
+        strArg(args, "body"), 20, browseNowUnix(), getOnly = getOnly,
+        persist = not getOnly))

@@ -3049,6 +3049,58 @@ suite "S6 rehearsal at approve":
     assert "!12 Fix it" in seenContent, seenContent
     removeDir(root)
 
+  test "approve rehearsal refuses a browse skill when experimental is off (S23)":
+    let root = skillHome("waku-dash-graphapprove-rehearse-broff")
+    var d = testDeps(root, root / "static")
+    d.rehearsalClient = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      %*{"stop_reason": "end_turn", "usage": {"in": 4, "out": 2},
+          "content": [{"type": "text", "text": "done"}]},
+      stream: nil)
+    let graph = """{"name": "tidy", "abi": 1, "nodes": [
+      {"name": "lookup", "kind": "tool", "tool": "browse_navigate",
+       "args": {"url": "https://example.com/x"}, "inKeys": [],
+       "outKey": "summary", "needs": ["tool"]},
+      {"name": "answer", "kind": "llm", "inKeys": ["message", "summary"],
+       "outKey": "reply", "needs": ["llm"],
+       "prompt": "Summarize {{summary}} about {{message}}"}]}"""
+    let node = parseJson(handlePost(d, "/api/memory",
+      $(%*{"action": "skill_graph_approve", "graph": graph}))[2])
+    assert not node["ok"].getBool()
+    assert "rehearsal" in node["error"].getStr(), node["error"].getStr()
+    assert not fileExists(root / "plugins" / "tidy.so")
+    removeDir(root)
+
+  test "approve installs a browse skill rehearsed GET-only when experimental (S23)":
+    let root = skillHome("waku-dash-graphapprove-rehearse-bron")
+    var d = testDeps(root, root / "static")
+    var settings = Settings()
+    settings.experimental = true
+    d.box = WakuBox(built: true, settings: settings)
+    d.browseFetch = proc(url, meth, body, agent, cookie: string): tuple[ok: bool,
+        text: string, setCookies: seq[string], status: int,
+        location: string] {.closure.} =
+      (true, "<html><body>hello browse</body></html>", @[], 200, "")
+    var seenContent = ""
+    d.rehearsalClient = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      seenContent = req["messages"][0]["content"].getStr("")
+      %*{"stop_reason": "end_turn", "usage": {"in": 4, "out": 2},
+          "content": [{"type": "text", "text": "done"}]},
+      stream: nil)
+    let graph = """{"name": "tidy", "abi": 1, "nodes": [
+      {"name": "lookup", "kind": "tool", "tool": "browse_navigate",
+       "args": {"url": "https://example.com/x"}, "inKeys": [],
+       "outKey": "summary", "needs": ["tool"]},
+      {"name": "answer", "kind": "llm", "inKeys": ["message", "summary"],
+       "outKey": "reply", "needs": ["llm"],
+       "prompt": "Summarize {{summary}} about {{message}}"}]}"""
+    let node = parseJson(handlePost(d, "/api/memory",
+      $(%*{"action": "skill_graph_approve", "graph": graph}))[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert fileExists(root / "plugins" / "tidy.so")
+    assert "hello browse" in seenContent, seenContent
+    assert not dirExists(root / "browse_sessions")
+    removeDir(root)
+
   test "approve installs a self_inventory skill rehearsed through the subset (S16)":
     # Rehearsal binds the same worker subset as the worker path:
     # a self_inventory tool node answers live inventory there, so

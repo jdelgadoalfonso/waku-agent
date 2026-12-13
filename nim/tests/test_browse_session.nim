@@ -1,6 +1,7 @@
 ## `browse_navigate` session store — offline pins, no sockets.
 ## Home is a tmp dir per test; retention uses injected nowUnix.
 
+import std/json
 import std/os
 import std/strutils
 import std/tables
@@ -13,6 +14,49 @@ import ../src/search
 proc tmpHome(): string =
   result = createTempDir("waku-browse-", "")
   createDir(result)
+
+suite "browse_navigate GET-only worker variant (S23)":
+  test "getOnly refuses POST and body before fetching, GET works, nothing persisted":
+    let home = tmpHome()
+    var calls = 0
+    var seenMeth = ""
+    let fetch: BrowseFetchFn =
+      proc(url, meth, body, agent, cookie: string): tuple[ok: bool,
+          text: string, setCookies: seq[string], status: int,
+          location: string] {.closure.} =
+        inc calls
+        seenMeth = meth
+        (true, "<html><body>hello browse</body></html>", @[], 200, "")
+    let tool = makeBrowseNavigateTool(fetch, home, getOnly = true)
+    assert tool.fn(%*{"url": "https://example.com/x", "method": "POST",
+      "body": "a=1"}).startsWith(
+        "refused: browse_navigate in a worker is GET-only")
+    assert calls == 0
+    assert tool.fn(%*{"url": "https://example.com/x",
+      "body": "a=1"}).startsWith("refused:")
+    assert calls == 0
+    let text = tool.fn(%*{"url": "https://example.com/x"})
+    assert "hello browse" in text, text
+    assert calls == 1 and seenMeth == "GET"
+    assert "method" notin tool.inputSchema["properties"]
+    assert "body" notin tool.inputSchema["properties"]
+    assert not dirExists(home / "browse_sessions")
+    removeDir(home)
+
+  test "driver-level getOnly refuses POST directly, without fetching":
+    let home = tmpHome()
+    var called = false
+    let fetch: BrowseFetchFn =
+      proc(url, meth, body, agent, cookie: string): tuple[ok: bool,
+          text: string, setCookies: seq[string], status: int,
+          location: string] {.closure.} =
+        called = true
+        (true, "", @[], 200, "")
+    let text = browseInSession(fetch, home, "s1", "https://example.com/x",
+      "POST", "a=1", 20, 1000, getOnly = true)
+    assert text.startsWith("refused: browse_navigate in a worker is GET-only")
+    assert not called
+    removeDir(home)
 
 suite "browse sessions":
   test "save and load round-trips history and cookies":

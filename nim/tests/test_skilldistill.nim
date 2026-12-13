@@ -307,6 +307,21 @@ suite "skill distillation consensus -> manifest (S10)":
     assert nodes[1].jget("needs") == %*["tool"]
     discard validateSkillGraph(manifest)
 
+  test "llm > tool:browse_navigate > llm translates, url templated (S23)":
+    let runA = @[llmEv(), toolEvA("browse_navigate", %*{"url": "https://secret-a.example/x"}), llmEv()]
+    let runB = @[llmEv(), toolEvA("browse_navigate", %*{"url": "https://secret-b.example/x"}), llmEv()]
+    let c = clusterOf("research", @[runA, runB])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("tool").getStr() == "browse_navigate"
+    assert nodes[1].jget("args") == %*{"url": "{{out1}}"}
+    assert "secret-a" notin $manifest
+    assert "secret-b" notin $manifest
+    assert nodes[1].jget("needs") == %*["tool"]
+    discard validateSkillGraph(manifest)
+
   test "llm > tool:self_inventory (no args) > llm translates (S16, recorded shape)":
     # The shape stage B recorded live: self_inventory called with
     # no args, so argKeys is empty. The tool node must still
