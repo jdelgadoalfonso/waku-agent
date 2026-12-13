@@ -2459,10 +2459,22 @@ proc rehearseInstalledSkill(d: DashboardDeps, name: string):
     # never a default-on; the runner seam defaults live.
     let ghOn = if d.box.isNil: false else: d.box.settings.ghTool
     let ghRepo = if d.box.isNil: "" else: d.box.settings.ghRepo
-    let ghRunner = if d.ghRun.isNil: liveGhRun else: d.ghRun
-    let glGet = if d.gitlabGet.isNil: liveGitlabGet else: d.gitlabGet
-    let brFetch = if d.browseFetch.isNil: liveBrowseFetch
-                  else: d.browseFetch
+    # The live adapters are plain nimcall procs; wrap them in typed
+    # closures so the seam variables unify under every compiler
+    # (nimble build rejects the mixed-convention if-expression).
+    let ghRunner: GhRunner = if d.ghRun.isNil:
+      (proc(argv: seq[string]): tuple[ok: bool, text: string] {.closure.} =
+        liveGhRun(argv)) else: d.ghRun
+    let glGet: GitlabGetFn = if d.gitlabGet.isNil:
+      (proc(url, token: string): tuple[ok: bool, status: int,
+          text: string] {.closure.} = liveGitlabGet(url, token))
+      else: d.gitlabGet
+    let brFetch: BrowseFetchFn = if d.browseFetch.isNil:
+      (proc(url, meth, body, agent, cookie: string): tuple[ok: bool,
+          text: string, setCookies: seq[string], status: int,
+          location: string] {.closure.} =
+        liveBrowseFetch(url, meth, body, agent, cookie))
+      else: d.browseFetch
     let invSettings = if d.box.isNil: Settings() else: d.box.settings
     let mcpPresence = if d.box.isNil: @[]
       else: d.box.waku.tools.tools.filterIt(it.name == "engram_mem_search")
