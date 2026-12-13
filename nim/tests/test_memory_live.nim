@@ -977,6 +977,32 @@ suite "S18 decision core":
       "every distributable skill name+description rides"
     removeDir(home)
 
+  test "decision request is reasoning-free, raised cap, standalone prompt (T19)":
+    # Live falsification (samples 1-3): the wholesale triage prompt
+    # plus a 600 cap shared with reasoning produced no parseable
+    # decision in any sample. The decision call is mechanical
+    # classification: reasoning off, cap raised, own prompt whose
+    # only JSON shape is the decision schema.
+    let home = freshHome("waku-s18-standalone")
+    writeSkill(home, "swim", "plan Saturday swim sessions", "Bring goggles.")
+    enrollAgent(%*{"name": "decagent", "kind": "graph",
+      "when_to_use": "decide greeting turns", "tasks": ["greet"]})
+    let log = ReqLog()
+    let client = countingClient(
+      """{"route": "full", "skill": "swim", "retrieve": true}""", log)
+    discard decideTurn(client, "mini", "plan a swim Saturday",
+      @["quick", "full", "decagent"], home, @[])
+    assert log.reqs.len == 1
+    assert log.reqs[0]["reasoning"] == %*{"enabled": false}
+    assert log.reqs[0]["max_tokens"].getInt() == 1200
+    let prompt = log.reqs[0]["messages"][0]["content"].getStr()
+    assert "\"reason\"" notin prompt,
+      "the triage classify format must not ride along"
+    assert "decagent — decide greeting turns" in prompt
+    assert "swim: plan Saturday swim sessions" in prompt
+    assert "\"retrieve\"" in prompt
+    removeDir(home)
+
   test "no JSON falls back every field":
     let home = freshHome("waku-s18-nojson")
     let log = ReqLog()

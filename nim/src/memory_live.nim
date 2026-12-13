@@ -235,14 +235,13 @@ proc gatedRetrieve*(db: DbConn, facts: FactStore, episodes: EpisodeStore,
 
 proc decisionPrompt*(message: string, offeredRoutes: seq[string],
                      home: string, bundled: seq[string]): string =
-  ## The S18 decision prompt: the triage prompt classify already builds
-  ## (route cards included — `triagePromptFor` injects each roster
-  ## agent's `when_to_use` line and the quick/full guidance, with the
-  ## user message filled in), then every distributable skill's
-  ## name+description, then the decision's own output instruction.
-  ## The doubled braces of the triage template's JSON example are
-  ## unescaped here because this prompt is filled by replacement, not
-  ## by `formatTemplate` (the user's message may hold braces).
+  ## The S18 decision prompt (T19 standalone): one classifier
+  ## instruction whose ONLY output shape is the decision schema.
+  ## It does not reuse triagePromptFor wholesale: that prompt's own
+  ## classify JSON format rode along and won in live decision
+  ## samples, leaving every decision field unresolved. Route
+  ## guidance quotes the same quick/full wording and the same
+  ## agent legend triage injects (routeLegendFor).
   var skillsText = ""
   for info in listDistribSkills(home, bundled):
     var desc = ""
@@ -252,15 +251,26 @@ proc decisionPrompt*(message: string, offeredRoutes: seq[string],
     except IOError:
       desc = ""
     skillsText.add("- " & info.name & ": " & desc & "\n")
-  let base = triagePromptFor(offeredRoutes)
-    .replace("{{", "{").replace("}}", "}").replace("{message}", message)
-  result = base &
-    "\n\nDistributable skills (name: description):\n" &
+  var routesText = "- quick: greetings, thanks, acknowledgements, pure small talk: nothing to do, nothing to look up.\n" &
+    "- full: anything mentioning tasks, schedules, people, notes, memory, identity, or personal preferences, and any chat that needs a tool or a memory to answer. When unsure, choose full.\n"
+  let legend = routeLegendFor(offeredRoutes)
+  if legend.len > 0:
+    routesText.add(legend.strip(leading = true, trailing = false) & "\n")
+  result = "You are Waku's turn classifier. Reply with ONLY one JSON object, no prose before or after it:\n" &
+    "{\"route\": \"<one route label below>\", \"skill\": \"<one skill name below, or null>\", \"retrieve\": true/false}\n\n" &
+    "Routes:\n" & routesText &
+    "\nSkills (name: description):\n" &
     (if skillsText.len > 0: skillsText else: "(none)\n") &
-    "\nFinal answer: reply with ONLY this JSON, nothing else:\n" &
-    "{\"route\": \"<one offered route>\", " &
-    "\"skill\": \"<one skill name above, or null>\", " &
-    "\"retrieve\": true/false}"
+    "\nUser message: " & message &
+    "\n\nReply with ONLY the JSON object now."
+
+
+const decisionMaxTokens* = 1200
+  ## T19: the decision call is mechanical classification with
+  ## reasoning OFF (cf. the S15 router precedent) and this raised
+  ## cap: at 600 shared with reasoning, live samples produced no
+  ## parseable decision (2/2 falsification samples, L34/L35).
+
 
 proc decideTurn*(client: LlmClient, smallModel, message: string,
                  offeredRoutes: seq[string], home: string,
@@ -281,7 +291,8 @@ proc decideTurn*(client: LlmClient, smallModel, message: string,
   if smallModel.len == 0:
     return result  # no small model wired: no call, every field falls back
   try:
-    let req = %*{"model": smallModel, "max_tokens": 600,
+    let req = %*{"model": smallModel, "max_tokens": decisionMaxTokens,
+                 "reasoning": {"enabled": false},
                  "messages": @[%*{"role": "user",
                    "content": decisionPrompt(message, offeredRoutes,
                      home, bundled)}]}

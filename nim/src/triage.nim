@@ -74,17 +74,16 @@ proc agentRoutesIn(allowedRoutes: seq[string]): seq[string] =
         route notin result:
       result.add(route)
 
-proc triagePromptFor*(allowedRoutes: seq[string] = @[]): string =
-  ## The gate's prompt. With no agent route it IS `triagePrompt`, byte
-  ## for byte — the quick/full wording is never rebuilt here. Every
-  ## roster agent route joins the JSON route line and a short legend, so
-  ## a small model that only echoes what it reads can emit that route.
+proc routeLegendFor*(allowedRoutes: seq[string]): string =
+  ## The agent-route legend triage injects (runnable agents, the
+  ## gather/brief boundaries, each agent's when_to_use card), or
+  ## "" when no agent route is offered. Extracted (T19) so the
+  ## S18 decision prompt can quote the same guidance without
+  ## reusing the whole triage prompt (whose own classify JSON
+  ## format rode along and won in live decision samples).
   let agents = agentRoutesIn(allowedRoutes)
   if agents.len == 0:
-    return triagePrompt
-  var routes = "\"quick\" or \"full\""
-  for agent in agents:
-    routes.add(" or \"" & agent & "\"")
+    return ""
   var legend = "\n" & agents.join(", ") & " — runnable agent routes. Hand the\n" &
     "        message to the agent whose job it clearly is: it runs its own\n" &
     "        turn and answers. A memory or identity question is never an\n" &
@@ -116,6 +115,21 @@ proc triagePromptFor*(allowedRoutes: seq[string] = @[]): string =
       let wtu = card.jget("when_to_use").getStr().strip()
       if wtu.len > 0:
         legend.add "        " & agent & " — " & wtu & "\n"
+  result = legend
+
+
+proc triagePromptFor*(allowedRoutes: seq[string] = @[]): string =
+  ## The gate's prompt. With no agent route it IS `triagePrompt`, byte
+  ## for byte — the quick/full wording is never rebuilt here. Every
+  ## roster agent route joins the JSON route line and a short legend, so
+  ## a small model that only echoes what it reads can emit that route.
+  let agents = agentRoutesIn(allowedRoutes)
+  if agents.len == 0:
+    return triagePrompt
+  var routes = "\"quick\" or \"full\""
+  for agent in agents:
+    routes.add(" or \"" & agent & "\"")
+  let legend = routeLegendFor(allowedRoutes)
   result = triagePrompt.replace("\"quick\" or \"full\"", routes)
   result = result.replace("\n\nUser message: {message}",
     "\n" & legend & "\nUser message: {message}")
