@@ -11,6 +11,7 @@ import std/strutils
 import std/tables
 import std/unittest
 
+import ../src/config
 import ../src/graph/skillgraph
 import ../src/tools
 import ../src/workertools
@@ -809,6 +810,8 @@ suite "tool nodes (S9)":
     discard validateSkillGraph(toolGraph("list_events"))
     # S21: github_read joins, gated at runtime on ghEnabled.
     discard validateSkillGraph(toolGraph("github_read"))
+    # S22: gitlab_read joins, gated at runtime on settings.
+    discard validateSkillGraph(toolGraph("gitlab_read"))
 
   test "a tool outside the worker catalog is refused by name":
     try:
@@ -923,7 +926,7 @@ suite "S13a next edges (multi-step branches) cont":
     # so the registry side binds it from a supplied search tool.
     let reg = buildWorkerTools(getTempDir(), true,
     mcpTools = @[Tool(name: "engram_mem_search", description: "fake")],
-    ghEnabled = true)
+    ghEnabled = true, settings = Settings(gitlabTool: true))
     var names: seq[string] = @[]
     for t in reg.tools:
       names.add(t.name)

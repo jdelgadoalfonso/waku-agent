@@ -18,6 +18,7 @@ import ../src/factstore
 import ../src/calendar
 import ../src/experimental
 import ../src/github
+import ../src/gitlab
 import ../src/mcp
 import ../src/registry
 import ../src/tools
@@ -342,6 +343,34 @@ suite "buildRegistry":
     assert on.execute("github_read",
       %*{"command": "pr merge", "number": 7}).startsWith(
         "Waku's GitHub tool is read-only")
+    removeDir(home)
+
+  test "worker gitlab_read binds from the settings gate + seam (S22)":
+    let home = freshHome("waku-reg-worker-gitlab")
+    var seenUrl = ""
+    var seenToken = ""
+    let stubGet: GitlabGetFn =
+      proc(url, token: string): tuple[ok: bool, status: int,
+          text: string] {.closure.} =
+        seenUrl = url
+        seenToken = token
+        (true, 200, """[{"iid": 12, "title": "Fix it", "author": {"username": "amy"}, "updated_at": "2026-10-01T12:00:00.000Z"}]""")
+    let off = buildWorkerTools(home, false, stubFetch, bundled = @[])
+    assert "gitlab_read" notin toolNames(off)
+    var gl = baseSettings(home)
+    gl.gitlabToken = "test-token"
+    gl.gitlabProject = "group/proj"
+    let on = buildWorkerTools(home, false, stubFetch, settings = gl,
+      gitlabGet = stubGet, bundled = @[])
+    assert "gitlab_read" in toolNames(on)
+    let text = on.execute("gitlab_read", %*{"command": "mr list"})
+    assert text == "!12 Fix it — @amy (updated 2026-10-01)", text
+    assert seenUrl == "https://gitlab.com/api/v4/projects/group%2Fproj/merge_requests?state=opened&per_page=10", seenUrl
+    assert seenToken == "test-token"
+    assert on.execute("gitlab_read",
+      %*{"command": "mr merge", "number": 12,
+        "project": "group/proj"}).startsWith(
+          "Waku's GitLab tool is read-only")
     removeDir(home)
 
   test "worker subset is disjoint from every write-capable tool":

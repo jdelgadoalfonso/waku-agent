@@ -2997,6 +2997,58 @@ suite "S6 rehearsal at approve":
     assert "#7 Fix" in seenContent, seenContent
     removeDir(root)
 
+  test "approve rehearsal refuses a gitlab_read skill when GitLab is off (S22)":
+    let root = skillHome("waku-dash-graphapprove-rehearse-gloff")
+    var d = testDeps(root, root / "static")
+    d.rehearsalClient = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      %*{"stop_reason": "end_turn", "usage": {"in": 4, "out": 2},
+          "content": [{"type": "text", "text": "done"}]},
+      stream: nil)
+    let graph = """{"name": "tidy", "abi": 1, "nodes": [
+      {"name": "lookup", "kind": "tool", "tool": "gitlab_read",
+       "args": {"command": "mr list"}, "inKeys": [], "outKey": "summary",
+       "needs": ["tool"]},
+      {"name": "answer", "kind": "llm", "inKeys": ["message", "summary"],
+       "outKey": "reply", "needs": ["llm"],
+       "prompt": "Summarize {{summary}} about {{message}}"}]}"""
+    let node = parseJson(handlePost(d, "/api/memory",
+      $(%*{"action": "skill_graph_approve", "graph": graph}))[2])
+    assert not node["ok"].getBool()
+    assert "rehearsal" in node["error"].getStr(), node["error"].getStr()
+    assert not fileExists(root / "plugins" / "tidy.so")
+    removeDir(root)
+
+  test "approve installs a gitlab_read skill rehearsed when GitLab is on (S22)":
+    let root = skillHome("waku-dash-graphapprove-rehearse-glon")
+    var d = testDeps(root, root / "static")
+    var settings = Settings()
+    settings.gitlabTool = true
+    settings.gitlabToken = "test-token"
+    settings.gitlabProject = "group/proj"
+    d.box = WakuBox(built: true, settings: settings)
+    d.gitlabGet = proc(url, token: string): tuple[ok: bool, status: int,
+        text: string] {.closure.} =
+      (true, 200, """[{"iid": 12, "title": "Fix it", "author": {"username": "amy"}, "updated_at": "2026-10-01T12:00:00.000Z"}]""")
+    var seenContent = ""
+    d.rehearsalClient = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      seenContent = req["messages"][0]["content"].getStr("")
+      %*{"stop_reason": "end_turn", "usage": {"in": 4, "out": 2},
+          "content": [{"type": "text", "text": "done"}]},
+      stream: nil)
+    let graph = """{"name": "tidy", "abi": 1, "nodes": [
+      {"name": "lookup", "kind": "tool", "tool": "gitlab_read",
+       "args": {"command": "mr list"}, "inKeys": [], "outKey": "summary",
+       "needs": ["tool"]},
+      {"name": "answer", "kind": "llm", "inKeys": ["message", "summary"],
+       "outKey": "reply", "needs": ["llm"],
+       "prompt": "Summarize {{summary}} about {{message}}"}]}"""
+    let node = parseJson(handlePost(d, "/api/memory",
+      $(%*{"action": "skill_graph_approve", "graph": graph}))[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert fileExists(root / "plugins" / "tidy.so")
+    assert "!12 Fix it" in seenContent, seenContent
+    removeDir(root)
+
   test "approve installs a self_inventory skill rehearsed through the subset (S16)":
     # Rehearsal binds the same worker subset as the worker path:
     # a self_inventory tool node answers live inventory there, so

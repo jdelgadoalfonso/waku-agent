@@ -57,6 +57,7 @@ import ./experimental
 import ./gather
 import ./gateway
 import ./github
+import ./gitlab
 import ./gmail
 import ./google_auth
 import ./google_calendar
@@ -868,7 +869,8 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
     googleNow: GoogleClockFn = nil,
     ghEnabled: bool = false,
     ghRun: GhRunner = liveGhRun,
-    ghRepo: string = ""): JsonNode =
+    ghRepo: string = "",
+    gitlabGet: GitlabGetFn = liveGitlabGet): JsonNode =
   ## One brief worker turn as state (T3): the loop run of
   ## `runBriefHeadless` (`brief.nim`) under a collecting observer, so
   ## the loop's own llm usage sums into `state["usage"]` — only when
@@ -917,7 +919,8 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
     searchFetch, gmailFetch, gmailNow, settings = w.settings,
     mcpTools = mcpTools, bundled = bundledSkillDirs(),
     googleFetch = googleFetch, googleNow = googleNow,
-    ghEnabled = ghEnabled, ghRun = ghRun, ghRepo = ghRepo)
+    ghEnabled = ghEnabled, ghRun = ghRun, ghRepo = ghRepo,
+    gitlabGet = gitlabGet)
   var totalIn, totalOut = 0
   var sawLlm = false
   var toolEvents: seq[JsonNode] = @[]

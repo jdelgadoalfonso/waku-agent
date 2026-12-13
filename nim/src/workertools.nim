@@ -48,6 +48,13 @@
 ##   verbs only — merge/comment/push are refused by the factory
 ##   itself, never by caller discipline.
 ##
+## - `gitlab_read` (S22), gated exactly as the loop gates it:
+##   registered when the supplied `settings` has `gitlabTool`
+##   set or a token present, bound from those same settings
+##   (url/token/default project) through the `gitlabGet` seam.
+##   The token lives only in this process's settings snapshot —
+##   never serialized into a plugin.
+##
 ## The tool implementations are the exact factories `buildRegistry`
 ## registers (`makeSearchTool`, `makeFetchTool`, `makeGmailTools`
 ## in `search.nim`/`gmail.nim`): this module composes them, it
@@ -56,9 +63,12 @@
 ## can import it without pulling the full registry (and its db)
 ## into the plugin worker, and without an import cycle.
 
+import std/strutils
+
 import ./calendar
 import ./config
 import ./github
+import ./gitlab
 import ./gmail
 import ./google_auth
 import ./google_calendar
@@ -78,7 +88,8 @@ proc buildWorkerTools*(home: string, gmailEnabled: bool,
     googleNow: GoogleClockFn = nil,
     ghEnabled: bool = false,
     ghRun: GhRunner = liveGhRun,
-    ghRepo: string = ""): ToolRegistry =
+    ghRepo: string = "",
+    gitlabGet: GitlabGetFn = liveGitlabGet): ToolRegistry =
   ## The worker subset, in registration order: search, fetch, then
   ## the gmail pair when enabled, then `self_inventory` (S16),
   ## then `list_events` (S20, the ICS home variant).
@@ -113,6 +124,9 @@ proc buildWorkerTools*(home: string, gmailEnabled: bool,
         result.register(t)
   if ghEnabled:
     result.register(makeGithubTool(ghRun, ghRepo))
+  if settings.gitlabTool or settings.gitlabToken.strip().len > 0:
+    result.register(makeGitlabTool(gitlabGet, settings.gitlabUrl,
+      settings.gitlabToken, settings.gitlabProject))
   result.register(makeSelfInventoryTool(home, settings, mcpTools, bundled))
   result.register(makeListEventsToolFromHome(home, googleFetch, googleNow))
   # S19 allowlist, defense in depth at the registry door: even a

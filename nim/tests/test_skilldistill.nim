@@ -294,6 +294,19 @@ suite "skill distillation consensus -> manifest (S10)":
     assert nodes[1].jget("needs") == %*["tool"]
     discard validateSkillGraph(manifest)
 
+  test "llm > tool:gitlab_read > llm translates, command templated (S22)":
+    let run = @[llmEv(), toolEvA("gitlab_read", %*{"command": "mr list"}), llmEv()]
+    let c = clusterOf("review", @[run, run])
+    let (ok, manifest, problems) = consensusToManifest(c)
+    assert ok, $problems
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("tool").getStr() == "gitlab_read"
+    assert nodes[1].jget("args") == %*{"command": "{{out1}}"}
+    assert "mr list" notin $manifest
+    assert nodes[1].jget("needs") == %*["tool"]
+    discard validateSkillGraph(manifest)
+
   test "llm > tool:self_inventory (no args) > llm translates (S16, recorded shape)":
     # The shape stage B recorded live: self_inventory called with
     # no args, so argKeys is empty. The tool node must still

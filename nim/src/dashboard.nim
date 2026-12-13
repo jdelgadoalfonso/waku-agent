@@ -366,6 +366,9 @@ type
       ## S21 rehearsal `gh` seam: when set, approve rehearsals run
       ## github_read through it (tests inject a recording); nil
       ## resolves the live runner at rehearsal time.
+    gitlabGet*: GitlabGetFn
+      ## S22 rehearsal GitLab seam, same pattern: nil resolves
+      ## the live GET at rehearsal time.
     memoryRunFn*: MemoryRunFn
     judgmentRaceFn*: JudgmentRaceFn
     hostedListFn*: HostedListFn
@@ -2454,13 +2457,15 @@ proc rehearseInstalledSkill(d: DashboardDeps, name: string):
     let ghOn = if d.box.isNil: false else: d.box.settings.ghTool
     let ghRepo = if d.box.isNil: "" else: d.box.settings.ghRepo
     let ghRunner = if d.ghRun.isNil: liveGhRun else: d.ghRun
+    let glGet = if d.gitlabGet.isNil: liveGitlabGet else: d.gitlabGet
     let invSettings = if d.box.isNil: Settings() else: d.box.settings
     let mcpPresence = if d.box.isNil: @[]
       else: d.box.waku.tools.tools.filterIt(it.name == "engram_mem_search")
     let state = pluginRunHeadless(d.home, name, "rehearse", d.model, "",
       client, gmailEnabled = gmailOn, settings = invSettings,
       mcpTools = mcpPresence, bundled = bundledSkillDirs(),
-      ghEnabled = ghOn, ghRun = ghRunner, ghRepo = ghRepo)
+      ghEnabled = ghOn, ghRun = ghRunner, ghRepo = ghRepo,
+      gitlabGet = glGet)
     if state.jget("reply").getStr().strip().len == 0:
       return (true, "the rehearsal run answered nothing")
   except CatchableError as exc:
