@@ -366,16 +366,16 @@ SSRF guard runs on every hop either way. Gate: the settings
 snapshot's `experimental` flag, loop parity (the fetch_url
 unconditional-worker precedent does not carry over: this
 tool drives a sessionful browser, fetch_url is one-shot).
-Session persistence — OPEN DOUBT for the user (raised
-2026-12-13 while away): `browseInSession` saves and prunes
-`<home>/browse_sessions` on every successful visit, i.e. a
-worker would write/delete runtime files like the accepted
-gmail-token-refresh exception (L5) but un-named there.
-Prudent default implemented: the worker variant never saves
-or prunes (existing jar loads read-only, cookies fold
-in-memory within the call; cross-call continuity only via a
-parent-created session file). If the user prefers the
-gmail-style exception, persistence becomes one driver flag.
+Session persistence — RULED by the user 2026-12-13 on
+return (ask_user_choice: "Persistir como el loop"): the
+worker variant persists exactly like the loop (save + prune
+`<home>/browse_sessions`), under the same accepted-exception
+pattern as the gmail token refresh (L5), now named for
+browse sessions too. The shipped S23 first cut had the
+prudent ephemeral default (`persist=false`); the ruling
+flips it (one flag at the tool call) with pins inverted to
+assert persistence. The `persist` driver parameter remains
+for direct callers/tests.
 Catalog and distillation admit the name when gated on;
 distilled `url` templates under S17 as always, a recorded
 POST arg refuses honestly at runtime in the worker.
@@ -462,5 +462,6 @@ L44: T22 committed 6d9aada (S21). `github_read` binds in the subset iff `ghEnabl
 L45: User: "ok, vamos a por la siguiente" — next read-only candidate after `github_read`: `gitlab_read`. Scoped as S22/T23 with the loop's own gate (gitlabTool flag or token present) read off the settings snapshot the worker binding already receives.
 L46: User: "por ahora solo GET" — `browse_navigate` worker admission is GET-only for now (no form submission, no non-GET). Explorer map raised one open doubt: session persistence writes/deletes `<home>/browse_sessions` from the worker process; prudent default (no save/prune in the worker variant) recorded in S23 pending the user's ruling on return. Experimental gate follows the loop (settings snapshot), unlike fetch_url's unconditional worker precedent.
 L48: T24 committed d82680f (S23). `makeBrowseNavigateTool(fetch, home, getOnly=false)`: worker schema drops method/body, tool+driver refuse non-GET/body before load/fetch (live seam coercion never relied on; redirects can never become POST), loop default byte-equivalent and its POST/303 pins unchanged. Worker binds `liveBrowseFetch` (DNS SSRF guard retained; adaptSearchFetch never bound on worker paths) iff snapshot `settings.experimental`, seam threaded with live defaults + `DashboardDeps.browseFetch` (nil->live). Persistence: worker variant `persist=false` — no save, no prune, no dir creation (pinned), jar loads read-only — the OPEN DOUBT from L46 stands for the user's ruling on return (flip is one flag); the independent verifier judged persist=false safe to ship meanwhile. Catalog/drift (experimental snapshot) + distill admit (url templated). RED first, then GREEN core+neighbors; full `make nim-test` EXIT=0, 2561 OK. Independent verification (Risk item 2) PASS V1-V8, no blockers (minors: injected adaptSearchFetch would lose DNS guard — host/test-only, loop-precedent contract; headless has no browseFetch injection channel, live default production-correct; recorded-POST refusal strings flow as outKey text per pre-existing factory-refusal class, no fetch occurs). RDD assess medium/under_budget, reviewDue=false. Live falsification pending: rebuild + dashboard, a skill whose graph calls `browse_navigate` GET-only with experimental on rehearsed/installed answering in worker mode.
+L49: User ruling on return (ask_user_choice): browse worker sessions PERSIST like the loop. Flip committed 4c929e0: tool call no longer passes persist=false (driver default true), descriptions/comments updated, persistence pins inverted in test_browse_session/test_registry/test_dashboard (RED observed, then GREEN; full suite EXIT=0, 2561 OK). Bounded re-verification of the flip PASS V1-V3/V5 with one doc-only REJECT (stale browseInSession docstring worker clause) fixed parent-side and re-run green. RDD assess medium/not-due.
 L47: T23 committed 060e502 (S22). `gitlab_read` binds iff the settings snapshot has `gitlabTool` or a present token (loop gate parity incl. strip), url/token/project from that snapshot via the `gitlabGet` seam threaded through plugin/brief with live defaults; rehearsal gains `DashboardDeps.gitlabGet` (nil resolves live) and gate-off/gate-on pins mirror S21. No token channel added (subprocess loads own settings; token never serialized). RED first, then GREEN core+neighbors; full `make nim-test` EXIT=0, 2555 OK. Independent verification (Risk item 2) PASS V1-V8, no blockers (minors: duplicate dashboard import removed parent-side; flag-only empty-token worker execution traced/loop-pinned, same factory). RDD assess medium/under_budget, reviewDue=false. Live falsification pending: rebuild + dashboard, a skill whose graph calls `gitlab_read` with GitLab settings on rehearsed/installed answering in worker mode.
 L40: T20 committed 8ca80ac (S19). `engramSearchTools` spawns only the stdio `engram` spec through the scrubbed-env factory (`mcpScrubbedEnv`: parent PATH/HOME + spec env, no merge on that path) and keeps only `mem_search`; `buildWorkerTools` registers a supplied `mcpTools` entry iff its name is exactly `engram_mem_search` (near-miss and write tools pinned refused); `runWorkerCmd` supplies the filtered spawn for plugin and brief, in-process paths reuse the loop's filtered tool unchanged; catalog + distillation admit by the shared check. RED first in all four owning suites, then GREEN (skillgraph/registry/mcp/skilldistill + neighbors); full `make nim-test` EXIT=0, 2542 OK. Independent verification (Risk item 2) PASS V1-V8 with minors (stale header wording and two pin gaps fixed parent-side, targeted re-runs green; eager-once spawn on a dying task line noted, waste only). RDD assess medium/under_budget, reviewDue=false. Remaining loop-only read: `list_events` only (`run_graph` excluded per L18). Live falsification pending: rebuild + dashboard, a skill whose graph calls `engram_mem_search` distilled/rehearsed/installed and answering in worker mode.
