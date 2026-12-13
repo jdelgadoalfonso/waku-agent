@@ -81,7 +81,8 @@ and every path runs it: propose, approve, compile and install.
 | A router declares `needs: ["llm"]` | The fallback route decision is a model call, and the host refuses `llmComplete` for a node whose manifest does not name the need. |
 | A tool node names a catalog tool, declares `needs: ["tool"]` and a non-empty `outKey`, and its `args` placeholders sit in `inKeys` | A worker binds only the read-only subset registry (`buildWorkerTools`: `search_web`, `fetch_url`, `self_inventory`, `list_events` (the ICS home variant, S20), the gmail read pair when Gmail is enabled, and `engram_mem_search` when a filtered Engram connection is supplied,
 plus `github_read` when the gh tool is enabled in settings,
-and `gitlab_read` when the settings snapshot enables GitLab) — loop-only tools such as `run_graph` and every writing tool cannot execute there. Naming one compiles a graph that fails every run, so the validator refuses it at review time with the catalog named. |
+and `gitlab_read` when the settings snapshot enables GitLab,
+plus GET-only `browse_navigate` when the snapshot sets experimental) — loop-only tools such as `run_graph` and every writing tool cannot execute there. Naming one compiles a graph that fails every run, so the validator refuses it at review time with the catalog named. |
 | A route destination is `END` or a declared node | The engine resolves a jump by name and refuses an unknown target when it builds the graph, so a typo would fail the headless run instead of compiling. |
 | Route labels are unique inside a router | The fallback answers one label and the engine looks that label up by name, so a duplicate makes the answer ambiguous. |
 | A `when` condition names a key, an op from the closed catalog and the value type the op needs | `skillgen.nim` emits one expression per op, and an op outside `len_gt`, `len_lt`, `eq` and `contains` has no generated code. |
