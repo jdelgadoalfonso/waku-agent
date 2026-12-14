@@ -25,6 +25,7 @@ import std/unicode
 
 import db_connector/db_sqlite
 
+import ./atomicwrite
 import ./episodes
 import ./factstore
 import ./messages
@@ -123,7 +124,7 @@ proc loadSoul*(home: string): string =
   ## Port of `load_soul` in `waku/runtime/session.py`.
   let path = home / "SOUL.md"
   if not fileExists(path):
-    writeFile(path, defaultSoul)
+    atomicWriteFile(path, defaultSoul)
   return readFile(path)
 
 proc updateSoul*(home, rule: string): string =
@@ -153,7 +154,9 @@ proc updateSoul*(home, rule: string): string =
   if "## Learned rules" notin text:
     text = text.strip(leading = false) & "\n\n## Learned rules\n"
   text = text.strip(leading = false) & "\n- " & r & "\n"
-  writeFile(home / "SOUL.md", text)
+  # AWRITES (OCR slice 3): temp+0600+rename — a crash mid-append keeps
+  # the previous SOUL.md whole instead of truncating the persona.
+  atomicWriteFile(home / "SOUL.md", text)
   return "Noted, I'll remember to: " & r
 
 type
@@ -273,7 +276,12 @@ proc createSkill*(home, name, description, body: string,
   if not validSkillText(text):
     return "That didn't validate — description must be present and non-trivial."
   createDir(parentDir(dest))
-  writeFile(dest, text)
+  # The documented never-overwrite promise, enforced by the create
+  # itself (O_EXCL at 0600) rather than the exists-check above alone:
+  # a concurrent creator that wins the race keeps its file, and this
+  # call reports the duplicate instead of truncating it (AWRITES).
+  if not writeFileExclusive(dest, text):
+    return "A skill named '" & slug & "' already exists — pick another name."
   return "Created skill '" & slug & "'. It will trigger on: " & desc
 
 proc makeSaveNoteTool*(db: DbConn, remember: notes.Remember = nil): Tool =

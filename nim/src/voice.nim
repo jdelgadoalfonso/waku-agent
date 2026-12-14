@@ -42,6 +42,7 @@ import std/strutils
 import std/tables
 import std/unicode
 
+import ./atomicwrite
 import ./gateway
 import ./voiceio
 
@@ -887,15 +888,18 @@ proc voiceMain*(env: Table[string, string], respond: RespondFn,
   let engine = if run.isNil: runCommandLive else: run
   let earsCommand = env.getOrDefault("WAKU_STT_COMMAND", "")
   let mouthCommand = env.getOrDefault("WAKU_TTS_COMMAND", "")
-  let temp = getTempDir() / ("waku-voice-stt-" & $getCurrentProcessId() &
-    ".wav")
-  # The WAV is a RECORDING, so it is per-process and removed in the
-  # `finally` below; a hard kill leaves it behind, like any temp file with
-  # something private in it. The external engine is the only thing that
-  # ever sees the audio besides the model.
+  # The WAV is a RECORDING, so it is created through the exclusive
+  # seam (AWRITES, OCR slice 3): an unpredictable name, `O_EXCL`,
+  # mode 0600 — never the predictable per-pid path the old code wrote
+  # with umask permissions, where a planted symlink received the
+  # audio. Removed in the `finally` below; a hard kill leaves it
+  # behind, like any temp file with something private in it. The
+  # external engine is the only thing that ever sees the audio
+  # besides the model.
   let stt: SttFn =
     proc(audio: seq[float32]): string {.closure.} =
-      writeFile(temp, encodeWav(audio, config.whisperSampleRate))
+      let temp = createPrivateTemp(getTempDir(), "waku-voice-stt-",
+        ".wav", encodeWav(audio, config.whisperSampleRate))
       try:
         return externalStt(engine, earsCommand, temp)
       finally:

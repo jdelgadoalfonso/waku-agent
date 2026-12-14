@@ -16,6 +16,7 @@ import std/algorithm
 import std/strutils
 import std/tables
 
+import ./atomicwrite
 import ./wire
 
 const
@@ -67,12 +68,11 @@ proc saveBrowseSession*(home: string, s: BrowseSession): bool =
     let doc = %*{"id": s.id, "created": s.createdUnix,
       "updated": s.updatedUnix, "lastUrl": s.lastUrl,
       "history": s.history, "cookies": cookies}
-    writeFile(sessionFile(home, s.id), pretty(doc, 1) & "\n")
-    try:
-      setFilePermissions(sessionFile(home, s.id),
-        {fpUserRead, fpUserWrite})
-    except OSError, IOError:
-      discard
+    # AWRITES (OCR slice 3): temp+0600+rename through the one seam —
+    # the cookies are never briefly world-readable under the umask, a
+    # crash mid-write keeps the previous session whole, and a failed
+    # permission setup is a failed save (false), never a silent true.
+    atomicWriteFile(sessionFile(home, s.id), pretty(doc, 1) & "\n")
     return true
   except OSError, IOError:
     return false
@@ -223,26 +223,21 @@ proc pruneBrowseSessions*(home: string, nowUnix: int64,
   if not dirExists(dir):
     return 0
   var entries: seq[(string, int64)] = @[]
-  var invalid: seq[string] = @[]
   for kind, path in walkDir(dir):
     if kind != pcFile or not path.endsWith(".json"):
       continue
+    # AWRITES (OCR slice 3): an entry prune cannot read — IO error,
+    # permission, truncated or corrupt bytes — is SKIPPED, never
+    # deleted. Retention is not corruption cleanup: a transient read
+    # failure must not turn into permanent session loss.
     var doc: JsonNode
     try:
       doc = parseJson(readFile(path))
     except OSError, IOError, JsonParsingError:
-      invalid.add(path)
       continue
     if doc.kind != JObject:
-      invalid.add(path)
       continue
     entries.add((path, doc.jget("updated").getBiggestInt(0)))
-  for path in invalid:
-    try:
-      removeFile(path)
-      inc result
-    except OSError:
-      discard
   entries.sort(proc(a, b: (string, int64)): int = cmp(a[1], b[1]))
   var alive: seq[(string, int64)] = @[]
   for (path, updated) in entries:

@@ -15,6 +15,7 @@ import std/os
 import std/times
 import std/unicode
 
+import ./atomicwrite
 import ./gmail
 import ./memory
 
@@ -41,9 +42,18 @@ proc sendMessage*(home, to, body: string, stamp = ""): string =
   ## The `To:` line rides gmail's header cleaner (INJEXT): a recipient
   ## carrying CR/LF lands on that one line, never as forged headers.
   let s = if stamp.len > 0: stamp else: utcStamp()
-  let fileName = s & "-" & safeName(to) & ".txt"
   createDir(home / "outbox")
-  writeFile(home / "outbox" / fileName,
+  # AWRITES (OCR slice 3): the stamp is second-resolution, so a second
+  # draft to the same recipient in the same second used to truncate
+  # the first. Take the next free suffix instead (gmail's draftPath
+  # rule), and publish through the atomic seam so the draft is never
+  # a torn file.
+  var fileName = s & "-" & safeName(to) & ".txt"
+  var n = 1
+  while fileExists(home / "outbox" / fileName):
+    inc n
+    fileName = s & "-" & safeName(to) & "-" & $n & ".txt"
+  atomicWriteFile(home / "outbox" / fileName,
     "To: " & cleanHeaderField(to) & "\n\n" & body & "\n")
   return "Message to " & to & " placed in outbox (" & fileName &
     "). Nothing was sent — review it there."

@@ -578,6 +578,20 @@ suite "phase 5d2 health store":
     assert not found2
     assert gotInv2.state == notConfigured
 
+  test "the health file is persisted user-only through the atomic seam (AWRITES)":
+    # AWRITES (OCR slice 3, rescan member): saveHealth wrote a predictable
+    # sibling tmp with umask permissions, then renamed. The atomic seam
+    # creates its temp 0600 before any bytes land, so the published
+    # health file is never group/other-readable, not even briefly.
+    when defined(posix):
+      let home = tmpDir5d2("health-mode")
+      let store = newHealthStore(home)
+      recordHealth(store, "telegram", IntegrationStatus(state: connected,
+        message: "ok", checkedAt: "t"))
+      let perms = getFilePermissions(healthPath(home))
+      assert fpGroupRead notin perms and fpOthersRead notin perms
+      assert "telegram" in readFile(healthPath(home))
+
   test "stores are isolated per home":
     let homeA = tmpDir5d2("health-iso-a")
     let homeB = tmpDir5d2("health-iso-b")
@@ -1034,6 +1048,32 @@ suite "phase 5d2 applyProvider":
     assert "ANTHROPIC_API_KEY" notin env
     assert not fileExists(dir / ".env") or
       "attacker" notin readFile(dir / ".env")
+
+suite "phase 5d2 dotenv atomic writes (AWRITES)":
+  test "a symlinked dotenv path is replaced, never written through":
+    # AWRITES (OCR slice 3, rescan member): applyDotenvEdits truncated
+    # the dotenv in place (following symlinks, umask mode on create).
+    # Through the atomic seam the rename replaces the link itself: the
+    # victim keeps its bytes, the new dotenv is a regular 0600 file
+    # carrying the merged contents.
+    when defined(posix):
+      let dir = tmpDir5d2("dotenv-symlink")
+      let victim = dir / "victim-env.txt"
+      writeFile(victim, "EXISTING=keepme\n")
+      let dotenvPath = dir / ".env"
+      createSymlink(victim, dotenvPath)
+      var env = envOf([("WAKU_PROVIDER", "anthropic")])
+      let store = newHealthStore(dir)
+      let res = applyProviderDisabled("openai", testProviders, env, store,
+        dotenvPath, true)
+      assert res.ok, res.error
+      assert readFile(victim) == "EXISTING=keepme\n"
+      assert not symlinkExists(dotenvPath)
+      let written = readFile(dotenvPath)
+      assert "EXISTING=keepme" in written, written
+      assert "WAKU_DISABLED_PROVIDERS=openai" in written, written
+      let perms = getFilePermissions(dotenvPath)
+      assert fpGroupRead notin perms and fpOthersRead notin perms
 
 suite "phase 5d2 applyProviderDisabled":
   test "disable, re-enable and the current-provider guard":

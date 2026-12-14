@@ -20,12 +20,21 @@ proc freshHome(name: string): string =
   createDir(result)
 
 proc googleSeams(exchangeDoc: JsonNode, target = "/?code=abc"): GoogleSeams =
+  # OAUTH (slice 3): the flow issues a per-attempt state (and PKCE
+  # verifier) from the injected rand draw — pinned to 0 here, so the
+  # state is 32 x pkceAlphabet[0] = "A"*32, and a code callback echoes
+  # it back like the real redirect does. Assertions below are unchanged.
   GoogleSeams(
     openBrowser: proc(url: string): bool = true,
     listenLoopback: proc(): GoogleLoopback = GoogleLoopback(port: 45678,
-      wait: proc(): string = target),
+      wait: proc(): string =
+        if "code=" in target and "state=" notin target:
+          target & "&state=" & "A".repeat(32)
+        else:
+          target),
     exchange: proc(tokenUri, body: string): tuple[ok: bool,
       doc: JsonNode] = (true, exchangeDoc),
+    randInt: proc(maxExclusive: int): int = 0,
     nowUnix: 1700000000)
 
 var browserThread: Thread[string]
@@ -92,9 +101,10 @@ suite "connect google":
     let seams = GoogleSeams(
       openBrowser: proc(url: string): bool = true,
       listenLoopback: proc(): GoogleLoopback = GoogleLoopback(port: 45678,
-        wait: proc(): string = "/?code=abc"),
+        wait: proc(): string = "/?code=abc&state=" & "A".repeat(32)),
       exchange: proc(tokenUri, body: string): tuple[ok: bool,
         doc: JsonNode] = (false, newJNull()),
+      randInt: proc(maxExclusive: int): int = 0,
       nowUnix: 1700000000)
     let msg = googleConnect(home, seams)
     assert "token refused" in msg
@@ -212,13 +222,15 @@ suite "connect google":
       """{"installed": {"client_id": "cid", "client_secret": "cs"}}""")
     let seams = GoogleSeams(
       openBrowser: proc(url: string): bool =
-        let redirectUri = block:
-          var found = ""
-          for key, value in decodeQuery(parseUri(url).query):
-            if key == "redirect_uri":
-              found = value
-          found
-        createThread(browserThread, hitLoopback, redirectUri & "/?code=abc")
+        var redirectUri = ""
+        var issuedState = ""
+        for key, value in decodeQuery(parseUri(url).query):
+          if key == "redirect_uri":
+            redirectUri = value
+          if key == "state":
+            issuedState = value
+        createThread(browserThread, hitLoopback,
+          redirectUri & "/?code=abc&state=" & issuedState)
         true,
       listenLoopback: listenGoogleLoopbackLive,
       exchange: proc(tokenUri, body: string): tuple[ok: bool,
@@ -239,6 +251,150 @@ suite "connect google":
     assert encodeUrl(googleScope) in url
     for scope in gmailScopes:
       assert encodeUrl(scope) in url
+
+suite "connect google: OAUTH state, PKCE and endpoint pins (AWRITES/OAUTH)":
+  test "a callback with no state is rejected before any token exchange":
+    # OAUTH (OCR slice 3): the loopback accepted any code from anyone.
+    # A callback whose state does not match the attempt's state — here,
+    # missing entirely — must fail closed: no exchange, nothing saved.
+    let home = freshHome("waku-connect-google-nostate")
+    writeFile(home / "credentials.json",
+      """{"installed": {"client_id": "cid", "client_secret": "cs"}}""")
+    var exchanged = false
+    let seams = GoogleSeams(
+      openBrowser: proc(url: string): bool = true,
+      listenLoopback: proc(): GoogleLoopback = GoogleLoopback(port: 45678,
+        wait: proc(): string = "/?code=abc"),
+      exchange: proc(tokenUri, body: string): tuple[ok: bool,
+        doc: JsonNode] = (exchanged = true; (true,
+          %*{"access_token": "ya", "refresh_token": "rt"})),
+      nowUnix: 1700000000)
+    let msg = googleConnect(home, seams)
+    assert not exchanged
+    assert "state" in msg.toLowerAscii(), msg
+    assert not fileExists(home / "google-token.json")
+    assert not fileExists(home / "gmail-token.json")
+
+  test "a callback with a forged state is rejected before any exchange":
+    let home = freshHome("waku-connect-google-badstate")
+    writeFile(home / "credentials.json",
+      """{"installed": {"client_id": "cid", "client_secret": "cs"}}""")
+    var exchanged = false
+    let seams = GoogleSeams(
+      openBrowser: proc(url: string): bool = true,
+      listenLoopback: proc(): GoogleLoopback = GoogleLoopback(port: 45678,
+        wait: proc(): string = "/?code=abc&state=forged-state"),
+      exchange: proc(tokenUri, body: string): tuple[ok: bool,
+        doc: JsonNode] = (exchanged = true; (true,
+          %*{"access_token": "ya", "refresh_token": "rt"})),
+      nowUnix: 1700000000)
+    let msg = googleConnect(home, seams)
+    assert not exchanged
+    assert "state" in msg.toLowerAscii(), msg
+    assert not fileExists(home / "google-token.json")
+
+  test "the matching state completes the flow, with PKCE on both legs":
+    # Valid-callback behavior preserved: the browser URL carries state +
+    # the S256 challenge, the exchange body carries the verifier, and
+    # both token files land user-only (AWRITES).
+    let home = freshHome("waku-connect-google-state-ok")
+    writeFile(home / "credentials.json",
+      """{"installed": {"client_id": "cid", "client_secret": "cs"}}""")
+    var authUrl = ""
+    var exchangeBody = ""
+    let seams = GoogleSeams(
+      openBrowser: proc(url: string): bool = (authUrl = url; true),
+      listenLoopback: proc(): GoogleLoopback = GoogleLoopback(port: 45678,
+        wait: proc(): string =
+          var echoed = ""
+          for key, value in decodeQuery(parseUri(authUrl).query):
+            if key == "state":
+              echoed = value
+          "/?code=abc&state=" & echoed),
+      exchange: proc(tokenUri, body: string): tuple[ok: bool,
+        doc: JsonNode] = (exchangeBody = body; (true,
+          %*{"access_token": "ya", "refresh_token": "rt",
+              "expires_in": 3600})),
+      nowUnix: 1700000000)
+    let msg = googleConnect(home, seams)
+    assert "Google connected" in msg, msg
+    assert "state=" in authUrl, authUrl
+    assert "code_challenge=" in authUrl, authUrl
+    assert "code_challenge_method=S256" in authUrl, authUrl
+    assert "code_verifier=" in exchangeBody, exchangeBody
+    assert fileExists(home / "google-token.json")
+    assert fileExists(home / "gmail-token.json")
+    when defined(posix):
+      for tokenPath in [home / "google-token.json", home / "gmail-token.json"]:
+        let perms = getFilePermissions(tokenPath)
+        assert fpGroupRead notin perms and fpOthersRead notin perms,
+          tokenPath & " is not user-only"
+
+  test "both token files are staged before either publishes (AWRITES)":
+    # Triangulation for the staged pair: with gmail-token.json blocked
+    # by a directory, publishing the mail copy fails — and the reply
+    # says a token file may have been saved (the calendar one landed)
+    # instead of the old sequential writes' blanket "Nothing was
+    # saved", and no staged temp is left behind.
+    let home = freshHome("waku-connect-google-stagefail")
+    writeFile(home / "credentials.json",
+      """{"installed": {"client_id": "cid", "client_secret": "cs"}}""")
+    createDir(home / "gmail-token.json")
+    let msg = googleConnect(home, googleSeams(%*{"access_token": "ya",
+      "refresh_token": "rt", "expires_in": 3600}))
+    assert "may have been saved" in msg, msg
+    assert fileExists(home / "google-token.json")
+    assert dirExists(home / "gmail-token.json")
+    for kind, path in walkDir(home):
+      assert not extractFilename(path).startsWith(".waku-tmp-"), path
+
+  test "a plain-http token_uri in credentials.json is refused before the browser":
+    # OAUTH (OCR slice 3): endpoints from disk files are untrusted input.
+    # A non-https (or off-allowlist) token_uri must be refused before any
+    # browser opens and before any secret is POSTed anywhere.
+    for badUri in ["http://oauth2.googleapis.com/token",
+        "https://evil.example/token",
+        "https://oauth2.googleapis.com/token?steal=1"]:
+      let home = freshHome("waku-connect-google-badtokenuri")
+      let cred = %*{"installed": {"client_id": "cid",
+        "client_secret": "cs", "token_uri": badUri}}
+      writeFile(home / "credentials.json", $cred)
+      var opened = false
+      var exchanged = false
+      let seams = GoogleSeams(
+        openBrowser: proc(url: string): bool = (opened = true; true),
+        listenLoopback: proc(): GoogleLoopback = GoogleLoopback(port: 45678,
+          wait: proc(): string = "/?code=abc"),
+        exchange: proc(tokenUri, body: string): tuple[ok: bool,
+          doc: JsonNode] = (exchanged = true; (true, newJNull())),
+        nowUnix: 1700000000)
+      let msg = googleConnect(home, seams)
+      assert not opened, "browser opened for token_uri " & badUri
+      assert not exchanged, "exchange attempted for token_uri " & badUri
+      assert "token" in msg.toLowerAscii(), msg
+      assert not fileExists(home / "google-token.json")
+
+  test "an off-allowlist auth_uri falls back to Google's own":
+    let client = %*{"client_id": "cid", "client_secret": "cs",
+      "auth_uri": "https://evil.example/auth",
+      "token_uri": "https://oauth2.googleapis.com/token"}
+    let url = googleAuthUrl(client, "http://localhost:1")
+    assert url.startsWith(googleAuthUri & "?"), url
+
+  test "a stray request to another path does not end the one-shot wait":
+    # OAUTH (OCR slice 3): the live listener accepted the first request
+    # to ANY path as the callback. A favicon/scanner hit must be served
+    # and ignored; only the redirect path ends the wait.
+    let listener = listenGoogleLoopbackLive()
+    createThread(browserThread, hitLoopback,
+      "http://127.0.0.1:" & $listener.port & "/favicon.ico")
+    joinThread(browserThread)
+    sleep(300)  # let a server that (wrongly) closed on the stray hit finish closing
+    createThread(browserThread, hitLoopback,
+      "http://127.0.0.1:" & $listener.port & "/?code=abc")
+    let target = listener.wait()
+    joinThread(browserThread)
+    assert target == "/?code=abc", target
 
 suite "connect waku-memory":
   test "a fresh home is added, then signed in":

@@ -51,6 +51,23 @@ suite "phase 2c send_message":
     db.close()
     removeDir(home)
 
+  test "a second draft to the same recipient in the same second never overwrites the first (AWRITES)":
+    # AWRITES (OCR slice 3): the outbox name is second-resolution, and the
+    # writer truncated in place, so two drafts collided into one file.
+    # The second draft takes the next free suffix, like gmail's draftPath.
+    let home = getTempDir() / "waku-msg-collide"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    discard sendMessage(home, "Amy Lee!", "first body", "20260714T090000")
+    let second = sendMessage(home, "Amy Lee!", "second body", "20260714T090000")
+    assert "20260714T090000-Amy-Lee--2.txt" in second, second
+    assert readFile(home / "outbox" / "20260714T090000-Amy-Lee-.txt") ==
+      "To: Amy Lee!\n\nfirst body\n"
+    assert readFile(home / "outbox" / "20260714T090000-Amy-Lee--2.txt") ==
+      "To: Amy Lee!\n\nsecond body\n"
+    removeDir(home)
+
   test "a recipient with CR/LF cannot inject outbox header lines":
     let home = getTempDir() / "waku-msg-inject"
     if dirExists(home):
@@ -122,6 +139,24 @@ suite "phase 2c update_soul":
     assert updateSoul(home, "late rule") ==
       "SOUL.md is at its size limit — edit it in the dashboard instead."
     removeDir(home)
+
+  test "SOUL.md is persisted user-only through the atomic seam (AWRITES)":
+    # AWRITES (OCR slice 3): updateSoul truncated SOUL.md in place with
+    # umask permissions; the write now goes temp+0600+rename, so a
+    # pre-existing loose SOUL.md comes back user-only, whole.
+    when defined(posix):
+      let home = getTempDir() / "waku-soul-mode"
+      if dirExists(home):
+        removeDir(home)
+      createDir(home)
+      writeFile(home / "SOUL.md", "You are Waku.\n")
+      setFilePermissions(home / "SOUL.md",
+        {fpUserRead, fpUserWrite, fpGroupRead, fpOthersRead})
+      discard updateSoul(home, "speak tersely")
+      let perms = getFilePermissions(home / "SOUL.md")
+      assert fpGroupRead notin perms and fpOthersRead notin perms
+      assert "- speak tersely" in readFile(home / "SOUL.md")
+      removeDir(home)
 
   test "a multi-line rule stays exactly one bullet line":
     let home = getTempDir() / "waku-soul-inject"

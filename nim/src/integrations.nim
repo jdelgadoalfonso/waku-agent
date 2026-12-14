@@ -77,6 +77,7 @@ import std/times
 when defined(posix):
   import std/posix
 
+import ./atomicwrite
 import ./catalog
 import ./providers
 
@@ -887,9 +888,12 @@ proc loadHealth*(store: HealthStore) =
       store.entries[key] = status
 
 proc saveHealth*(store: HealthStore) =
-  ## Tmp-file-plus-replace write, like `_save_health`; `OSError` is
-  ## swallowed. `checked_at` writes back as JSON `null` when empty, so a
-  ## Nim-written file still reads as "never checked" from Python.
+  ## Atomic-seam write (AWRITES, OCR slice 3), like `_save_health`;
+  ## failures are swallowed. The seam's temp is private (0600) from
+  ## creation — the old predictable sibling tmp was umask-readable
+  ## for the whole write. `checked_at` writes back as JSON `null` when
+  ## empty, so a Nim-written file still reads as "never checked" from
+  ## Python.
   var data = newJObject()
   for key, status in store.entries:
     var node = newJObject()
@@ -901,12 +905,8 @@ proc saveHealth*(store: HealthStore) =
       node["checked_at"] = newJNull()
     data[key] = node
   try:
-    createDir(store.home)
-    let path = healthPath(store.home)
-    let tmp = changeFileExt(path, "tmp")
-    writeFile(tmp, $data)
-    moveFile(tmp, path)
-  except OSError:
+    atomicWriteFile(healthPath(store.home), $data)
+  except OSError, IOError:
     discard
 
 proc nowUtcIso(): string =
@@ -1077,14 +1077,12 @@ proc applyDotenvEdits(path: string, updates: Table[string, string],
   var text = kept.join("\n")
   if kept.len > 0:
     text.add("\n")
-  let created = not fileExists(path)
-  writeFile(path, text)
-  if created:
-    # python-dotenv's set_key writes through a temporary
-    # file, so a new .env starts with mode 600: a file
-    # that can hold a key is never world-readable (spec 013).
-    when defined(posix):
-      discard chmod(path.cstring, 0o600)
+  # AWRITES (OCR slice 3): through the atomic seam the dotenv is
+  # published by rename from a 0600 temp — a new file never starts
+  # world-readable (spec 013's intent, now unconditional: an existing
+  # loose file is tightened too, and a symlink is replaced, not
+  # followed).
+  atomicWriteFile(path, text)
 
 proc snapshotEnv(env: Table[string, string],
     names: seq[string]): (Table[string, string], seq[string]) =
@@ -1260,7 +1258,7 @@ proc applyIntegration*(key: string, values: Table[string, string],
       recordHealth(store, key, IntegrationStatus(state: connected))
   except CatchableError as exc:
     if existed:
-      writeFile(dotenvPath, contents)
+      atomicWriteFile(dotenvPath, contents)
     else:
       try:
         removeFile(dotenvPath)
@@ -1422,7 +1420,7 @@ proc applyProvider*(provider: string, providers: seq[Provider],
       recordHealth(store, provider, IntegrationStatus(state: connected))
   except CatchableError as exc:
     if existed:
-      writeFile(dotenvPath, contents)
+      atomicWriteFile(dotenvPath, contents)
     else:
       try:
         removeFile(dotenvPath)

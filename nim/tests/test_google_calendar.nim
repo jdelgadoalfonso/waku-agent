@@ -187,6 +187,40 @@ suite "google calendar: what each failure reads as":
     db.close()
     removeDir(home)
 
+  test "a token_uri off the https allowlist is refused before any request (OAUTH)":
+    # OAUTH (OCR slice 3): the refresh endpoint came verbatim from the
+    # on-disk token file, so a tampered file redirected client_secret +
+    # refresh_token to an attacker host (or plain http). Refused before
+    # any fetch is spent: treat as not connected.
+    for badUri in ["http://oauth2.googleapis.com/token",
+        "https://evil.example/token",
+        "https://oauth2.googleapis.com.evil.example/token",
+        "https://user@oauth2.googleapis.com/token",
+        "https://oauth2.googleapis.com:8443/token",
+        "https://oauth2.googleapis.com/token?x=1",
+        "https://oauth2.googleapis.com/not-token"]:
+      let (home, db) = freshHome("waku-gcal-badendpoint")
+      writeFile(home / "google-token.json", $ %*{"token": "access-1",
+        "refresh_token": "refresh-1", "token_uri": badUri,
+        "client_id": "cid", "client_secret": "secret",
+        "expiry": nowUnix - 10})
+      let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+        (599, "must not be called"))
+      let text = listGoogleEvents(rec.fetchOf(), home, nowUnix)
+      assert text == googleCalendarHint, badUri & " -> " & text
+      assert rec.calls.len == 0, "a request was spent on " & badUri
+      db.close()
+      removeDir(home)
+
+  test "the allowlisted Google token endpoints are accepted":
+    assert googleTokenEndpointOk("https://oauth2.googleapis.com/token")
+    assert googleTokenEndpointOk("https://accounts.google.com/o/oauth2/token")
+    assert not googleTokenEndpointOk("")
+    assert not googleTokenEndpointOk("oauth2.googleapis.com/token")
+    assert googleAuthEndpointOk("https://accounts.google.com/o/oauth2/auth")
+    assert not googleAuthEndpointOk("https://accounts.google.com/o/oauth2/token")
+    assert not googleAuthEndpointOk("http://accounts.google.com/o/oauth2/auth")
+
   test "an expired token with no refresh_token is not connected, and spends no call":
     let (home, db) = freshHome("waku-gcal-norefresh")
     writeFile(home / "google-token.json", $ %*{"token": "access-1",

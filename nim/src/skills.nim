@@ -43,7 +43,9 @@
 import std/algorithm
 import std/os
 import std/strutils
+import std/sysrand
 
+import ./atomicwrite
 import ./memory_admin
 
 type
@@ -116,7 +118,10 @@ proc installSkill*(home, url: string, fetch: FetchFn): string =
   let incoming = home / "skills" / "_incoming"
   createDir(incoming)
   let tmp = incoming / "SKILL.md"
-  writeFile(tmp, text)
+  # AWRITES (OCR slice 3): fetched text reaches the staging path by
+  # rename from a private temp, never by truncating whatever a
+  # pre-planted symlink at the predictable staging name points to.
+  atomicWriteFile(tmp, text)
   let front = frontmatterOf(text)
   if not skillTasks(front).ok:
     removeFile(tmp)
@@ -235,6 +240,44 @@ proc copySkillDir(src, dest: string) =
     elif name != ".DS_Store":
       copyFile(path, dest / name)
 
+proc stageToken(): string =
+  ## Unpredictable staging material (the force-export swap below):
+  ## a staging sibling nobody can pre-plant at a guessed name.
+  result = newStringOfCap(24)
+  for b in urandom(12):
+    result.add(int(b).toHex(2).toLowerAscii())
+
+proc forceReplaceSkillDir(src, dest: string) =
+  ## AWRITES (OCR slice 3): `--force` used to `removeDir(dest)` BEFORE
+  ## copying, so a mid-copy failure destroyed the only differing copy.
+  ## The replacement is staged in a private sibling first; only a
+  ## complete copy swaps in (old dir renamed aside, staging renamed
+  ## in, old dir deleted). A staging failure leaves `dest` untouched
+  ## and no staging dir behind.
+  let parent = parentDir(dest)
+  createDir(parent)
+  let stage = parent / (".waku-staging-" & extractFilename(dest) & "-" &
+    stageToken())
+  try:
+    copySkillDir(src, stage)
+  except CatchableError:
+    try:
+      removeDir(stage)
+    except CatchableError:
+      discard
+    raise
+  let aside = stage & "-old"
+  moveFile(dest, aside)
+  try:
+    moveFile(stage, dest)
+  except CatchableError:
+    try:
+      moveFile(aside, dest)
+    except CatchableError:
+      discard
+    raise
+  removeDir(aside)
+
 proc exportSkills*(targets: seq[string], home, base: string, force: bool): seq[string] =
   ## Copy each skill folder to `<base>/<target>/skills/<name>/`, one line
   ## per copy. Port of `export` plus the target checks in exporter.py's
@@ -267,8 +310,9 @@ proc exportSkills*(targets: seq[string], home, base: string, force: bool): seq[s
         if not force:
           result.add("  kept yours  " & dest & " (it differs; --force replaces it)")
           continue
-        removeDir(dest)
-      copySkillDir(src, dest)
+        forceReplaceSkillDir(src, dest)
+      else:
+        copySkillDir(src, dest)
       result.add("  copied      " & dest)
 
 proc parseExportArgs*(argv: seq[string]): (seq[string], bool, bool) =

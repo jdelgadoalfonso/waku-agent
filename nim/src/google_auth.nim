@@ -24,6 +24,7 @@ import std/strutils
 import std/times
 import std/uri
 
+import ./atomicwrite
 import ./http
 import ./wire
 
@@ -72,6 +73,52 @@ proc errorText*(status: int, text: string): string =
     if collapsed.len > googleMaxErrorChars: collapsed[0 ..< googleMaxErrorChars]
     else: collapsed
   "HTTP " & $status & (if shown.len > 0: ": " & shown else: "")
+
+proc googleEndpointShapeOk(url: string): bool =
+  ## The parts every Google endpoint from disk must satisfy before a
+  ## secret is sent to it: https, no userinfo, no explicit port, and no
+  ## query or fragment smuggling extra parameters onto the POST.
+  let u = parseUri(url.strip())
+  if u.scheme.toLowerAscii() != "https":
+    return false
+  if u.username.len > 0 or u.password.len > 0:
+    return false
+  if u.port.len > 0:
+    return false
+  if u.query.len > 0 or u.anchor.len > 0:
+    return false
+  true
+
+proc googleTokenEndpointOk*(url: string): bool =
+  ## OAUTH (OCR slice 3): a token endpoint loaded from an on-disk file
+  ## is untrusted input — the refresh POST carries `client_secret` and
+  ## the long-lived `refresh_token`. Only Google's own token hosts and
+  ## paths pass (the current host, plus the legacy accounts host);
+  ## anything else is refused before a request is spent.
+  try:
+    if not googleEndpointShapeOk(url):
+      return false
+    let u = parseUri(url.strip())
+    let host = u.hostname.toLowerAscii()
+    if host == "oauth2.googleapis.com":
+      return u.path == "/token"
+    if host == "accounts.google.com":
+      return u.path == "/o/oauth2/token"
+    false
+  except CatchableError:
+    false
+
+proc googleAuthEndpointOk*(url: string): bool =
+  ## Same gate for the consent URL a browser is opened on: https, no
+  ## userinfo/port/query/fragment, Google's auth host and path only.
+  try:
+    if not googleEndpointShapeOk(url):
+      return false
+    let u = parseUri(url.strip())
+    u.hostname.toLowerAscii() == "accounts.google.com" and
+      u.path in ["/o/oauth2/auth", "/o/oauth2/v2/auth"]
+  except CatchableError:
+    false
 
 proc loadToken*(path: string): JsonNode =
   ## The cached record, or nil when absent or unreadable. A torn or
@@ -137,6 +184,11 @@ proc refreshToken*(fetch: GoogleHttpFn, tokenPath: string, token: JsonNode,
   let endpoint = block:
     let u = token.jget("token_uri").getStr()
     if u.len > 0: u else: googleTokenUri
+  # OAUTH (OCR slice 3): fail closed on an untrusted endpoint — a
+  # tampered or synced token file must not redirect the client secret
+  # and refresh token to an attacker host. Treated as not connected.
+  if not googleTokenEndpointOk(endpoint):
+    return nil
   let (status, text) = fetch(endpoint, "POST", refreshBody(token), "")
   if status < 200 or status >= 300:
     return nil
@@ -165,8 +217,11 @@ proc refreshToken*(fetch: GoogleHttpFn, tokenPath: string, token: JsonNode,
     expiresIn = int64(ei.getFloat())
   record["expiry"] = %(nowUnix + expiresIn)
   try:
-    writeFile(tokenPath, $record)
-  except IOError:
+    # AWRITES (OCR slice 3): temp+0600+rename — the credential file is
+    # never truncated in place (a torn write used to read as "not
+    # connected") and never created world-readable under the umask.
+    atomicWriteFile(tokenPath, $record)
+  except IOError, OSError:
     return nil
   return record
 

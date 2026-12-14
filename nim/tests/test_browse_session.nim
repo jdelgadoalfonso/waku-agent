@@ -114,6 +114,28 @@ suite "browse sessions":
     s.cookies["a.example|good"] = "v"
     assert cookieHeaderFor(s, "a.example") == "good=v"
 
+  test "prune never deletes a session file it could not read (AWRITES)":
+    # AWRITES (OCR slice 3): prune used to collect every unreadable or
+    # unparseable .json into `invalid` and remove it, so a transient IO
+    # error or one corrupt byte turned a recoverable load-miss into
+    # permanent session loss. Retention is not corruption cleanup: an
+    # entry prune cannot read is left exactly where it is.
+    let home = tmpHome()
+    discard saveBrowseSession(home, newBrowseSession("old-7", 1000, "https://example.com/"))
+    let brokenPath = sessionFile(home, "broken-1")
+    writeFile(brokenPath, "{not json at all")
+    let lockedPath = sessionFile(home, "locked-1")
+    writeFile(lockedPath, "{also not json")
+    when defined(posix):
+      setFilePermissions(lockedPath, {})
+    let removed = pruneBrowseSessions(home, 700000, browseSessionMaxAgeSec, 10)
+    assert removed == 1, "removed=" & $removed
+    assert fileExists(brokenPath)
+    assert readFile(brokenPath) == "{not json at all"
+    let (loadedOld, _) = loadBrowseSession(home, "old-7")
+    assert not loadedOld
+    removeDir(home)
+
   test "prune drops old sessions and caps count":
     let home = tmpHome()
     discard saveBrowseSession(home, newBrowseSession("old-1", 1000, "https://example.com/"))

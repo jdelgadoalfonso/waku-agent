@@ -181,6 +181,47 @@ suite "phase 5a exportSkills":
       if dirExists(root):
         removeDir(root)
 
+  test "--force stages the copy first: a failed copy keeps the old dest (AWRITES)":
+    # AWRITES (OCR slice 3): force-export used to `removeDir(dest)` BEFORE
+    # copying, so any mid-copy failure destroyed the only differing copy.
+    # The replacement is staged beside the dest and swapped in; a failure
+    # while staging leaves the previous dest byte-identical and no
+    # staging dir behind. The broken symlink is the deterministic
+    # mid-copy failure: `fileSet` (pcFile only) never reads it, but the
+    # recursive copy tries to copy it and fails.
+    let savedDir = getCurrentDir()
+    let root = freshDir("waku-skill-export-stage")
+    try:
+      setCurrentDir(root)
+      let home = root / "home"
+      createDir(home / "skills" / "alpha")
+      writeFile(home / "skills" / "alpha" / "SKILL.md",
+        "---\nname: alpha\ndescription: a\n---\n\none\n")
+      let base = root / "base"
+      let dest = base / ".claude" / "skills" / "alpha"
+      discard exportSkills(@["claude"], home, base, false)
+      writeFile(dest / "SKILL.md", "---\nname: alpha\ndescription: a\n---\n\nedited\n")
+      when defined(posix):
+        createSymlink(home / "skills" / "alpha" / "no-such-target.bin",
+          home / "skills" / "alpha" / "broken.bin")
+      var raised = false
+      try:
+        discard exportSkills(@["claude"], home, base, true)
+      except CatchableError:
+        raised = true
+      assert raised, "the broken source file must fail the copy"
+      assert readFile(dest / "SKILL.md") ==
+        "---\nname: alpha\ndescription: a\n---\n\nedited\n",
+        "the previous dest was destroyed before its replacement staged"
+      var siblings: seq[string] = @[]
+      for kind, path in walkDir(parentDir(dest)):
+        siblings.add(extractFilename(path))
+      assert siblings == @["alpha"], "staging leftovers: " & $siblings
+    finally:
+      setCurrentDir(savedDir)
+      if dirExists(root):
+        removeDir(root)
+
   test "memory target raises the python message":
     try:
       discard exportSkills(@["memory"], "/tmp/waku-nowhere", "/tmp/waku-nowhere", false)

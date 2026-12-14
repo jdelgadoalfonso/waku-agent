@@ -27,6 +27,8 @@ import std/strutils
 import std/times
 import std/uri
 
+import ./atomicwrite
+import ./google_auth
 import ./http
 import ./mcp
 import ./wire
@@ -102,6 +104,11 @@ type
     listenLoopback*: ListenGoogleLoopbackFn
     exchange*: GoogleExchangeFn
     nowUnix*: int64
+    randInt*: RandIntFn
+      ## Draws for the OAuth `state` and the PKCE verifier. Nil means
+      ## `liveRandInt` — the production wiring in `waku.nim` and the
+      ## dashboard builds its seams without one, and the flow falls
+      ## back to the OS CSPRNG; tests pin a deterministic draw.
   MemorySignInFn* = proc(home, name: string): tuple[ok: bool, msg: string,
       identity: string] {.closure.}
     ## The `mcp_cli.sign_in` step: `(ok, message, signed-in account)`.
@@ -120,6 +127,21 @@ proc callbackCode*(target: string): (bool, string) =
     if key == "error":
       return (false, decodeUrl(part[eq + 1 .. ^1]))
   return (false, "")
+
+proc callbackState*(target: string): string =
+  ## The `state=` out of a loopback redirect target, "" when absent.
+  ## The caller compares it against the state it issued for this
+  ## attempt (OAUTH): a missing or forged state fails closed before
+  ## any token exchange.
+  let q = target.find('?')
+  let query = if q >= 0: target[q + 1 .. ^1] else: target
+  for part in query.split('&'):
+    let eq = part.find('=')
+    if eq <= 0:
+      continue
+    if decodeUrl(part[0 ..< eq]) == "state":
+      return decodeUrl(part[eq + 1 .. ^1])
+  ""
 
 proc googleClient*(home: string): tuple[found: bool, client: JsonNode,
     source: string] =
@@ -148,24 +170,42 @@ proc googleConsentScopes*(): seq[string] =
   @[googleScope] & gmailScopes
 
 
-proc googleAuthUrl*(client: JsonNode, redirectUri: string): string =
+proc googleAuthUrl*(client: JsonNode, redirectUri: string,
+    state = "", challenge = ""): string =
   ## The consent URL for the loopback flow (offline scope, so the cached
-  ## token carries a refresh token).
+  ## token carries a refresh token). OAUTH (OCR slice 3): `state` binds
+  ## the callback to this attempt and the S256 `challenge` binds the
+  ## exchange to this browser run (PKCE) — both omitted only by callers
+  ## that predate the flow. An `auth_uri` from `credentials.json` that
+  ## is not on Google's https allowlist falls back to Google's own
+  ## endpoint instead of opening the browser wherever a tampered file
+  ## points.
   let authUri = block:
     let u = client.jget("auth_uri").getStr()
-    if u.len > 0: u else: googleAuthUri
-  authUri & "?client_id=" & encodeUrl(client.jget("client_id").getStr()) &
+    if u.len > 0 and googleAuthEndpointOk(u): u else: googleAuthUri
+  result = authUri & "?client_id=" &
+    encodeUrl(client.jget("client_id").getStr()) &
     "&redirect_uri=" & encodeUrl(redirectUri) &
     "&response_type=code&scope=" & encodeUrl(googleConsentScopes().join(" ")) &
     "&access_type=offline&prompt=consent"
+  if state.len > 0:
+    result &= "&state=" & encodeUrl(state)
+  if challenge.len > 0:
+    result &= "&code_challenge=" & encodeUrl(challenge) &
+      "&code_challenge_method=S256"
 
-proc googleExchangeBody*(client: JsonNode, code, redirectUri: string): string =
+proc googleExchangeBody*(client: JsonNode, code, redirectUri: string,
+    verifier = ""): string =
   ## The `application/x-www-form-urlencoded` code-for-token POST body.
-  "code=" & encodeUrl(code) &
+  ## The PKCE `code_verifier` rides here — back-channel only, never
+  ## through the browser (OAUTH, OCR slice 3).
+  result = "code=" & encodeUrl(code) &
     "&client_id=" & encodeUrl(client.jget("client_id").getStr()) &
     "&client_secret=" & encodeUrl(client.jget("client_secret").getStr()) &
     "&redirect_uri=" & encodeUrl(redirectUri) &
     "&grant_type=authorization_code"
+  if verifier.len > 0:
+    result &= "&code_verifier=" & encodeUrl(verifier)
 
 proc googleConnect*(home: string, seams: GoogleSeams): string =
   ## Open the browser, get consent, cache the token — the ONE place a
@@ -179,6 +219,12 @@ proc googleConnect*(home: string, seams: GoogleSeams): string =
   let tokenUri = block:
     let u = client.jget("token_uri").getStr()
     if u.len > 0: u else: googleTokenUri
+  # OAUTH (OCR slice 3): the token endpoint from credentials.json is
+  # untrusted until validated — the exchange POSTs the client secret
+  # there. Refused before the listener binds or any browser opens.
+  if not googleTokenEndpointOk(tokenUri):
+    return "Google sign-in failed or was cancelled (untrusted token " &
+      "endpoint). Nothing was saved."
   # The listener holds its port BEFORE the browser exists, so the redirect
   # URI is a fact, not a hope. That is what keeps this to ONE window: a
   # consent page can never be asked twice, because there is nothing left to
@@ -190,7 +236,17 @@ proc googleConnect*(home: string, seams: GoogleSeams): string =
       return "Google sign-in failed or was cancelled (" & exc.msg &
         "). Nothing was saved."
   let redirectUri = "http://localhost:" & $listener.port
-  if not seams.openBrowser(googleAuthUrl(client, redirectUri)):
+  # OAUTH (OCR slice 3): a fresh state + PKCE pair per attempt. The
+  # state comes back on the redirect and is verified before any
+  # exchange; the verifier never leaves this process except in the
+  # back-channel POST. Google's installed-app flow carries both
+  # (`code_challenge` S256 is supported — same helpers as mcp.nim's
+  # OAuth flow).
+  let rng = if seams.randInt.isNil: liveRandInt else: seams.randInt
+  let attemptState = randomToken(32, rng)
+  let verifier = randomToken(64, rng)
+  if not seams.openBrowser(googleAuthUrl(client, redirectUri,
+      attemptState, pkceChallenge(verifier))):
     return "Google sign-in failed or was cancelled (no browser). " &
       "Nothing was saved."
   let target = listener.wait()
@@ -201,8 +257,11 @@ proc googleConnect*(home: string, seams: GoogleSeams): string =
     return "Google sign-in failed or was cancelled" &
       (if codeOrError.len > 0: " (" & codeOrError & ")" else: "") &
       ". Nothing was saved."
+  if callbackState(target) != attemptState:
+    return "Google sign-in failed or was cancelled (state mismatch). " &
+      "Nothing was saved."
   let (exchanged, doc) = seams.exchange(tokenUri,
-    googleExchangeBody(client, codeOrError, redirectUri))
+    googleExchangeBody(client, codeOrError, redirectUri, verifier))
   if not exchanged or doc.kind != JObject or
       doc.jget("access_token").getStr().len == 0:
     return "Google sign-in failed or was cancelled (token refused). " &
@@ -224,15 +283,38 @@ proc googleConnect*(home: string, seams: GoogleSeams): string =
     "scopes": googleConsentScopes(), "expiry": seams.nowUnix + expiresIn}
   let path = home / "google-token.json"
   let mailPath = home / "gmail-token.json"
+  # AWRITES (OCR slice 3): both replacements are staged privately
+  # (0600 temps beside their targets) before either is published, so
+  # a failure while preparing saves nothing, and a failure between
+  # the two renames is reported as the partial save it is — the old
+  # sequential truncating writes could halve a valid token file and
+  # still claim "Nothing was saved".
+  var stageGoogle = ""
+  var stageMail = ""
+  var published = 0
   try:
     createDir(home)
-    writeFile(path, $record)
+    stageGoogle = stageAtomicWrite(path, $record)
+    stageMail = stageAtomicWrite(mailPath, $record)
     # Mail gets its own copy. `gmail.nim` reads `gmail-token.json` and never
     # the calendar's file, so deleting one file revokes that capability alone.
     # Python runs a SECOND consent for mail; the port's single consent already
     # asks for both scopes, so the copy is the whole difference (design D3).
-    writeFile(mailPath, $record)
-  except IOError as exc:
+    publishAtomicWrite(stageGoogle, path)
+    inc published
+    stageGoogle = ""
+    publishAtomicWrite(stageMail, mailPath)
+    inc published
+    stageMail = ""
+  except IOError, OSError:
+    let exc = getCurrentException()
+    if stageGoogle.len > 0:
+      discardStage(stageGoogle)
+    if stageMail.len > 0:
+      discardStage(stageMail)
+    if published > 0:
+      return "Google sign-in failed or was cancelled (" & exc.msg &
+        "). A token file may have been saved — check " & path & "."
     return "Google sign-in failed or was cancelled (" & exc.msg &
       "). Nothing was saved."
   return "Google connected (via " & source & "): calendar read-only, " &
@@ -269,13 +351,13 @@ proc addMemoryServer*(home: string): tuple[status: string, spec: JsonNode] =
         retired = true
     if retired:
       spec["url"] = %memoryUrl
-      writeFile(config, pretty(data, 2) & "\n")
+      atomicWriteFile(config, pretty(data, 2) & "\n")
       return ("moved", spec)
     return ("conflict", spec)
   let spec = %*{"name": memoryName, "url": memoryUrl, "oauth": true}
   servers.add(spec)
   createDir(home)
-  writeFile(config, pretty(data, 2) & "\n")
+  atomicWriteFile(config, pretty(data, 2) & "\n")
   return ("added", spec)
 
 proc memoryConnect*(home: string, signIn: MemorySignInFn): string =
@@ -393,7 +475,7 @@ proc addTregServer*(home: string): tuple[status: string, spec: JsonNode] =
   let spec = %*{"name": tregName, "url": tregUrl, "oauth": true}
   servers.add(spec)
   createDir(home)
-  writeFile(config, pretty(data, 2) & "\n")
+  atomicWriteFile(config, pretty(data, 2) & "\n")
   return ("added", spec)
 
 proc tregConnect*(home: string, signIn: MemorySignInFn): string =
@@ -459,7 +541,7 @@ proc addEngramServer*(home: string): tuple[status: string, spec: JsonNode] =
   let spec = %*{"name": engramName, "command": "engram", "args": ["mcp"]}
   servers.add(spec)
   createDir(home)
-  writeFile(config, pretty(data, 2) & "\n")
+  atomicWriteFile(config, pretty(data, 2) & "\n")
   return ("added", spec)
 
 proc engramConnect*(home: string): string =
@@ -517,6 +599,14 @@ proc listenGoogleLoopbackLive*(): GoogleLoopback =
   var server = newAsyncHttpServer()
   var target = ""
   proc onReq(req: Request) {.async.} =
+    # OAUTH (OCR slice 3): only the redirect path ends the wait. The
+    # redirect URI is the bare loopback origin, so Google lands on
+    # "/"; anything else (a scanner, a favicon, a curious local page)
+    # is answered 404 and the listener keeps serving until the real
+    # callback or the deadline — the mcp.nim callback rule.
+    if req.url.path != "/":
+      await req.respond(Http404, "not found")
+      return
     let got = req.url.path &
       (if req.url.query.len > 0: "?" & req.url.query else: "")
     target = got

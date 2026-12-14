@@ -22,6 +22,7 @@
 
 import std/json
 import std/math
+import std/os
 import std/strutils
 import std/tables
 import std/unittest
@@ -777,6 +778,64 @@ suite "phase 7d1 voice command":
     assert prompts[1] == "recording — press Enter when done… "
     assert said[^1] == byeLine
     assert code == 0
+
+suite "phase 7d1 voice recording file (AWRITES)":
+  test "the STT wav is an exclusive 0600 temp, never the predictable per-pid path":
+    # AWRITES (OCR slice 3, rescan high): the recording went to
+    # `waku-voice-stt-<pid>.wav` via writeFile — world-readable under the
+    # umask and symlink-following, so a planted link at that guess sent
+    # the user's audio into an attacker's file. The exclusive seam mints
+    # an unpredictable 0600 name instead; the planted link and its
+    # victim survive untouched.
+    when defined(posix):
+      let predictable = getTempDir() / ("waku-voice-stt-" &
+        $getCurrentProcessId() & ".wav")
+      let victim = getTempDir() / ("waku-voice-victim-" &
+        $getCurrentProcessId() & ".txt")
+      if symlinkExists(predictable) or fileExists(predictable):
+        removeFile(predictable)
+      writeFile(victim, "victim-bytes")
+      createSymlink(victim, predictable)
+      var seenPath = ""
+      var seenPermsOk = false
+      var seenIsLink = true
+      let run: RunCommandFn =
+        proc(argv: seq[string], stdin: string): (int, string) {.closure.} =
+          if argv.len > 0 and argv[0] == "whisper-cli":
+            seenPath = argv[^1]
+            seenIsLink = symlinkExists(seenPath)
+            let perms = getFilePermissions(seenPath)
+            seenPermsOk = fpUserRead in perms and fpUserWrite in perms and
+              fpGroupRead notin perms and fpOthersRead notin perms
+            return (0, "book it")
+          return (0, "")
+      var presses = 0
+      var said: seq[string] = @[]
+      let collect: LogFn = proc(line: string) {.closure.} = said.add(line)
+      let code = voiceMain(envOf([("WAKU_STT_COMMAND", "whisper-cli"),
+          ("WAKU_MIC_COMMAND", "arecord -q"), ("WAKU_WAKE_WORD", "")]),
+        proc(text: string): string {.closure.} = "unused",
+        proc(): ExternalMic {.closure.} = nil,
+        run, logger = collect,
+        takeOf = proc(mic: ExternalMic): seq[float32] {.closure.} =
+          tone(0.1, shortUtteranceSamples + 10),
+        prompt = proc(msg: string) {.closure.} = discard,
+        readLineIn = proc(): string {.closure.} =
+          inc presses
+          if presses > 2:
+            raise newException(EOFError, "end of input")
+          return "")
+      assert code == 0
+      assert seenPath.len > 0, "the STT engine never saw a wav path"
+      assert seenPath != predictable, "the predictable spool path was used"
+      assert not seenIsLink, "the recording path was a symlink"
+      assert seenPermsOk, "the recording was not user-only (0600)"
+      assert not fileExists(seenPath), "the recording was left behind"
+      assert readFile(victim) == "victim-bytes",
+        "the planted symlink was followed into its victim"
+      assert symlinkExists(predictable), "the planted link was consumed"
+      removeFile(predictable)
+      removeFile(victim)
 
 suite "phase 7d1 voice recorder recycling":
   test "the scanner asks for a recycle once per window":
