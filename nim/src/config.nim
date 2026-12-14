@@ -11,6 +11,7 @@
 ## until their phases.
 
 import std/os
+import std/strtabs
 import std/strutils
 import std/syncio
 import std/tables
@@ -174,6 +175,43 @@ proc envOrDefault*(name, fallback: string): string =
   ## dashboard — a hand-edited .env just omits the line.
   let raw = getEnv(name).strip()
   if raw.len == 0: fallback else: raw
+
+const delegateEnvAllowList* = [
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE",
+    "TERM", "TMPDIR", "TEMP", "TMP", "TZ", "EDITOR", "VISUAL",
+    "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+    "SSH_AUTH_SOCK", "NO_COLOR", "COLORTERM", "PI_CODING_AGENT_DIR",
+    "WAKU_DELEGATE_ENV_DENY"]
+  ## The session vars a delegate subprocess legitimately needs: tool
+  ## lookup, home (pi's own auth/config live under it — credentials are
+  ## read from ITS files, never forwarded in env), locale, terminal
+  ## and display session. Prefixes `LC_*` and `XDG_*` ride along too.
+  ## Everything else stays in the parent. The ONE definition (slice 9b
+  ## hoist): `experimental.delegateEnv` and `run_command.runDelegateEnv`
+  ## both delegate here, so the pi/auto-run spawns and the read-only
+  ## terminal child share a single env policy — before the hoist each
+  ## module carried its own copy and they drifted apart.
+
+proc delegateChildEnv*(deny: string): StringTableRef =
+  ## The environment a delegate child spawns with: an ALLOWLIST copy of
+  ## the process env (OCR slice 9, CFGENV), minus any allowlisted names
+  ## `deny` — the `WAKU_DELEGATE_ENV_DENY` list, comma-separated exact
+  ## (case-sensitive) names — additionally removes. Read at call time
+  ## by `liveDelegateEnv`/`runDelegateEnv`, never cached. The deny var
+  ## itself is allowlisted and propagates, so a nested delegate
+  ## inherits the same policy instead of silently losing it. Before
+  ## slice 9 this copied the ENTIRE environment minus the deny list,
+  ## forwarding every provider key and token to pi, to the auto-run
+  ## python executing pi-generated code, and to run_command children.
+  result = newStringTable()
+  var denied: seq[string] = @[]
+  for name in deny.split(','):
+    if name.strip().len > 0:
+      denied.add(name.strip())
+  for key, value in envPairs():
+    if (key in delegateEnvAllowList or key.startsWith("LC_") or
+        key.startsWith("XDG_")) and key notin denied:
+      result[key] = value
 
 proc loadFromEnv*(s: var Settings) =
   ## Read the `WAKU_*` env vars into `s`, keeping the sensible default

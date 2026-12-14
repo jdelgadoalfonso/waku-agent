@@ -180,12 +180,34 @@ suite "run_command allowlist":
     assert "exit 2" in runRead(run, ws, "ls", @[], ws, 20)
 
 suite "run_command env":
-  test "the deny list is honored at call time":
-    withEnv({"RC_SECRET": "hunter2",
+  test "only allowlisted vars reach a run_command child, deny or no deny":
+    # Slice 9b (CFGENV twin): this helper used to copy the ENTIRE parent
+    # environment minus the deny list, so a planted secret reached the
+    # child whenever the deny list was empty. It now shares
+    # `experimental.delegateEnv`'s allowlist (hoisted to config.nim):
+    # the secret is absent deny-or-no-deny, allowlisted PATH survives,
+    # and the deny var itself still propagates.
+    withEnv({"RC_SECRET": "hunter2", "PATH": "/sentinel/path",
         "WAKU_DELEGATE_ENV_DENY": "RC_SECRET"}):
       let env = runDelegateEnv()
       assert not env.hasKey("RC_SECRET")
       assert env.hasKey("WAKU_DELEGATE_ENV_DENY")
-    withEnv({"RC_SECRET": "hunter2",
+      assert env.hasKey("PATH")
+      assert env["PATH"] == "/sentinel/path"
+    withEnv({"RC_SECRET": "hunter2", "PATH": "/sentinel/path",
         "WAKU_DELEGATE_ENV_DENY": ""}):
-      assert runDelegateEnv().hasKey("RC_SECRET")
+      let env = runDelegateEnv()
+      assert not env.hasKey("RC_SECRET")
+      assert env.hasKey("PATH")
+
+  test "the deny list is honored at call time for allowlisted vars":
+    withEnv({"PATH": "/p", "HOME": "/h",
+        "WAKU_DELEGATE_ENV_DENY": "PATH"}):
+      let env = runDelegateEnv()
+      assert not env.hasKey("PATH")
+      assert env.hasKey("HOME")
+      assert env["HOME"] == "/h"
+    # Parity with experimental.delegateEnv: deny names match exactly,
+    # case included — `path` does not remove the allowlisted `PATH`.
+    withEnv({"PATH": "/p", "WAKU_DELEGATE_ENV_DENY": "path"}):
+      assert runDelegateEnv().hasKey("PATH")

@@ -11,6 +11,7 @@ import std/os
 import std/strtabs
 import std/strutils
 
+import ./config
 import ./tools
 import ./wire
 
@@ -34,20 +35,20 @@ type
   RunRunner* = proc(argv: seq[string], workdir: string,
       timeoutSec: int): ProcResult {.closure.}
     ## One command invocation. Tests inject recordings; the live
-    ## adapter calls `runProcess` with the deny-filtered environment.
+    ## adapter calls `runProcess` with the allowlisted delegate environment.
 
 proc runDelegateEnv*(): StringTableRef =
-  ## Copy of the process environment minus `WAKU_DELEGATE_ENV_DENY`
-  ## (comma-separated, exact names). Mirrors `experimental.delegateEnv`
-  ## without the import cycle (experimental will own the tool wiring).
-  result = newStringTable()
-  var denied: seq[string] = @[]
-  for name in getEnv("WAKU_DELEGATE_ENV_DENY").split(','):
-    if name.strip().len > 0:
-      denied.add(name.strip())
-  for key, value in envPairs():
-    if key notin denied:
-      result[key] = value
+  ## The environment a run_command child spawns with: the shared
+  ## ALLOWLIST policy in `config.delegateChildEnv` (slice 9b hoist;
+  ## deny list `WAKU_DELEGATE_ENV_DENY` read at call time, exact names).
+  ## This used to be a private copy of the old full-copy-minus-deny
+  ## helper — kept separate to avoid an import cycle with
+  ## experimental — which drifted: slice 9 allowlisted experimental's
+  ## pi/auto-run spawns while this twin still forwarded the entire
+  ## parent environment (provider keys included) to every child. The
+  ## shared home is `config` (stdlib-only imports), so neither module
+  ## needs the other and there is exactly one env policy.
+  delegateChildEnv(getEnv("WAKU_DELEGATE_ENV_DENY"))
 
 proc canonPath*(path: string): string =
   ## Canonical form for containment: absolute, with `.`/`..` folded
