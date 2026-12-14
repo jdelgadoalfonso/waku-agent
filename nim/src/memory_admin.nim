@@ -132,6 +132,19 @@ proc updateSoul*(home, rule: string): string =
   ## Length is counted in runes (Python counts code points, not bytes).
   var r = rule.strip().strip(leading = true, trailing = false, chars = {'-'})
   r = r.strip()
+  # Exactly one bullet line (INJEXT): every whitespace/control run --
+  # CR/LF included -- collapses to one space, so a rule can never forge
+  # a heading, a fake bullet or a new section in SOUL.md. The "- "
+  # prefix below then keeps even a leading "##" inside the bullet.
+  var flat = ""
+  for c in r:
+    if c in {' ', '\t', '\r', '\n', '\v', '\f'} or ord(c) < 32 or
+        ord(c) == 127:
+      if flat.len > 0 and not flat.endsWith(' '):
+        flat.add ' '
+    else:
+      flat.add c
+  r = flat.strip()
   if r.len == 0:
     return "Nothing to add."
   var text = loadSoul(home)
@@ -246,13 +259,22 @@ proc createSkill*(home, name, description, body: string,
   for d in bundledDirs:
     if fileExists(d / slug / "SKILL.md"):
       return "A skill named '" & slug & "' already exists — pick another name."
-  let text = "---\nname: " & slug & "\ndescription: " & description.strip() &
+  let desc = description.strip()
+  # The schema promises a one-line description, and the frontmatter
+  # parsers read one field per line (INJEXT): a line break here would
+  # inject a `tasks:` key, a duplicate field or an early `---` closing
+  # the block. Refuse it instead of letting `validSkillText` pass on
+  # the injected shape.
+  if '\n' in desc or '\r' in desc:
+    return "Description must be a single line — remove the line breaks " &
+      "and try again."
+  let text = "---\nname: " & slug & "\ndescription: " & desc &
     "\n---\n\n" & body.strip() & "\n"
   if not validSkillText(text):
     return "That didn't validate — description must be present and non-trivial."
   createDir(parentDir(dest))
   writeFile(dest, text)
-  return "Created skill '" & slug & "'. It will trigger on: " & description.strip()
+  return "Created skill '" & slug & "'. It will trigger on: " & desc
 
 proc makeSaveNoteTool*(db: DbConn, remember: notes.Remember = nil): Tool =
   Tool(name: "save_note",

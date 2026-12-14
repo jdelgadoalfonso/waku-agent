@@ -90,6 +90,30 @@ suite "browse sessions":
     assert parseSetCookiePair("sid=abc; Path=/") == ("sid", "abc")
     assert parseSetCookiePair("bad") == ("", "")
 
+  test "cookie attributes parse structurally, not by substring":
+    var s = newBrowseSession("s1", 1000, "https://a.example/")
+    # The substring lives in the VALUE: this stores, it does not expire.
+    applySetCookies(s, "a.example", @["sid=max-age=0; Path=/"])
+    assert cookieHeaderFor(s, "a.example") == "sid=max-age=0"
+    # Spaced attribute syntax still expires the pair.
+    applySetCookies(s, "a.example", @["sid=abc; Max-Age = 0"])
+    assert cookieHeaderFor(s, "a.example") == ""
+    applySetCookies(s, "a.example", @["sid=abc; Max-Age=3600"])
+    assert cookieHeaderFor(s, "a.example") == "sid=abc"
+    applySetCookies(s, "a.example", @["sid=abc; Max-Age=-1"])
+    assert cookieHeaderFor(s, "a.example") == ""
+
+  test "crafted cookie names and loaded values cannot forge pairs":
+    var s = newBrowseSession("s1", 1000, "https://a.example/")
+    applySetCookies(s, "a.example", @["bad|name=v; Path=/"])
+    assert cookieHeaderFor(s, "a.example") == ""
+    s.cookies["a.example|good"] = "v; injected=1"
+    assert cookieHeaderFor(s, "a.example") == ""
+    s.cookies["a.example|good"] = "v\r\nInjected: 1"
+    assert cookieHeaderFor(s, "a.example") == ""
+    s.cookies["a.example|good"] = "v"
+    assert cookieHeaderFor(s, "a.example") == "good=v"
+
   test "prune drops old sessions and caps count":
     let home = tmpHome()
     discard saveBrowseSession(home, newBrowseSession("old-1", 1000, "https://example.com/"))

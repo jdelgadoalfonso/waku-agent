@@ -111,6 +111,49 @@ proc loadBrowseSession*(home, id: string): tuple[ok: bool,
     return (false, BrowseSession())
   return (true, s)
 
+proc cookieNameOk(name: string): bool =
+  ## A cookie name that can be emitted raw after the `host|` jar key:
+  ## no separators (`|`, `;`, `,`, `=`, `"`), whitespace or controls, so
+  ## a crafted name cannot misattribute the pair or forge a second one
+  ## in the `Cookie:` header (INJEXT).
+  if name.len == 0:
+    return false
+  for c in name:
+    if c in {' ', '|', ';', ',', '=', '"'} or ord(c) < 32 or ord(c) == 127:
+      return false
+  true
+
+proc cookieValueOk(value: string): bool =
+  ## A cookie value safe to emit raw: no `;` pair separator and no
+  ## controls/CR/LF. `=` stays legal (base64 padding is common).
+  for c in value:
+    if c == ';' or ord(c) < 32 or ord(c) == 127:
+      return false
+  true
+
+proc setCookieExpired(header: string): bool =
+  ## Structured attribute parse: only the segments after the first `;`
+  ## are attributes, each read as a trimmed `name=value`. A `Max-Age`
+  ## of 0 or less expires the pair; the same substring inside the cookie
+  ## value or another attribute is just text (the old whole-header
+  ## substring search false-positived there and missed spaced forms).
+  let segments = header.split(';')
+  if segments.len < 2:
+    return false
+  for segment in segments[1 .. ^1]:
+    let attr = segment.strip()
+    let eq = attr.find('=')
+    if eq < 0:
+      continue
+    if attr[0 ..< eq].strip().toLowerAscii() != "max-age":
+      continue
+    try:
+      if parseInt(attr[eq + 1 .. ^1].strip()) <= 0:
+        return true
+    except ValueError:
+      discard
+  false
+
 proc parseSetCookiePair*(header: string): tuple[name, value: string] =
   ## The pair before the first `;` (`sid=abc` from
   ## `sid=abc; Path=/; HttpOnly`). ("","") when there is no usable pair.
@@ -121,7 +164,7 @@ proc parseSetCookiePair*(header: string): tuple[name, value: string] =
     return ("", "")
   let name = pair[0 ..< eq].strip()
   let value = pair[eq + 1 .. ^1].strip()
-  if name.len == 0 or ' ' in name or ';' in name or '=' in name:
+  if not cookieNameOk(name) or not cookieValueOk(value):
     return ("", "")
   return (name, value)
 
@@ -133,8 +176,13 @@ proc cookieHeaderFor*(s: BrowseSession, host: string): string =
     let bar = k.find('|')
     if bar < 0:
       continue
-    if k[0 ..< bar] == h and v.len > 0:
-      pairs.add(k[bar + 1 .. ^1] & "=" & v)
+    # Emission is the choke point for jars loaded from disk too: a
+    # stored name/value that could forge another pair (or another
+    # header) is skipped, never joined raw into the `Cookie:` value.
+    let name = k[bar + 1 .. ^1]
+    if k[0 ..< bar] == h and v.len > 0 and cookieNameOk(name) and
+        cookieValueOk(v):
+      pairs.add(name & "=" & v)
   pairs.sort()
   return pairs.join("; ")
 
@@ -145,13 +193,16 @@ proc applySetCookies*(s: var BrowseSession, host: string,
   let h = host.strip().toLowerAscii()
   if h.len == 0:
     return
+  for c in h:
+    # A `|` here would forge the `host|name` jar key's boundary.
+    if c == '|' or ord(c) <= 32 or ord(c) == 127:
+      return
   for header in setCookies:
     let (name, value) = parseSetCookiePair(header)
     if name.len == 0:
       continue
     let key = h & "|" & name
-    let low = header.toLowerAscii()
-    if value.len == 0 or "max-age=0" in low:
+    if value.len == 0 or setCookieExpired(header):
       s.cookies.del(key)
     else:
       s.cookies[key] = value

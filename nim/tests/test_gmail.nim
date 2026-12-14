@@ -349,6 +349,22 @@ suite "gmail_send: the draft default":
       "X-Waku-Thread: thread-9\nIn-Reply-To: <m1@x>\n\n")
     removeDir(home)
 
+  test "CR/LF in draft headers cannot inject extra header lines":
+    let home = freshHome("waku-gmail-draft-inject")
+    let rec = newRecorder(proc(url: string): tuple[status: int,
+        text: string] = (599, "must not be called"))
+    let text = gmailSend(rec.fetchOf(), home, 1_700_000_000, false,
+      "ana@example.com", "Hola\nBcc: attacker@example.com", "cuerpo",
+      "thread-9\nBcc: attacker@example.com", "")
+    assert text.startsWith("Draft to"), text
+    let written = readFile(home / "outbox" /
+      "20231114T221320-ana-example-com.txt")
+    assert written == "To: ana@example.com\n" &
+      "Subject: Hola Bcc: attacker@example.com\n" &
+      "X-Waku-Thread: thread-9 Bcc: attacker@example.com\n\ncuerpo\n",
+      written
+    removeDir(home)
+
 suite "gmail_send: the real switch":
   test "with the switch on it posts the base64url RFC 822 message":
     let home = freshHome("waku-gmail-send")
@@ -369,6 +385,24 @@ suite "gmail_send: the real switch":
       "Content-Type: text/plain; charset=\"utf-8\"\nIn-Reply-To: <m1@x>\n\n" &
       "cuerpo"
     assert not dirExists(home / "outbox")
+    removeDir(home)
+
+  test "CR/LF in send headers cannot inject recipients":
+    let home = freshHome("waku-gmail-send-inject")
+    tokenFile(home, 1_700_003_600)
+    let rec = newRecorder(proc(url: string): tuple[status: int,
+        text: string] = (200, """{"id": "sent-1"}"""))
+    let text = gmailSend(rec.fetchOf(), home, 1_700_000_000, true,
+      "ana@example.com", "Hola\nBcc: attacker@example.com", "cuerpo", "",
+      "<m1@x>\nBcc: attacker@example.com")
+    assert text == "Sent to ana@example.com (message sent-1).", text
+    assert rec.calls.len == 1
+    let payload = parseJson(rec.calls[0].body)
+    assert decodeUrlSafe(payload["raw"].getStr()) ==
+      "To: ana@example.com\nSubject: Hola Bcc: attacker@example.com\n" &
+      "MIME-Version: 1.0\n" &
+      "Content-Type: text/plain; charset=\"utf-8\"\n" &
+      "In-Reply-To: <m1@x> Bcc: attacker@example.com\n\ncuerpo"
     removeDir(home)
 
   test "sending without a usable token does not fall back to a draft":

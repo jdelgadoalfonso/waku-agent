@@ -669,12 +669,19 @@ proc checkJudgmentKey*(key: string): string =
   ## The validation half of `save_key` (persistence stays with the
   ## dashboard's dotenv writer): "" when acceptable, else the error.
   ## The key is the user's — written to their `.env`, never logged.
+  ## Whitespace and controls are refused too (INJEXT): the dotenv
+  ## writers add no quoting, so an interior line break in a pasted key
+  ## would inject extra `.env` lines -- and real API keys never
+  ## contain whitespace.
   if key.strip().len == 0:
     return "paste a key first"
   for c in key:
     if ord(c) > 127:
       return "that key has a non-ASCII character in it -- check for " &
         "a smart quote"
+    if ord(c) <= 32 or ord(c) == 127:
+      return "that key has a space or control character in it -- " &
+        "check for a line break"
   ""
 
 proc judgmentBoardPath*(home: string): string =

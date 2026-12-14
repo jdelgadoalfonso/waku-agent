@@ -904,6 +904,18 @@ suite "phase 5d2 providerCanServe and adoptable":
       envOf([("WAKU_PROVIDER", "anthropic"),
              ("ANTHROPIC_API_KEY", "k")]), provs)
 
+  test "a value with a line break cannot inject dotenv entries":
+    let dir = tmpDir5d2("apply-dotenv-inject")
+    var env = envOf([])
+    let res = applyIntegration("telegram",
+      envOf([("TELEGRAM_ALLOWED_USER", "you\nINJECTED_EVIL=1")]), @[], env,
+      newHealthStore(dir), dir / ".env", emptyProbes(), @[], false, linuxOs)
+    assert not res.ok
+    assert res.error == "invalid dotenv entry", res.error
+    assert "TELEGRAM_ALLOWED_USER" notin env
+    assert not fileExists(dir / ".env") or
+      "INJECTED_EVIL" notin readFile(dir / ".env")
+
 suite "phase 5d2 applyProvider":
   test "unknown provider is rejected":
     let dir = tmpDir5d2("prov-unknown")
@@ -1009,6 +1021,19 @@ suite "phase 5d2 applyProvider":
     assert found
     assert got.state == error
     assert got.message == "Saved without a successful test"
+
+  test "a provider key with a line break cannot inject dotenv entries":
+    let dir = tmpDir5d2("prov-dotenv-inject")
+    var env = envOf([])
+    let res = applyProvider("anthropic", testProviders, env,
+      newHealthStore(dir), dir / ".env", dir, okProbe(),
+      key = "k1\nWAKU_PROVIDER=attacker")
+    assert not res.ok
+    assert res.error == "invalid dotenv entry", res.error
+    assert "WAKU_PROVIDER" notin env
+    assert "ANTHROPIC_API_KEY" notin env
+    assert not fileExists(dir / ".env") or
+      "attacker" notin readFile(dir / ".env")
 
 suite "phase 5d2 applyProviderDisabled":
   test "disable, re-enable and the current-provider guard":

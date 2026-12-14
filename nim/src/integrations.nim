@@ -26,7 +26,10 @@
 ##   apply/test path runs offline. `Phase 5d2.`
 ## - Minimal dotenv writer: `NAME=value` lines, verbatim, no quoting and no
 ##   `export` preservation (python-dotenv quotes on write). Appended keys go
-##   in sorted order for determinism.
+##   in sorted order for determinism. Because there is no quoting, a name
+##   or value carrying CR/LF/NUL is rejected before the file is touched
+##   (`validDotenvEntry`, INJEXT) -- a supplied value can never inject
+##   extra dotenv entries.
 ## - No pip-extra installed check on the apply path either (single binary).
 ## - Provider probes are caller-injected per key; the built-in HTTP/catalog
 ##   probe bodies (`_tavily_probe`, `_provider_probe`, ...) are not ported —
@@ -1010,11 +1013,34 @@ proc dotenvKeyOf(line: string): string =
     return ""
   s[0 ..< eq].strip()
 
+proc validDotenvEntry(name, value: string): bool =
+  ## One `NAME=value` line the verbatim writer can emit safely: a name
+  ## with no `=`, whitespace or controls, and a value with no CR, LF or
+  ## NUL. Anything else would let a user-supplied value (key, model,
+  ## URL, custom key) inject extra dotenv entries on the next load.
+  if name.len == 0 or '=' in name:
+    return false
+  for c in name:
+    if ord(c) <= 32 or ord(c) == 127:
+      return false
+  for c in value:
+    if c == '\r' or c == '\n' or c == '\0':
+      return false
+  true
+
 proc applyDotenvEdits(path: string, updates: Table[string, string],
     clear: seq[string]) =
   ## Minimal dotenv set/unset: rewrite matching `NAME=` lines in place,
   ## append missing names in sorted order, drop cleared names, keep every
   ## other byte. A no-op edit leaves the file (and its absence) alone.
+  ## Invalid entries raise before the file is touched, so both apply
+  ## paths roll back to the pre-write contents unchanged (INJEXT).
+  for name, value in updates:
+    if not validDotenvEntry(name, value):
+      raise newException(ValueError, "invalid dotenv entry")
+  for name in clear:
+    if not validDotenvEntry(name, ""):
+      raise newException(ValueError, "invalid dotenv entry")
   if updates.len == 0 and clear.len == 0:
     return
   var lines: seq[string] = @[]

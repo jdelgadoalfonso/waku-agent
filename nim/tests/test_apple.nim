@@ -44,6 +44,13 @@ suite "apple dates":
     assert parseAppleDate("whenever")[0] == false
     assert parseAppleDate("July 30 at teatime")[0] == false
 
+  test "the narrow no-break space before AM/PM parses (U+202F)":
+    # macOS emits U+202F (decimal 8239) between seconds and AM/PM;
+    # the old code replaced U+8239, a CJK character that never occurs.
+    assert parseAppleDate(
+      "Thursday, July 30, 2026 at 1:00:00\u202FPM") ==
+      (true, "2026-07-30 13:00")
+
 suite "apple calendar":
   test "rows outside the window are dropped":
     let seams = stubSeams([("Calendar", (true,
@@ -65,6 +72,53 @@ suite "apple calendar":
     let now = parse("2026-07-30T00:00:00", "yyyy-MM-dd'T'HH:mm:ss")
     assert readAppleCalendar(seams, "Work", 7, now) ==
       "No events in that window."
+
+suite "apple script quoting (INJEXT)":
+  type SeenBox = ref object
+    script: string
+  proc capturingSeams(box: SeenBox): AppleSeams =
+    AppleSeams(hostOs: "macosx",
+      run: proc(script: string, timeoutSec: int): tuple[ok: bool,
+          text: string] {.closure.} =
+        box.script = script
+        (true, ""),
+      isRunning: proc(app: string): bool = true,
+      launch: proc(app: string) = discard)
+
+  test "a reminder title and due date stay single string literals":
+    let box = SeenBox(script: "")
+    let seams = capturingSeams(box)
+    var seen = ""
+    discard createAppleReminder(seams,
+      "a\" & (do shell script \"id\") & \"b",
+      "Mon\" & (do shell script \"id\") & \"")
+    seen = box.script
+    assert "a\\\" & (do shell script \\\"id\\\") & \\\"b" in seen,
+      seen
+    assert "\"a\" & (do shell script \"id\")" notin seen, seen
+    assert seen.count('\n') == 0, seen
+    discard createAppleReminder(seams, "trail\\")
+    seen = box.script
+    assert "name:\"trail\\\\\"" in seen, seen
+
+  test "a note title and body stay a single string expression":
+    let box = SeenBox(script: "")
+    let seams = capturingSeams(box)
+    discard createAppleNote(seams, "t\"itle", "body\\\nline2")
+    let seen = box.script
+    assert "t\\\"itle" in seen, seen
+    assert "body\\\\" in seen, seen
+    assert "\" & linefeed & \"" in seen, seen
+    assert seen.count('\n') == 0, seen
+
+  test "a calendar name stays a single string literal":
+    let box = SeenBox(script: "")
+    let seams = capturingSeams(box)
+    let now = parse("2026-07-30T00:00:00", "yyyy-MM-dd'T'HH:mm:ss")
+    discard readAppleCalendar(seams, "Evil\"Calendar", 7, now)
+    let seen = box.script
+    assert "tell calendar \"Evil\\\"Calendar\"" in seen, seen
+    assert "out & \"Evil\\\"Calendar\"" in seen, seen
 
 suite "apple mail, reminders, notes":
   test "mail passes the raw listing through":

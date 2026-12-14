@@ -36,6 +36,28 @@ type
     isRunning*: proc(app: string): bool {.closure.}
     launch*: proc(app: string) {.closure.}
 
+proc appleStringExpr(s: string): string =
+  ## One AppleScript string expression carrying arbitrary text: backslash
+  ## escaped first, then the double quote; CR/LF/TAB become `return` /
+  ## `linefeed` / `tab` concatenation (AppleScript has no `\n` escape),
+  ## other controls flatten to a space. The result is always a single
+  ## literal, so tool/model text can never terminate the string and
+  ## inject script (INJEXT).
+  result = "\""
+  for c in s:
+    case c
+    of '\\': result.add "\\\\"
+    of '"': result.add "\\\""
+    of '\n': result.add "\" & linefeed & \""
+    of '\r': result.add "\" & return & \""
+    of '\t': result.add "\" & tab & \""
+    else:
+      if ord(c) < 32 or ord(c) == 127:
+        result.add ' '
+      else:
+        result.add c
+  result.add "\""
+
 proc appleGuard*(seams: AppleSeams): string =
   ## "" when tools may run, else the macOS-only sentence — the `_osa`
   ## platform guard, checked before any seam runs. `hostOs` speaks Nim
@@ -94,7 +116,10 @@ proc parseAppleDate*(raw: string): tuple[ok: bool, stamp: string] =
   if at < 0:
     return (false, "")
   let dayPart = text[0 ..< at].strip()
-  var timePart = text[at + 4 .. ^1].strip().replace("\u8239", " ")
+  # Decimal 8239 is U+202F, the narrow no-break space macOS puts before
+  # AM/PM; `"\u8239"` would be the hex escape for U+8239, a CJK character
+  # that never occurs in this text (the old, no-op replacement).
+  var timePart = text[at + 4 .. ^1].strip().replace("\u202F", " ")
   let comma = dayPart.rfind(',')
   if comma < 0:
     return (false, "")
@@ -169,12 +194,13 @@ proc readAppleCalendar*(seams: AppleSeams, calendars: string,
       "to return name of every calendar'` to see the names."
   var blocks: seq[string] = @[]
   for c in cals:
-    blocks.add("  try\n    tell calendar \"" & c & "\"\n" &
+    let quoted = appleStringExpr(c)
+    blocks.add("  try\n    tell calendar " & quoted & "\n" &
       "      set _su to summary of every event\n" &
       "      set _st to start date of every event\n" &
       "      repeat with i from 1 to (count of _su)\n" &
-      "        set out to out & \"" & c &
-      "\" & \"\\t\" & (item i of _su) & \"\\t\" & ((item i of _st) as " &
+      "        set out to out & " & quoted &
+      " & \"\\t\" & (item i of _su) & \"\\t\" & ((item i of _st) as " &
       "string) & linefeed\n" &
       "      end repeat\n    end tell\n  end try")
   let script = "set out to \"\"\ntell application \"Calendar\"\n" &
@@ -226,9 +252,9 @@ proc readAppleMail*(seams: AppleSeams, hours = 48,
 proc createAppleReminder*(seams: AppleSeams, title: string;
     due = ""): string =
   ## One reminder in Apple Reminders, like `create_reminder`.
-  var props = "name:\"" & title & "\""
+  var props = "name:" & appleStringExpr(title)
   if due.len > 0:
-    props &= ", due date:(date \"" & due & "\")"
+    props &= ", due date:(date " & appleStringExpr(due) & ")"
   let (ok, res) = osa(seams,
     "tell application \"Reminders\" to make new reminder with properties {" &
     props & "}", osaSlowTimeoutSec, "Reminders")
@@ -239,10 +265,10 @@ proc createAppleReminder*(seams: AppleSeams, title: string;
 proc createAppleNote*(seams: AppleSeams, title: string;
     body = ""): string =
   ## One note in Apple Notes, like `create_note`.
-  let safe = (title & "\n" & body).replace("\"", "'")
+  let expr = appleStringExpr(title & "\n" & body)
   let (ok, res) = osa(seams,
     "tell application \"Notes\" to make new note at folder \"Notes\" " &
-    "with properties {body:\"" & safe & "\"}", osaSlowTimeoutSec, "Notes")
+    "with properties {body:" & expr & "}", osaSlowTimeoutSec, "Notes")
   if ok:
     return "Note created: " & title
   return "Note failed: " & res

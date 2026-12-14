@@ -228,13 +228,26 @@ proc draftPath*(home: string, to: string, nowUnix: int64): string =
     result = home / "outbox" / (draftStamp(nowUnix) & "-" &
       safeRecipient(to) & "-" & $n & ".txt")
 
+proc cleanHeaderField(s: string): string =
+  ## One RFC 822 header value on a single line: CR/LF and other control
+  ## characters become spaces, so a value copied from incoming mail can
+  ## never terminate its header and inject another one (`Bcc:`, a second
+  ## `To:`, a forged blank line) -- INJEXT, on both the draft and the
+  ## live-send paths. Benign values are returned byte-identical.
+  for c in s:
+    if ord(c) < 32 or ord(c) == 127:
+      result.add ' '
+    else:
+      result.add c
+
 proc draftText*(to, subject, body, threadId, inReplyTo: string): string =
   ## Headers a person can read and edit, then send themselves.
-  var headers = @["To: " & to, "Subject: " & subject]
+  var headers = @["To: " & cleanHeaderField(to),
+    "Subject: " & cleanHeaderField(subject)]
   if threadId.len > 0:
-    headers.add("X-Waku-Thread: " & threadId)
+    headers.add("X-Waku-Thread: " & cleanHeaderField(threadId))
   if inReplyTo.len > 0:
-    headers.add("In-Reply-To: " & inReplyTo)
+    headers.add("In-Reply-To: " & cleanHeaderField(inReplyTo))
   headers.join("\n") & "\n\n" & body & "\n"
 
 proc writeDraft*(home: string, nowUnix: int64, to, subject, body, threadId,
@@ -258,10 +271,11 @@ proc writeDraft*(home: string, nowUnix: int64, to, subject, body, threadId,
 proc rawMessage*(to, subject, body, inReplyTo: string): string =
   ## RFC 822 as Gmail's API wants it: base64url, no line wrapping of our own.
   ## Only text/plain — an HTML body this tool never wrote would be a guess.
-  var headers = @["To: " & to, "Subject: " & subject, "MIME-Version: 1.0",
+  var headers = @["To: " & cleanHeaderField(to),
+    "Subject: " & cleanHeaderField(subject), "MIME-Version: 1.0",
     "Content-Type: text/plain; charset=\"utf-8\""]
   if inReplyTo.len > 0:
-    headers.add("In-Reply-To: " & inReplyTo)
+    headers.add("In-Reply-To: " & cleanHeaderField(inReplyTo))
   let message = headers.join("\n") & "\n\n" & body
   message.encode().replace('+', '-').replace('/', '_')
 

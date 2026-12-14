@@ -3,6 +3,7 @@
 
 import std/json
 import std/os
+import std/sequtils
 import std/strutils
 import std/unittest
 
@@ -101,6 +102,41 @@ suite "phase 2b registry wiring":
     assert reg.execute("create_event", %*{"title": "X"}).startsWith(
       "create_event needs at least")
     db.close()
+    removeDir(home)
+
+suite "INJEXT ICS text escaping":
+  proc injectHome(name: string): string =
+    result = getTempDir() / name
+    if dirExists(result):
+      removeDir(result)
+    createDir(result)
+
+  test "title and attendees cannot forge ICS lines and round-trip":
+    let home = injectHome("waku-cal-ics-inject")
+    let title = "Meet, Inc; Q3\\plan\nEND:VEVENT\nBEGIN:VEVENT\n" &
+      "SUMMARY:forged"
+    let attendees = "amy@example.com, bob\\bob; x\nX-Evil: 1"
+    writeIcs(home, title, "2026-07-20T09:00", "2026-07-20T10:00",
+      attendees)
+    let lines = readFile(home / "calendar.ics").splitLines()
+    assert lines.count("BEGIN:VEVENT") == 1, lines.join("|")
+    assert lines.count("END:VEVENT") == 1, lines.join("|")
+    assert "SUMMARY:Meet\\, Inc\\; Q3\\\\plan\\nEND:VEVENT\\n" &
+      "BEGIN:VEVENT\\nSUMMARY:forged" in lines, lines.join("|")
+    assert "DESCRIPTION:attendees: amy@example.com\\, " &
+      "bob\\\\bob\\; x\\nX-Evil: 1" in lines, lines.join("|")
+    let listed = icsLocalEvents(home)
+    assert title in listed, listed
+    assert attendees in listed, listed
+    removeDir(home)
+
+  test "a newline in a start time cannot split the DTSTART line":
+    let home = injectHome("waku-cal-ics-inject-dt")
+    writeIcs(home, "x", "2026-07-20T09:00\nEND:VEVENT",
+      "2026-07-20T10:00", "")
+    let lines = readFile(home / "calendar.ics").splitLines()
+    assert lines.filterIt(it.len > 0).len == 10, lines.join("|")
+    assert lines.count("END:VEVENT") == 1, lines.join("|")
     removeDir(home)
 
 suite "S20 list_events from the home ICS (worker seam)":

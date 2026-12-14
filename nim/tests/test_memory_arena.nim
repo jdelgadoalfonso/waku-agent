@@ -324,6 +324,14 @@ suite "phase 8d judgment key":
     assert "ASCII" in checkJudgmentKey("clave-con-á")
     assert checkJudgmentKey("ts-live-key").len == 0
 
+  test "keys with whitespace or controls are refused before any write":
+    let injected = checkJudgmentKey("key\nINJECTED=1")
+    assert injected.len > 0
+    assert "control" in injected
+    assert checkJudgmentKey("key\rINJECTED=1").len > 0
+    assert checkJudgmentKey("key with space").len > 0
+    assert checkJudgmentKey("key\twith\ttab").len > 0
+
 suite "phase 8d judgment board":
   test "an empty home loads no runs":
     let root = freshDir("waku-jboard-empty")

@@ -31,19 +31,50 @@ import ./tools
 
 proc compactDt*(s: string): string =
   ## `2026-07-14T09:00` -> `20260714T090000`. Port of `_write_ics.dt`.
+  ## CR/LF are dropped too: a line break here would split the DTSTART /
+  ## DTEND property and could forge further ICS lines (INJEXT).
   result = s.replace("-", "").replace(":", "")
+    .replace("\r", "").replace("\n", "")
   if s.len == 16:
     result.add("00")
+
+proc icsEscapeText(s: string): string =
+  ## RFC 5545 TEXT escaping: backslash first, then `;` and `,`, then a
+  ## line break as the literal two characters `\n`. A value carrying
+  ## CR/LF, `BEGIN:VEVENT` or a forged trailer stays inside its own
+  ## property line (INJEXT). Benign text without those characters is
+  ## returned byte-identical.
+  result = s.replace("\\", "\\\\").replace(";", "\\;")
+    .replace(",", "\\,").replace("\r\n", "\\n")
+    .replace("\r", "\\n").replace("\n", "\\n")
+
+proc icsUnescapeText(s: string): string =
+  ## The parser's half of `icsEscapeText`: `\n`/`\N` back to a line
+  ## break, `\\`, `\,` and `\;` to the literal character. An unknown
+  ## escape (a pre-fix file's literal backslash) is kept verbatim.
+  var i = 0
+  while i < s.len:
+    if s[i] == '\\' and i + 1 < s.len:
+      case s[i + 1]
+      of 'n', 'N': result.add '\n'
+      of ',', ';', '\\': result.add s[i + 1]
+      else:
+        result.add s[i]
+        result.add s[i + 1]
+      i += 2
+    else:
+      result.add s[i]
+      inc i
 
 proc writeIcs*(home, title, start, finish, attendees: string) =
   ## Append a minimal VEVENT, keeping the file a valid VCALENDAR.
   ## Port of `_write_ics` (notes are NOT in the ICS, same as Python).
   let icsPath = home / "calendar.ics"
   let event = "BEGIN:VEVENT\n" &
-    "SUMMARY:" & title & "\n" &
+    "SUMMARY:" & icsEscapeText(title) & "\n" &
     "DTSTART:" & compactDt(start) & "\n" &
     "DTEND:" & compactDt(finish) & "\n" &
-    "DESCRIPTION:attendees: " & attendees & "\n" &
+    "DESCRIPTION:attendees: " & icsEscapeText(attendees) & "\n" &
     "END:VEVENT\n"
   var body: string
   if fileExists(icsPath):
@@ -143,7 +174,7 @@ proc icsLocalEvents*(home: string, start = "", finish = "",
       inEvent = false
     elif inEvent:
       if line.startsWith("SUMMARY:"):
-        cur.title = line[8 .. ^1]
+        cur.title = icsUnescapeText(line[8 .. ^1])
       elif line.startsWith("DTSTART:"):
         cur.start = expandedDt(line[8 .. ^1])
       elif line.startsWith("DTEND:"):
@@ -152,7 +183,7 @@ proc icsLocalEvents*(home: string, start = "", finish = "",
         var rest = line[12 .. ^1]
         if rest.startsWith("attendees:"):
           rest = rest[10 .. ^1]
-        cur.attendees = rest.strip(leading = true)
+        cur.attendees = icsUnescapeText(rest.strip(leading = true))
   let lo = if start.len > 0: start[0 ..< min(10, start.len)] else: ""
   let hi = if finish.len > 0:
              finish[0 ..< min(10, finish.len)] & "T23:59"
