@@ -334,6 +334,9 @@ suite "phase 8c compareStreamRun pipeline":
     removeDir(root)
 
   test "judge=true with no runner fails the race honestly":
+    # OCR slice 6: the completed race is persisted UNGRADED before the
+    # not-wired error, so the paid-for race can be regraded later
+    # instead of being thrown away.
     let root = freshDir("waku-arena-stjudgenil")
     var last = ""
     let race: RaceFn =
@@ -346,7 +349,9 @@ suite "phase 8c compareStreamRun pipeline":
       race, nil, "", "ts-now",
       proc(kind: string, ev: JsonNode) = last = $ev)
     assert "not wired" in last
-    assert loadRuns(root).len == 0
+    let runs = loadRuns(root)
+    assert runs.len == 1, "the race must be persisted before the error"
+    assert runs[0]["results"][0]["quality"].kind == JNull
     removeDir(root)
 
   test "a dying race ends done with no history write":
@@ -361,6 +366,71 @@ suite "phase 8c compareStreamRun pipeline":
       proc(kind: string, ev: JsonNode) = last = $ev)
     assert "race boom" in last
     assert loadRuns(root).len == 0
+    removeDir(root)
+
+suite "OCR slice 6 judging persists before and per grade (CLAIMSPERSIST)":
+  test "a judge dying mid-pass keeps the race and the grades already emitted":
+    let root = freshDir("waku-arena-stjudgeboom")
+    var last = ""
+    var graded = 0
+    let race: RaceFn =
+      proc(message: string, specs: seq[string], coding: bool,
+        emit: SseEmit): JsonNode =
+        result = newJArray()
+        result.add(fullResult("a:m1"))
+        result.add(fullResult("a:m2"))
+    let judge: JudgeFn =
+      proc(task, reply, judgeSpec: string, tools: JsonNode): JsonNode =
+        inc graded
+        if graded == 2:
+          raise newException(CatchableError, "judge boom")
+        %*{"score": 8.0}
+    compareStreamRun(root,
+      %*{"message": "hi", "models": ["a:m1", "a:m2"], "judge": true}, @[],
+      race, judge, "", "ts-now",
+      proc(kind: string, ev: JsonNode) = last = $ev)
+    assert "judge boom" in last
+    let runs = loadRuns(root)
+    assert runs.len == 1, "persist-before-judge: the race must survive"
+    assert runs[0]["results"][0]["quality"]["score"].getFloat() == 8.0,
+      "the grade emitted before the failure must already be persisted"
+    assert runs[0]["results"][1]["quality"].kind == JNull
+    removeDir(root)
+
+  test "an abstaining judge emits no grade frame and leaves quality null":
+    let root = freshDir("waku-arena-stjudgeabstain")
+    var kinds: seq[string] = @[]
+    let race: RaceFn =
+      proc(message: string, specs: seq[string], coding: bool,
+        emit: SseEmit): JsonNode =
+        result = newJArray()
+        result.add(fullResult("a:m"))
+    let judge: JudgeFn =
+      proc(task, reply, judgeSpec: string, tools: JsonNode): JsonNode =
+        newJNull()
+    compareStreamRun(root,
+      %*{"message": "hi", "models": ["a:m"], "judge": true}, @[],
+      race, judge, "", "ts-now",
+      proc(kind: string, ev: JsonNode) = kinds.add(kind))
+    assert "grade" notin kinds, $kinds
+    let runs = loadRuns(root)
+    assert runs.len == 1
+    assert runs[0]["results"][0]["quality"].kind == JNull
+    removeDir(root)
+
+  test "saveRuns publishes by rename, never through a symlink":
+    # history.jsonl as a symlink: the old in-place writeFile followed
+    # the link and overwrote its target; the atomic publish replaces
+    # the link itself and leaves the target byte-identical.
+    let root = freshDir("waku-arena-save-atomic")
+    createDir(root / "compare")
+    let victim = root / "victim.txt"
+    writeFile(victim, "keep me\n")
+    createSymlink(victim, root / "compare" / "history.jsonl")
+    appendRun(root, "hi", @[fullResult()], "ts-1")
+    assert readFile(victim) == "keep me\n", "the symlink target must survive"
+    assert not symlinkExists(root / "compare" / "history.jsonl")
+    assert loadRuns(root).len == 1
     removeDir(root)
 
 suite "phase 8c judge display name":

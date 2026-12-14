@@ -75,6 +75,15 @@ type
       ## The `event_id` of the last `add`, "" when there is nothing to wait
       ## for. Kept because `settle` has to be callable with no add in front
       ## of it (the arena's control contestant seeds nothing at all).
+    pendingEvents*: seq[string]
+      ## Every in-flight `event_id`, oldest first (OCR slice 6): the
+      ## single slot used to keep only the last add, so `settle`
+      ## reported true while an earlier extraction was still pending
+      ## or had failed.
+    pendingAddFailed*: bool
+      ## An `add` failed or answered ok with no event id: there is no
+      ## event to poll, so `settle` must say false once (and clear
+      ## this) instead of settling on a stale or absent event.
     send*: proc(verb, path, body: string): Mem0Result
     nowMs*: proc(): int64
     sleepMs*: proc(ms: int64)
@@ -224,20 +233,23 @@ proc factOf(row: JsonNode): StoreFact =
             source: rowSource(row),
             createdAt: if created.kind == JString: created.getStr() else: "")
 
-proc rememberEvent(c: Mem0Client, body: string) =
-  ## Keep the `event_id` of the last successful add so `settle` has something
-  ## to wait for. An add that failed leaves whatever was pending alone: a
-  ## settle that waited on an event from a previous add would be lying.
+proc rememberEvent(c: Mem0Client, body: string): bool =
+  ## Queue the `event_id` of a successful add so `settle` waits for
+  ## EVERY outstanding add, not just the last one. False when the body
+  ## carries no id: the caller records a failed add, because there is
+  ## no event to poll and settling true would be a lie.
   var parsed: JsonNode
   try:
     parsed = parseJson(body)
   except JsonParsingError:
-    return
+    return false
   for key in ["event_id", "id"]:
     let found = parsed.jget(key)
     if found.kind == JString and found.getStr().len > 0:
+      c.pendingEvents.add(found.getStr())
       c.pendingEvent = found.getStr()
-      return
+      return true
+  false
 
 proc trySend(c: Mem0Client, verb, path, body: string): Mem0Result =
   ## The send, with the contract's first rule applied ONCE so that no call
@@ -262,8 +274,14 @@ proc add*(c: Mem0Client, subject, content, source: string): Mem0Result =
   let answer = trySend(c, "POST", "/v3/memories/add/", $payload)
   # The event belongs to the CLIENT, not to whoever called add: recording it
   # here is what makes settle honest for any caller, not only the adapter.
+  # A failed add (or an ok answer with no event id) is recorded too:
+  # settle then reports the failure once instead of waiting on a stale
+  # event from a previous add — or nothing at all.
   if answer.ok:
-    c.rememberEvent(answer.body)
+    if not c.rememberEvent(answer.body):
+      c.pendingAddFailed = true
+  else:
+    c.pendingAddFailed = true
   answer
 
 proc search*(c: Mem0Client, query: string, topK = -1): Mem0Result =
@@ -321,20 +339,56 @@ proc settled*(body: string): bool =
       return found.getBool()
   false
 
-proc settle*(c: Mem0Client, timeoutMs: int): bool =
-  ## Ask the service whether the write landed, instead of watching a count
-  ## stop moving. No pending event means nothing to wait for, which is the
-  ## arena's control contestant and any caller that only read: `true`,
-  ## immediately, and a local store is never slower than that.
-  if c.pendingEvent.len == 0:
-    return true
-  let started = c.nowMs()
-  while c.nowMs() - started < timeoutMs:
-    let answer = c.eventDone(c.pendingEvent)
-    if answer.ok and settled(answer.body):
-      c.pendingEvent = ""
+proc eventFailed(body: string): bool =
+  ## The terminal-failure shape `settled` refuses: such an event will
+  ## never land, so settle drops it and reports false instead of
+  ## polling it until the timeout.
+  var parsed: JsonNode
+  try:
+    parsed = parseJson(body)
+  except JsonParsingError:
+    return false
+  for key in ["status", "state"]:
+    let found = parsed.jget(key)
+    if found.kind == JString and
+        found.getStr().toUpperAscii() in ["FAILED", "ERROR"]:
       return true
+  false
+
+proc settle*(c: Mem0Client, timeoutMs: int): bool =
+  ## Ask the service whether EVERY queued write landed, instead of
+  ## watching a count stop moving. No pending event and no failed add
+  ## means nothing to wait for, which is the arena's control contestant
+  ## and any caller that only read: `true`, immediately, and a local
+  ## store is never slower than that. A failed add reports `false`
+  ## once and clears, so a later settle does not re-wait a dead add.
+  if c.pendingEvents.len == 0 and c.pendingEvent.len > 0:
+    c.pendingEvents.add(c.pendingEvent)  # a manually seeded slot
+  if c.pendingEvents.len == 0:
+    if c.pendingAddFailed:
+      c.pendingAddFailed = false
+      return false
+    return true
+  var failed = c.pendingAddFailed
+  let started = c.nowMs()
+  while c.pendingEvents.len > 0 and c.nowMs() - started < timeoutMs:
+    var still: seq[string] = @[]
+    for eventId in c.pendingEvents:
+      let answer = c.eventDone(eventId)
+      if answer.ok and settled(answer.body):
+        continue  # landed: drops out of the queue
+      if answer.ok and eventFailed(answer.body):
+        failed = true  # terminal: drops out, reported below
+        continue
+      still.add(eventId)
+    c.pendingEvents = still
+    if c.pendingEvents.len == 0:
+      break
     c.sleepMs(2000)
+  if c.pendingEvents.len == 0:
+    c.pendingEvent = ""
+    c.pendingAddFailed = false
+    return not failed
   false
 
 proc mem0FactStore*(c: Mem0Client): FactStore =

@@ -422,3 +422,41 @@ suite "schedule live runner":
       agent: "brief", intervalSec: 60, nextRun: 1000))
     assert "denied" in line
     assert "spawn denied" in line
+
+suite "OCR slice 6 conditional claims (CLAIMSPERSIST)":
+  test "reusing an owner in the same second claims nothing twice":
+    # The readback keyed only by (claimed_by, claimed_at) re-handed the
+    # rows a reused owner had already stamped, so a second tick with
+    # the same owner ran the same row twice.
+    let home = freshHome("waku-sched-claim-reuse")
+    let db = connectDb(home)
+    discard db.addScheduledTask("morning", "send brief", 60, 1000)
+    assert db.claimDueTasks(1000, "owner-a").len == 1
+    assert db.claimDueTasks(1000, "owner-a").len == 0,
+      "a second claim by the same owner must win nothing new"
+    db.close()
+    removeDir(home)
+
+  test "a stale owner's completion cannot erase a live reclaim":
+    # Owner A runs long; past its lease owner B reclaims the row. When
+    # A finishes, its reschedule used to overwrite next_run and clear
+    # B's live claim unconditionally (markScheduledDone by id alone).
+    let home = freshHome("waku-sched-claim-stale-done")
+    let db = connectDb(home)
+    let id = db.addScheduledTask("morning", "send brief", 60, 1000)
+    var reclaimed = 0
+    let outputs = db.tickDue(1000, proc(task: ScheduledTask): string =
+      reclaimed = db.claimDueTasks(1000 + scheduleClaimLeaseSec + 1,
+        "owner-b").len
+      "ran long",
+      owner = "owner-a")
+    assert reclaimed == 1, "owner-b took the row back after the lease"
+    assert outputs.len == 1 and "could not reschedule" in outputs[0],
+      $outputs
+    let row = db.listScheduledTasks()[0]
+    assert row.id == id
+    assert row.nextRun == 1000, "the stale owner must not move next_run"
+    assert row.claimedBy == "owner-b", "the live claim must survive"
+    assert row.claimedAt == 1000 + scheduleClaimLeaseSec + 1
+    db.close()
+    removeDir(home)

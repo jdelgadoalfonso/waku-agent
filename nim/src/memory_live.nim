@@ -25,6 +25,7 @@ import std/re
 import std/sequtils
 import std/sets
 import std/strutils
+import std/tables
 import std/times
 import std/unicode
 
@@ -88,6 +89,16 @@ The report:
     ## out, added to the prompt when the batch saved a report (spec 009 B).
   reportTurnMaxFacts* = 2
 
+  consolidationMaxRows* = 200
+    ## OCR slice 6 (MEMORY): oldest pending rows one pass may distill.
+    ## The backlog used to be selected whole and prompted whole, so a
+    ## summarizer that kept failing retried an ever-growing head batch
+    ## until it blew the context; the cap bounds one pass (the rest
+    ## stays pending for the next).
+  consolidationMaxLogChars* = 32000
+    ## Total exchange text one consolidation prompt may carry.
+  consolidationMaxReportChars* = 16000
+    ## The research report spliced into the prompt is capped too.
   # The assistant's own operating state, in a proposed fact. Each pattern is
   # narrow on purpose: "work-life balance" and "pays by credit card" are
   # about the person and are kept; "balance" counts only beside money or an
@@ -696,7 +707,8 @@ proc consolidationPrompt*(log, reportBody, recalled: string): string =
   ## what guarantees the drop.
   result = formatPrompt(summarizerPrompt, log)
   if reportBody.len > 0:
-    result = result & reportRule.replace("{report}", reportBody)
+    result = result & reportRule.replace("{report}",
+      reportBody[0 ..< min(reportBody.len, consolidationMaxReportChars)])
   if recalled.len > 0:
     result = result & recallRule.replace("{recalled}",
       recalled[0 ..< min(recalled.len, recallPromptChars)])
@@ -715,16 +727,29 @@ proc consolidateIfDue*(db: DbConn, facts: FactStore, episodes: EpisodeStore,
   ## `recalled` is the memory this turn read (the gate's text, retained by
   ## the wiring): a proposed fact that only restates it is dropped, and the
   ## prompt carries the rule. Empty disables both — the old behavior.
+  let rowLimit = max(consolidationMaxRows, everyN * 2)
   var rows: seq[Row] = @[]
   for row in db.getAllRows(sql(
       "SELECT id, role, content FROM chat_log WHERE consolidated = 0 " &
-      "ORDER BY id")):
+      "ORDER BY id LIMIT ?"), $rowLimit):
     rows.add(row)
   if rows.len < everyN * 2:
     return 0
+  # Bound the batch by total prompt size as well as rows (OCR slice
+  # 6): only the rows that ENTER the prompt retire below, so rows
+  # past the budget stay pending instead of being marked unseen.
   var log: seq[string] = @[]
+  var batch: seq[Row] = @[]
+  var logChars = 0
   for r in rows:
-    log.add(r[1] & ": " & r[2])
+    let line = r[1] & ": " & r[2]
+    if batch.len >= everyN * 2 and
+        logChars + line.len > consolidationMaxLogChars:
+      break
+    batch.add(r)
+    log.add(line)
+    logChars += line.len
+  rows = batch
   var distilled: JsonNode
   let prompt = consolidationPrompt(log.join("\n"), reportBody, recalled)
   try:
@@ -741,13 +766,13 @@ proc consolidateIfDue*(db: DbConn, facts: FactStore, episodes: EpisodeStore,
   except CatchableError:
     return 0
   var count = 0
+  var kept: seq[JsonNode] = @[]
   if distilled.kind == JObject:
     let items = distilled.jget("facts")
     if items.kind == JArray:
       # Spec 009 B: with a report in the batch, facts about what the report
       # covers are dropped (the report holds them) and at most two about
       # the person survive.
-      var kept: seq[JsonNode] = @[]
       for fact in items:
         kept.add(fact)
       # The assistant's own operating state — a balance, a 402,
@@ -780,23 +805,44 @@ proc consolidateIfDue*(db: DbConn, facts: FactStore, episodes: EpisodeStore,
           if not restatesFact(fact.jget("content").getStr(), recalled):
             fresh.add(fact)
         kept = fresh
-      for fact in kept:
-        let subject = fact.jget("subject").getStr()
-        let content = fact.jget("content").getStr()
-        if subject.len > 0 and content.len > 0:
-          facts.add(subject, content, "consolidation")
-          inc count
-    let episode = distilled.jget("episode").getStr()
-    if episode.len > 0:
-      episodes.add(episode, format(now(), "yyyy-MM-dd"))
-  var ids: seq[string] = @[]
-  for r in rows:
-    ids.add(r[0])
-  var holders: seq[string] = @[]
-  for _ in ids:
-    holders.add("?")
-  db.exec(sql("UPDATE chat_log SET consolidated = 1 WHERE id IN (" &
-    holders.join(",") & ")"), ids)
+  # OCR slice 6 (MEMORY): the whole write-back — facts, episode and
+  # the consolidated marks — is ONE transaction on this connection.
+  # Same-connection stores (the sqlite default) participate, so a
+  # failure midway (an episode add raising after facts landed) rolls
+  # everything back and the rows stay pending: the retry re-distills
+  # instead of duplicating facts over unmarked rows. Remote stores
+  # cannot roll back inside this transaction; their adds happen
+  # before the marks either way, so a remote failure still leaves
+  # the rows pending for the retry.
+  db.exec(sql"BEGIN IMMEDIATE")
+  try:
+    if distilled.kind == JObject:
+      let items = distilled.jget("facts")
+      if items.kind == JArray:
+        for fact in kept:
+          let subject = fact.jget("subject").getStr()
+          let content = fact.jget("content").getStr()
+          if subject.len > 0 and content.len > 0:
+            facts.add(subject, content, "consolidation")
+            inc count
+      let episode = distilled.jget("episode").getStr()
+      if episode.len > 0:
+        episodes.add(episode, format(now(), "yyyy-MM-dd"))
+    var ids: seq[string] = @[]
+    for r in rows:
+      ids.add(r[0])
+    var holders: seq[string] = @[]
+    for _ in ids:
+      holders.add("?")
+    db.exec(sql("UPDATE chat_log SET consolidated = 1 WHERE id IN (" &
+      holders.join(",") & ")"), ids)
+    db.exec(sql"COMMIT")
+  except CatchableError:
+    try:
+      db.exec(sql"ROLLBACK")
+    except CatchableError:
+      discard
+    raise
   return count
 
 proc exportMarkdown*(db: DbConn, home: string) =
@@ -824,11 +870,13 @@ proc exportMarkdown*(db: DbConn, home: string) =
 
 type
   DecisionCache = ref object
-    ## The per-turn decision cell (S18), the `recalledCell` pattern:
-    ## one computation per wired turn, shared by every seam closure
-    ## below. Keyed by message so a stray consult for another message
-    ## recomputes instead of answering from the wrong turn; cleared
-    ## by `respond` (through `decisionReset`) and by `afterTurn`.
+    ## The per-turn decision cell (S18): one computation per wired
+    ## turn, shared by every seam closure below. Keyed by (turn,
+    ## message) — OCR slice 6: message alone let two interleaved
+    ## turns with the same text share one decision. Cleared by
+    ## `respond` (through `decisionReset`) and by a successful
+    ## `afterTurn`.
+    turnKey: string
     message: string
     computed: bool
     decision: TurnDecision
@@ -847,10 +895,27 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
   let saved = w.savedCell   ## ditto: the facts save_note saved
   let facts = w.facts       ## ditto: a `var Waku` cannot be captured
   let episodes = w.episodes ## the episodic twin of the line above
+  let tracer = w.tracer     ## a ref: the current turn id is readable
   ## What the gate found this turn, kept for consolidation: a recall turn
-  ## must not keep what it read. A fresh cell per wiring (not per turn) is
-  ## right because `afterTurn` consumes it every turn — nothing goes stale.
-  var recalledCell = ""
+  ## must not keep what it read. OCR slice 6 (MEMORY): keyed BY TURN,
+  ## not one shared cell — the seams carry no turn id, so the key is
+  ## the tracer's current turn (`respond` mints it per turn), falling
+  ## back to the message for direct seam calls outside a turn.
+  ## Interleaved turns (turn A retrieves, turn B retrieves, turn A
+  ## continues) can no longer read each other's recalled memory.
+  var recalledByTurn = initTable[string, string]()
+  var lastTurnKey = ""
+  let turnKeyFor = proc(message: string): string {.closure.} =
+    result = if not tracer.isNil and tracer.turnId.len > 0:
+               tracer.turnId
+             else:
+               "msg:" & message
+    lastTurnKey = result
+  let currentTurnKey = proc(): string {.closure.} =
+    if not tracer.isNil and tracer.turnId.len > 0:
+      tracer.turnId
+    else:
+      lastTurnKey
   ## The per-turn decision (S18): computed once, on the first seam
   ## consult of a turn, then shared by retrieve/skillsFor/stamps/
   ## skillTurn/researchNames and the triage binder — the seams used
@@ -869,7 +934,16 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
     w.tools.tools.filterIt(it.name == "engram_mem_search"))
   let decideFor: DecisionFn =
     proc(message: string, notify: Observer): TurnDecision {.closure.} =
-      if decisionCache.computed and decisionCache.message == message:
+      let key = turnKeyFor(message)
+      # A `msg:`-keyed entry was computed before the tracer minted
+      # this turn's id (`respond` decides, then opens the trace):
+      # it belongs to this turn — `decisionReset` cleared any older
+      # entry at turn start — so it hits and migrates to the real
+      # key instead of spending a second decision call.
+      if decisionCache.computed and decisionCache.message == message and
+          (decisionCache.turnKey == key or
+           decisionCache.turnKey.startsWith("msg:")):
+        decisionCache.turnKey = key
         return decisionCache.decision
       let offered = if routesCell.routes.len > 0: routesCell.routes
                     else: @["quick", "full"]
@@ -881,6 +955,7 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
         # drives the prompt on this fallback path below).
         let scored = scoredSkills(home, bundled, message)
         d.fallbackSkill = if scored.len > 0: scored[0][1] else: ""
+      decisionCache.turnKey = key
       decisionCache.message = message
       decisionCache.decision = d
       decisionCache.computed = true
@@ -890,6 +965,7 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
   w.session.decisionReset =
     proc() {.closure.} =
       decisionCache.computed = false
+      decisionCache.turnKey = ""
       decisionCache.message = ""
       decisionCache.decision = TurnDecision()
   w.session.retrieve =
@@ -899,20 +975,21 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
       # message: the decision carries no query field, unlike the
       # gate's own answer on the fallback path below.
       let d = decideFor(userMessage, notify)
+      let key = turnKeyFor(userMessage)
       if d.retrieveResolved:
         if not notify.isNil:
           notify("gate", %*{"decision": (if d.retrieve: "retrieve"
                                              else: "skip"),
                             "reason": "decision"})
         if not d.retrieve:
-          recalledCell = ""
+          recalledByTurn.del(key)
           return ""
         let found = retrieveByQuery(db, facts, episodes, userMessage, topK)
-        recalledCell = found
+        recalledByTurn[key] = found
         return found
       let found = gatedRetrieve(db, facts, episodes, client, smallModel, topK,
         userMessage, notify)
-      recalledCell = found
+      recalledByTurn[key] = found
       found
   w.session.skillsFor =
     proc(userMessage: string, notify: Observer): string {.closure.} =
@@ -944,17 +1021,21 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
   w.session.skillTurn =
     proc(userMessage: string, notify: Observer): SkillTurn {.closure.} =
       # S15: a matched skill with an installed plugin answers the turn
-      # instead of the loop. `recalledCell` is this turn's memory — the
-      # gate's answer, filled by `buildSystem` a moment before the turn
-      # asks — and it rides in as `mem_text`, the only memory channel a
-      # compiled skill has (a worker runs no system prompt).
+      # instead of the loop. This turn's recalled memory — the gate's
+      # answer, filled by `buildSystem` a moment before the turn asks
+      # — rides in as `mem_text`, the only memory channel a compiled
+      # skill has (a worker runs no system prompt). Keyed by turn
+      # (OCR slice 6), so another interleaved turn's memory cannot
+      # ride into this turn's worker.
       # S18: a resolved skill routes straight to that skill iff
       # installed (null declines silently); unresolved keeps S15.
       let d = decideFor(userMessage, notify)
+      let recalledHere = recalledByTurn.getOrDefault(
+        turnKeyFor(userMessage), "")
       if d.skillResolved:
-        return skillWorkerTurnFor(home, d.skill, userMessage, recalledCell,
+        return skillWorkerTurnFor(home, d.skill, userMessage, recalledHere,
           model, client, run = skillRun, notify = notify)
-      skillWorkerTurn(home, bundled, userMessage, recalledCell, model,
+      skillWorkerTurn(home, bundled, userMessage, recalledHere, model,
         client, run = skillRun, notify = notify)
   w.session.researchNames =
     proc(message: string): seq[string] {.closure.} =
@@ -972,19 +1053,43 @@ proc wireMemory*(w: var Waku, settings: Settings, db: DbConn,
       # Spec 018: what save_note saved this turn is memory
       # the turn handled, so consolidation must not extract
       # the same sentence from the chat row again.
+      # OCR slice 6 (MEMORY): this turn's recalled text, by key. The
+      # suppression cells (recalled, saved, decision) are cleared
+      # only AFTER consolidation succeeds — clearing first (the old
+      # order) lost the retry's suppression context when a write
+      # failed midway. The MEMORY.md export runs on both paths, so a
+      # consolidation failure never leaves a stale mirror; the
+      # failure itself still propagates after the export.
+      let key = currentTurnKey()
+      let recalledHere = if key.len > 0:
+                           recalledByTurn.getOrDefault(key, "")
+                         else:
+                           ""
       let recalled =
         if saved[].len > 0:
-          (if recalledCell.len > 0: recalledCell & "\n" & saved[]
+          (if recalledHere.len > 0: recalledHere & "\n" & saved[]
            else: saved[])
         else:
-          recalledCell
-      recalledCell = ""
+          recalledHere
+      var fresh = 0
+      try:
+        fresh = consolidateIfDue(db, facts, episodes, client, smallModel,
+          everyN, notify, reportBody, recalled)
+      except CatchableError:
+        # Export still runs (its own failure must not mask this one),
+        # then the consolidation failure propagates as it always has.
+        try:
+          exportMarkdown(db, home)
+        except CatchableError:
+          discard
+        raise
+      if key.len > 0:
+        recalledByTurn.del(key)
       decisionCache.computed = false
+      decisionCache.turnKey = ""
       decisionCache.message = ""
       decisionCache.decision = TurnDecision()
       saved[] = ""
-      let fresh = consolidateIfDue(db, facts, episodes, client, smallModel, everyN,
-        notify, reportBody, recalled)
       if fresh > 0 and not notify.isNil:
         notify("consolidation", %*{"new_facts": fresh})
       exportMarkdown(db, home)

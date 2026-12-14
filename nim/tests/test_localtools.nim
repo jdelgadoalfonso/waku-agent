@@ -232,3 +232,50 @@ suite "phase 2c registry wiring":
     assert reg.schemas().len == 5
     db.close()
     removeDir(home)
+
+suite "OCR slice 6 manage_memory validation (MEMORY)":
+  test "kind is normalized and whitelisted for every action":
+    # kind="Episode" used to fall through to the FACT branch: a delete
+    # meant for episode 1 deleted fact 1 instead (wrong-kind data loss).
+    let (home, db) = freshDb("waku-manage-kind")
+    let facts = store(db)
+    let episodes = sqliteEpisodeStore(db)
+    db.addFact("alex", "likes sailing")
+    db.addEpisode("sailed the island", "2026-09-01")
+    assert manageMemory(db, facts, episodes, "search", " Episode ", "0",
+      "sailed") == "#1 (2026-09-01) sailed the island"
+    assert manageMemory(db, facts, episodes, "delete", "Episode", "1") ==
+      "Deleted episode #1."
+    assert db.searchFacts("sailing") == @["[alex] likes sailing"],
+      "the fact with the same id must survive an episode delete"
+    assert manageMemory(db, facts, episodes, "update", "FACT", "1", "",
+      "loves kayaks") == "Updated fact #1."
+    for bad in ["episodes", "", "factz"]:
+      let msg = manageMemory(db, facts, episodes, "search", bad, "0", "x")
+      assert "kind" in msg.toLowerAscii(), bad & " -> " & msg
+      let del = manageMemory(db, facts, episodes, "delete", bad, "1")
+      assert "kind" in del.toLowerAscii(), bad & " -> " & del
+    assert db.searchFacts("kayaks") == @["[alex] loves kayaks"]
+    db.close()
+    removeDir(home)
+
+  test "update refuses empty id and empty content before the store":
+    # An update omitting content used to blank the fact's text and still
+    # report success (strArg maps a missing content to "").
+    let (home, db) = freshDb("waku-manage-empty")
+    let facts = store(db)
+    let episodes = sqliteEpisodeStore(db)
+    db.addFact("alex", "likes sailing")
+    let blank = manageMemory(db, facts, episodes, "update", "fact", "1",
+      "", "")
+    assert "content" in blank.toLowerAscii(), blank
+    let spaces = manageMemory(db, facts, episodes, "update", "fact", "1",
+      "", "   ")
+    assert "content" in spaces.toLowerAscii(), spaces
+    let noId = manageMemory(db, facts, episodes, "update", "fact", "", "",
+      "new text")
+    assert "id" in noId.toLowerAscii(), noId
+    assert db.searchFacts("sailing") == @["[alex] likes sailing"],
+      "a refused update must not blank the fact"
+    db.close()
+    removeDir(home)

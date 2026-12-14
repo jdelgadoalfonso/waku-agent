@@ -170,3 +170,61 @@ suite "S20 list_events from the home ICS (worker seam)":
     assert makeListEventsToolFromHome(home).fn(%*{}) ==
       "No events found. Checked: waku's local calendar."
     removeDir(home)
+
+suite "OCR slice 6 dual-write consistency (CALDUAL)":
+  test "a legacy DB with duplicate title+start opens, dedupes and backfills ICS":
+    # Seeded old-schema DB (no UNIQUE) holding duplicates from the old
+    # check-then-insert race. Opening must not crash; the store ends
+    # consistent: one row (the earliest) and an ICS regenerated from it.
+    let home = getTempDir() / "waku-cal-legacy-dup"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    block:
+      let old = open(home / "state.db", "", "", "")
+      old.exec(sql"""CREATE TABLE calendar_events (
+          id INTEGER PRIMARY KEY, title TEXT NOT NULL, start TEXT NOT NULL,
+          "end" TEXT, attendees TEXT DEFAULT '', notes TEXT DEFAULT '',
+          created_at TEXT DEFAULT (datetime('now')))""")
+      old.exec(sql"""INSERT INTO calendar_events (title, start, "end")
+        VALUES ('Dentist', '2026-07-14T09:00', '2026-07-14T10:00')""")
+      old.exec(sql"""INSERT INTO calendar_events (title, start, "end")
+        VALUES ('Dentist', '2026-07-14T09:00', '2026-07-14T11:00')""")
+      old.close()
+    let db = connectDb(home)
+    let msg = db.createEvent(home, "Dentist", "2026-07-14T09:00")
+    assert msg == "Event 'Dentist' at 2026-07-14T09:00 already exists " &
+      "(not duplicated).", msg
+    assert db.getValue(sql"SELECT COUNT(*) FROM calendar_events") == "1"
+    assert db.getValue(sql"""SELECT "end" FROM calendar_events""") ==
+      "2026-07-14T10:00", "the earliest row is the one kept"
+    let ics = readFile(home / "calendar.ics")
+    assert ics.splitLines().count("BEGIN:VEVENT") == 1, ics
+    assert "SUMMARY:Dentist" in ics
+    # Uniqueness is enforced now: a raw duplicate insert is refused.
+    var refused = false
+    try:
+      db.exec(sql"""INSERT INTO calendar_events (title, start)
+        VALUES ('Dentist', '2026-07-14T09:00')""")
+    except CatchableError:
+      refused = true
+    assert refused, "UNIQUE(title, start) must refuse a raw duplicate"
+    db.close()
+    removeDir(home)
+
+  test "a failed ICS write rolls the DB row back and a retry succeeds":
+    # calendar.ics as a directory makes the publish fail AFTER the old
+    # code had already committed the INSERT: the retry then hit
+    # already-exists and the ICS never got the event (diverged stores).
+    let (home, db) = freshDb("waku-cal-ics-fail")
+    createDir(home / "calendar.ics")
+    let msg = db.createEvent(home, "Dentist", "2026-07-14T09:00")
+    assert "could not" in msg.toLowerAscii(), msg
+    assert db.getValue(sql"SELECT COUNT(*) FROM calendar_events") == "0",
+      "no row may survive a failed ICS publish"
+    removeDir(home / "calendar.ics")
+    discard db.createEvent(home, "Dentist", "2026-07-14T09:00")
+    assert db.getValue(sql"SELECT COUNT(*) FROM calendar_events") == "1"
+    assert "SUMMARY:Dentist" in readFile(home / "calendar.ics")
+    db.close()
+    removeDir(home)

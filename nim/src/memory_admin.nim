@@ -89,9 +89,16 @@ proc manageMemory*(db: DbConn, facts: FactStore, episodes: EpisodeStore,
   ## `id` is a string because it is opaque: sqlite's counter for the local
   ## store, a UUID for mem0. The dashboard has always handed it back
   ## verbatim, so nothing downstream had to parse it.
-  let act = action.toLowerAscii()
+  # OCR slice 6 (MEMORY): kind gets the same normalization action has
+  # always had, and is whitelisted once for EVERY action. Unvalidated,
+  # kind="Episode" searched facts and a delete meant for episode 5
+  # deleted fact 5 (both ids are numeric strings from different tables).
+  let act = action.strip().toLowerAscii()
+  let kindNorm = kind.strip().toLowerAscii()
+  if kindNorm != "fact" and kindNorm != "episode":
+    return "kind must be one of: fact, episode"
   if act == "search":
-    if kind == "episode":
+    if kindNorm == "episode":
       var hits: seq[string] = @[]
       for e in episodes.list(20):
         if query.len == 0 or query.toLower() in e.summary.toLower():
@@ -104,15 +111,24 @@ proc manageMemory*(db: DbConn, facts: FactStore, episodes: EpisodeStore,
       lines.add("#" & f.id & " [" & f.subject & "] " & f.content)
     return if lines.len > 0: lines.join("\n") else: "no matching facts"
   if act == "update":
-    if kind != "fact":
+    if kindNorm != "fact":
       return "Only facts can be updated (episodes are historical)."
+    # OCR slice 6 (MEMORY): refuse before the store. `content` is
+    # optional in the tool schema and `strArg` maps a missing one to
+    # "", which the adapters wrote unconditionally — an update that
+    # omitted content blanked the fact's text and reported success.
+    # Empty SUBJECT stays the documented leave-alone sentinel.
+    if id.strip().len == 0:
+      return "update needs an id — search first to get the fact's id."
+    if content.strip().len == 0:
+      return "update needs new content — refusing to blank fact #" & id & "."
     # An empty subject means "leave it alone" — that is the contract's
     # `subject=None`, and the adapter is where each backend's own shape gets
     # absorbed (a remote store rewrites one blob).
     let ok = facts.update(id, content, subject)
     return if ok: "Updated fact #" & $id & "." else: "No fact with id " & $id & "."
   if act == "delete":
-    if kind == "episode":
+    if kindNorm == "episode":
       return if episodes.delete(id): "Deleted episode #" & id & "."
              else: "No episode with id " & id & "."
     return if facts.delete(id): "Deleted fact #" & id & "."

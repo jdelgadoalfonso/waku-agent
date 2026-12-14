@@ -1156,10 +1156,30 @@ proc isoEpoch(iso: string): int64 =
 proc nowIso*(): string =
   format(now().utc, "yyyy-MM-dd'T'HH:mm:ss'.'fff'+00:00'")
 
+proc pruneRecentJudge(at: int64) =
+  ## Drop claims the repeat window has forgotten (OCR slice 6):
+  ## successful claims used to accumulate for the life of the process,
+  ## so every claim scanned an ever-growing history. Runs on each
+  ## claim; unparseable stamps are kept (they cannot be proven old).
+  if at < 0:
+    return
+  recentJudge.keepIf(proc(x: tuple[turnId, iso: string]): bool =
+    let then = isoEpoch(x.iso)
+    then < 0 or at - then < judgeRepeatSeconds)
+
+proc recentJudgeCount*(): int =
+  ## Claims currently held in-process — the observable seam for the
+  ## pruning pin (the ledger itself stays module-private).
+  recentJudge.len
+
 proc claimTurn(turnId: string, judged: JsonNode, atIso: string) =
   ## Refuse a second judge of the same turn within 60 seconds: one already
   ## running or finished in this process, or a score written that recently.
+  ## Check-and-add is one synchronous stretch with no suspension point
+  ## between the scan and the add (the build runs no threads calling
+  ## here), so the pair cannot interleave.
   let at = isoEpoch(atIso)
+  pruneRecentJudge(at)
   for (id, iso) in recentJudge:
     if id == turnId and at >= 0:
       let then = isoEpoch(iso)
@@ -1243,31 +1263,47 @@ proc judgeTurn*(home: string, turn, judged: JsonNode, call: JudgeCallFn,
     raise newException(JudgeRefused, "This turn has no reply to judge.")
   let at = if atIso.len > 0: atIso else: nowIso()
   claimTurn(turnId, judged, at)
-  let prompt = judgePrompt(turn)
-  let callId = randomCallId()
-  var resp: JsonNode
+  # OCR slice 6 (CLAIMSPERSIST): the claim is released in `finally` on
+  # EVERY path that does not durably write the score — the old code
+  # unclaimed only when the model call itself raised, so an unreadable
+  # verdict, a pricing/ledger failure or a writeScore failure leaked
+  # the 60s claim and forced a re-pay on retry. The verdict is parsed
+  # BEFORE any ledger write, and the score is persisted BEFORE the
+  # spend line: the paid-for verdict is the work that must not be
+  # discarded; a spend line recorded without a score is not.
+  var scored = false
   try:
-    resp = call(prompt, model)
-  except CatchableError as exc:
-    unclaimTurn(turnId) # a failed call may be retried at once
-    raise newException(JudgeRefused,
-      "The judge could not be reached: " & $exc.name & ".")
-  let (cost, nIn, nOut) = judgeCostUsd(resp, provider, model)
-  recordJudgeUsage(home, provider, model, callId, nIn, nOut)
-  let verdict = parseVerdict(resp.jget("text").getStr())
-  if verdict.kind == JNull:
-    raise newException(JudgeRefused,
-      "The judge answered without a readable score (" & money(cost) &
-      " spent).")
-  result = %*{"type": "score", "turn_id": turnId, "source": "judge",
-    "name": judgeCheck, "check": judgeCheck,
-    "value": verdict.jget("value"),
-    "judge": model, "cost_usd": cost,
-    "note": verdict.jget("reason").getStr() & " (judged by " & model &
-      ", " & money(cost) & ")",
-    "addresses_question": verdict.jget("addresses_question"),
-    "grounded": verdict.jget("grounded")}
-  writeScore(home, result)
+    let prompt = judgePrompt(turn)
+    let callId = randomCallId()
+    var resp: JsonNode
+    try:
+      resp = call(prompt, model)
+    except CatchableError as exc:
+      raise newException(JudgeRefused,
+        "The judge could not be reached: " & $exc.name & ".")
+    let (cost, nIn, nOut) = judgeCostUsd(resp, provider, model)
+    let verdict = parseVerdict(resp.jget("text").getStr())
+    if verdict.kind == JNull:
+      # The call was paid for, so its spend is real even though the
+      # verdict is not; record it, then refuse (finally unclaims).
+      recordJudgeUsage(home, provider, model, callId, nIn, nOut)
+      raise newException(JudgeRefused,
+        "The judge answered without a readable score (" & money(cost) &
+        " spent).")
+    result = %*{"type": "score", "turn_id": turnId, "source": "judge",
+      "name": judgeCheck, "check": judgeCheck,
+      "value": verdict.jget("value"),
+      "judge": model, "cost_usd": cost,
+      "note": verdict.jget("reason").getStr() & " (judged by " & model &
+        ", " & money(cost) & ")",
+      "addresses_question": verdict.jget("addresses_question"),
+      "grounded": verdict.jget("grounded")}
+    writeScore(home, result)
+    scored = true
+    recordJudgeUsage(home, provider, model, callId, nIn, nOut)
+  finally:
+    if not scored:
+      unclaimTurn(turnId)
 
 # ---------------------------------------------------------------------------
 # waku evals turns

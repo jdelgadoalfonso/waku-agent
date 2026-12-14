@@ -38,6 +38,7 @@ import std/strutils
 import std/tables
 import std/times
 
+import ./atomicwrite
 import ./pricing
 import ./providers
 
@@ -145,6 +146,10 @@ proc loadRuns*(home: string): JsonNode =
 proc saveRuns*(home: string, runs: JsonNode) =
   ## Rewrite the (capped) history file — used by append and by re-grading,
   ## which mutates an existing race's stored results in place.
+  ## OCR slice 6 (CLAIMSPERSIST): published through the slice-3 atomic
+  ## seam (temp+0600+rename) instead of truncating in place — a crash
+  ## mid-write used to leave a torn file whose bad lines the next load
+  ## silently skipped, permanently dropping those races on re-save.
   let path = arenaPath(home)
   createDir(parentDir(path))
   var capped = newJArray()
@@ -154,7 +159,7 @@ proc saveRuns*(home: string, runs: JsonNode) =
   var parts: seq[string] = @[]
   for r in capped:
     parts.add($r)
-  writeFile(path, parts.join("\n") & "\n")
+  atomicWriteFile(path, parts.join("\n") & "\n")
 
 proc clearRuns*(home: string) =
   ## Wipe the compare history (the Clear button). Only the arena's own
@@ -412,6 +417,21 @@ proc judgeDisplayName*(payload: JsonNode,
     return env["WAKU_JUDGE_MODEL"]
   return defaultJudgeModel
 
+proc persistGrade(home, ts: string, idx: int, q: JsonNode) =
+  ## Stamp one grade onto the stored record for this race (the newest
+  ## record carrying `ts`) and rewrite the history. The per-grade
+  ## persist of OCR slice 6: a grade the client was shown is already
+  ## on disk before its frame is emitted.
+  let runs = loadRuns(home)
+  for i in countdown(runs.len - 1, 0):
+    if strOf(runs[i], "ts") != ts:
+      continue
+    let results = fieldOf(runs[i], "results")
+    if results.kind == JArray and idx >= 0 and idx < results.len:
+      results[idx]["quality"] = q
+      saveRuns(home, runs)
+    return
+
 proc compareStreamRun*(home: string, payload: JsonNode,
                        providers: seq[Provider], race: RaceFn,
                        judge: JudgeFn, judgeName, ts: string,
@@ -444,15 +464,30 @@ proc compareStreamRun*(home: string, payload: JsonNode,
     return
   if collected.kind != JArray:
     collected = newJArray()
+  # OCR slice 6 (CLAIMSPERSIST): when judging is requested the race
+  # is persisted UNGRADED before the referee runs, and again as each
+  # grade lands. The old flow judged first and appended only at the
+  # end, so a missing judge, a dying judge or a dying emit threw
+  # away a race the user had already paid for and watched stream in
+  # — grades they had seen included. `persisted` tracks the one
+  # stored record so the final append never duplicates it.
+  var persisted = false
+  let effectiveTs = if ts.len > 0: ts else: nowTs()
   if isTruthy(fieldOf(payload, "judge")):
-    var gradable: seq[JsonNode] = @[]
-    for r in collected:
+    var gradable: seq[int] = @[]
+    for idx in 0 ..< collected.len:
+      let r = collected[idx]
       if isTruthy(fieldOf(r, "error")):
         continue
       if strOf(r, "reply").strip().len == 0:
         continue
-      gradable.add(r)
+      gradable.add(idx)
     if gradable.len > 0 and judge.isNil:
+      try:
+        appendRun(home, message, collected, effectiveTs)
+        persisted = true
+      except CatchableError:
+        discard
       emit("done", %*{"error":
         "compare judging is not wired in this dashboard build"})
       return
@@ -461,19 +496,36 @@ proc compareStreamRun*(home: string, payload: JsonNode,
       emit("grading", %*{"n": gradable.len, "judge": name})
       let judgeSpec = strOf(payload, "judge_model")
       try:
-        for r in gradable:
+        appendRun(home, message, collected, effectiveTs)
+        persisted = true
+      except CatchableError:
+        discard  # the final append below retries once, graded or not
+      try:
+        for idx in gradable:
+          let r = collected[idx]
           let q = judge(message, strOf(r, "reply"), judgeSpec,
             toolNamesOf(r))
+          if q.kind == JNull:
+            continue  # an abstention stays ungraded, no grade frame
           r["quality"] = q
+          if persisted:
+            persistGrade(home, effectiveTs, idx, q)
           var rspec = strOf(r, "spec")
           if rspec.len == 0:
             rspec = strOf(r, "provider") & ":" & strOf(r, "model")
           emit("grade", %*{"spec": rspec, "quality": q})
       except CatchableError as exc:
+        if not persisted:
+          # Keep whatever grades landed in memory before the failure.
+          try:
+            appendRun(home, message, collected, effectiveTs)
+          except CatchableError:
+            discard
         emit("done", %*{"error": exc.msg})
         return
-  try:
-    appendRun(home, message, collected, ts)
-  except CatchableError:
-    discard
+  if not persisted:
+    try:
+      appendRun(home, message, collected, effectiveTs)
+    except CatchableError:
+      discard
   emit("done", newJObject())

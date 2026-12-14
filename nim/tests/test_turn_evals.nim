@@ -621,3 +621,48 @@ suite "check table":
     assert r["source"].getStr() == "code"
     assert r["value"].getInt() == 1
     assert r["note"].getStr() == "match"
+
+suite "OCR slice 6 judge claim release (CLAIMSPERSIST)":
+  test "an unreadable verdict releases the claim so a retry can run":
+    # The paid call answered garbage: only the call-failure path used
+    # to unclaim, so the 60s claim leaked and an immediate retry was
+    # refused as a repeat.
+    let home = judgeHome("waku-judge-unclaim1")
+    let turn = judgeTurnJson("t_fff666", "did it")
+    let at = "2026-10-06T12:00:00+00:00"
+    expect JudgeRefused:
+      discard judgeTurn(home, turn, newJArray(),
+        fakeJudge("no json here"), "m", "prov", at)
+    var calls = 0
+    let ev = judgeTurn(home, turn, newJArray(),
+      fakeJudge(goodVerdict, calls = addr calls), "m", "prov", at)
+    assert calls == 1, "the retry must reach the model, not the claim"
+    assert ev["turn_id"].getStr() == "t_fff666"
+    removeDir(home)
+
+  test "a score-write failure releases the claim and records no spend":
+    # home is a plain file first, so every write under it fails. The
+    # old order recorded usage before writeScore and never unclaimed:
+    # spend with no score, and no retry for a minute.
+    let home = judgeHome("waku-judge-unclaim2")
+    removeDir(home)
+    writeFile(home, "not a directory")
+    let turn = judgeTurnJson("t_fff777", "did it")
+    let at = "2026-10-06T12:00:00+00:00"
+    var failed = false
+    try:
+      discard judgeTurn(home, turn, newJArray(),
+        fakeJudge(goodVerdict), "m", "prov", at)
+    except CatchableError:
+      failed = true
+    assert failed, "writing under a file must fail"
+    removeFile(home)
+    createDir(home)
+    var calls = 0
+    let ev = judgeTurn(home, turn, newJArray(),
+      fakeJudge(goodVerdict, calls = addr calls), "m", "prov", at)
+    assert calls == 1, "the retry must reach the model, not the claim"
+    assert ev["turn_id"].getStr() == "t_fff777"
+    assert readFile(home / "usage.jsonl").strip().splitLines().len == 1,
+      "exactly one spend line: the failed attempt recorded none"
+    removeDir(home)

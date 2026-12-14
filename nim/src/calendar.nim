@@ -25,6 +25,7 @@ import std/times
 
 import db_connector/db_sqlite
 
+import ./atomicwrite
 import ./google_auth
 import ./google_calendar
 import ./tools
@@ -68,22 +69,73 @@ proc icsUnescapeText*(s: string): string =
       result.add s[i]
       inc i
 
-proc writeIcs*(home, title, start, finish, attendees: string) =
-  ## Append a minimal VEVENT, keeping the file a valid VCALENDAR.
-  ## Port of `_write_ics` (notes are NOT in the ICS, same as Python).
-  let icsPath = home / "calendar.ics"
-  let event = "BEGIN:VEVENT\n" &
+proc icsEventText(title, start, finish, attendees: string): string =
+  ## One VEVENT block, escaped (INJEXT). Notes are NOT in the ICS,
+  ## same as Python.
+  "BEGIN:VEVENT\n" &
     "SUMMARY:" & icsEscapeText(title) & "\n" &
     "DTSTART:" & compactDt(start) & "\n" &
     "DTEND:" & compactDt(finish) & "\n" &
     "DESCRIPTION:attendees: " & icsEscapeText(attendees) & "\n" &
     "END:VEVENT\n"
+
+proc writeIcs*(home, title, start, finish, attendees: string) =
+  ## Append a minimal VEVENT, keeping the file a valid VCALENDAR.
+  ## Port of `_write_ics`. OCR slice 6 (CALDUAL): published through
+  ## the slice-3 atomic-write seam (temp+rename) instead of an
+  ## in-place truncate-rewrite a crash could tear. `createEvent`
+  ## itself no longer appends — it regenerates from the DB below.
+  let icsPath = home / "calendar.ics"
   var body: string
   if fileExists(icsPath):
     body = readFile(icsPath).replace("END:VCALENDAR\n", "")
   else:
     body = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//waku-agent//EN\n"
-  writeFile(icsPath, body & event & "END:VCALENDAR\n")
+  atomicWriteFile(icsPath,
+    body & icsEventText(title, start, finish, attendees) & "END:VCALENDAR\n")
+
+proc regenerateIcs*(db: DbConn, home: string,
+    beforeRename: proc() {.closure.} = nil) =
+  ## Rebuild `calendar.ics` wholesale from the DB rows — the DB is the
+  ## single source of truth (OCR slice 6, CALDUAL), so a publish that
+  ## died midway cannot diverge: the next regeneration converges from
+  ## the rows. Published via the slice-3 atomic seam; `beforeRename`
+  ## is its injectable failure point for tests. Raises `IOError` on a
+  ## failed publish, leaving the previous file byte-identical.
+  var body = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//waku-agent//EN\n"
+  for row in db.getAllRows(sql("""SELECT title, start, "end", attendees
+    FROM calendar_events ORDER BY start, id""")):
+    body.add(icsEventText(row[0], row[1], row[2], row[3]))
+  body.add("END:VCALENDAR\n")
+  atomicWriteFile(home / "calendar.ics", body, beforeRename)
+
+proc ensureCalendarUnique*(db: DbConn) =
+  ## Enforce UNIQUE(title, start) — the natural key `createEvent`'s
+  ## idempotence check already assumes — without ever refusing to
+  ## open a legacy DB (OCR slice 6, CALDUAL). A DB seeded before the
+  ## index existed may hold duplicates from the old check-then-insert
+  ## race: keep the earliest row per key, drop the later copies, then
+  ## create the index. Idempotent; a failure that survives dedupe
+  ## fails soft (no index) rather than crashing the caller — the
+  ## SELECT check in `createEvent` still dedupes at the tool seam.
+  try:
+    db.exec(sql"""CREATE UNIQUE INDEX IF NOT EXISTS
+      calendar_events_title_start_uq
+      ON calendar_events(title, start)""")
+    return
+  except CatchableError:
+    discard
+  try:
+    db.exec(sql"""DELETE FROM calendar_events WHERE id NOT IN
+      (SELECT MIN(id) FROM calendar_events GROUP BY title, start)""")
+  except CatchableError:
+    return
+  try:
+    db.exec(sql"""CREATE UNIQUE INDEX IF NOT EXISTS
+      calendar_events_title_start_uq
+      ON calendar_events(title, start)""")
+  except CatchableError:
+    discard
 
 proc defaultEnd*(start: string): string =
   ## Start + 1h formatted back to minute precision. Port of the `end`
@@ -102,14 +154,55 @@ proc createEvent*(db: DbConn, home, title, start: string, finish = "",
   var endTime = if finish.len == 0: defaultEnd(start) else: finish
   let startNorm = start[0 ..< min(16, start.len)]
   endTime = endTime[0 ..< min(16, endTime.len)]
+  # OCR slice 6 (CALDUAL): the not-duplicated promise is backed by a
+  # UNIQUE(title, start) index, not only the check below — two racing
+  # creators can both pass the SELECT, but only one INSERT lands.
+  ensureCalendarUnique(db)
   let existing = db.getValue(sql"SELECT id FROM calendar_events WHERE title = ? AND start = ?",
                              title, startNorm)
   if existing.len > 0:
+    # Repair path: an earlier create may have died between the INSERT
+    # and the ICS publish. Regenerating from DB truth on this retry
+    # backfills the ICS instead of reporting exists forever.
+    try:
+      regenerateIcs(db, home)
+    except CatchableError:
+      discard  # DB truth stands; the next retry regenerates again
     return "Event '" & title & "' at " & startNorm & " already exists (not duplicated)."
-  db.exec(sql"""INSERT INTO calendar_events (title, start, "end", attendees, notes)
-                VALUES (?,?,?,?,?)""",
-          title, startNorm, endTime, attendees, notes)
-  writeIcs(home, title, startNorm, endTime, attendees)
+  try:
+    db.exec(sql"""INSERT INTO calendar_events (title, start, "end", attendees, notes)
+                  VALUES (?,?,?,?,?)""",
+            title, startNorm, endTime, attendees, notes)
+  except CatchableError:
+    # Lost an insert race (or the index refused a duplicate the SELECT
+    # just missed): if the row is there now, this is the already-
+    # exists answer, with the ICS regenerated from DB truth.
+    if db.getValue(sql"SELECT id FROM calendar_events WHERE title = ? AND start = ?",
+                   title, startNorm).len > 0:
+      try:
+        regenerateIcs(db, home)
+      except CatchableError:
+        discard
+      return "Event '" & title & "' at " & startNorm &
+        " already exists (not duplicated)."
+    raise
+  let insertedId = db.getValue(sql"SELECT last_insert_rowid()")
+  try:
+    regenerateIcs(db, home)
+  except CatchableError as exc:
+    # The DB row must not survive a failed ICS publish: roll it back
+    # so a retry can create the event whole instead of hitting
+    # already-exists with the ICS missing it forever. If the rollback
+    # itself fails, the exists-path regeneration above still repairs
+    # DB-to-ICS divergence on the next call.
+    try:
+      discard db.execAffectedRows(sql"DELETE FROM calendar_events WHERE id = ?",
+                                  insertedId)
+    except CatchableError:
+      discard
+    return "Event '" & title & "' at " & startNorm &
+      " could not be saved: writing calendar.ics failed (" & exc.msg &
+      "). Nothing was saved — please try again."
   let icsPath = home / "calendar.ics"
   let where = "Saved to the local calendar (" & icsPath & ")." &
     " Not synced to any calendar app (enable with WAKU_APPLE_CALENDAR=1 " &

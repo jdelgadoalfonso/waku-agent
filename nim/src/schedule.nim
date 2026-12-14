@@ -9,9 +9,11 @@
 ## the tick to the existing worker machinery. `waku/` is frozen: no
 ## Python change.
 
+import std/algorithm
 import std/json
 import std/os
 import std/strutils
+import std/sysrand
 import std/times
 
 import db_connector/db_sqlite
@@ -143,33 +145,50 @@ proc claimDueTasks*(db: DbConn, nowUnix: int64, owner: string,
     leaseSec = scheduleClaimLeaseSec,
     limit = 10): seq[ScheduledTask] =
   ## The C2c claim: take up to `limit` due rows for `owner` in ONE
-  ## conditional UPDATE, then read back the rows this owner stamped.
+  ## conditional UPDATE ... RETURNING — the rows THIS statement
+  ## flipped are the rows returned, in the same atomic step
+  ## (OCR slice 6, CLAIMSPERSIST). The old UPDATE-then-SELECT read
+  ## back every row stamped (claimed_by, claimed_at), so a reused
+  ## owner in the same second re-ran rows it had already won.
   ##
   ## Two loops racing the same row both run the UPDATE; the store
   ## serialises them, so the second one finds the row already claimed
-  ## and takes nothing. A row is available when it is unclaimed or its
-  ## claim is older than `leaseSec` (the owner that claimed it died),
-  ## and earliest-first keeps the backlog draining in order.
-  ##
-  ## `owner` must be unique per call (production uses `tickOwner`):
-  ## reusing the same owner in the same second reads back the rows it
-  ## already stamped, so a repeated call would run them twice.
+  ## and its RETURNING comes back empty. A row is available when it
+  ## is unclaimed or its claim is older than `leaseSec` (the owner
+  ## that claimed it died), and earliest-first keeps the backlog
+  ## draining in order (RETURNING order is unspecified, so the
+  ## result is sorted here).
   if owner.len == 0:
     return @[]
-  db.exec(sql("UPDATE scheduled_tasks SET claimed_at=?, claimed_by=? " &
-    "WHERE id IN (SELECT id FROM scheduled_tasks " &
-    "WHERE next_run <= ? AND (claimed_at = 0 OR claimed_at < ?) " &
-    "ORDER BY next_run ASC LIMIT ?)"),
-    $nowUnix, owner, $nowUnix, $(nowUnix - int64(leaseSec)), $limit)
-  for row in db.getAllRows(sql(taskSelect &
-      " WHERE claimed_by=? AND claimed_at=? " &
-      "ORDER BY next_run ASC LIMIT ?"),
-      owner, $nowUnix, $limit):
+  for row in db.getAllRows(sql("UPDATE scheduled_tasks " &
+      "SET claimed_at=?, claimed_by=? " &
+      "WHERE id IN (SELECT id FROM scheduled_tasks " &
+      "WHERE next_run <= ? AND (claimed_at = 0 OR claimed_at < ?) " &
+      "ORDER BY next_run ASC LIMIT ?) " &
+      "RETURNING id, name, prompt, agent, interval_sec, next_run, " &
+      "created_at, claimed_at, claimed_by"),
+      $nowUnix, owner, $nowUnix, $(nowUnix - int64(leaseSec)), $limit):
     result.add(toTask(row))
+  result.sort(proc(a, b: ScheduledTask): int =
+    if a.nextRun != b.nextRun: cmp(a.nextRun, b.nextRun)
+    else: cmp(a.id, b.id))
 
-proc markScheduledDone*(db: DbConn, id, nextRun: int64): bool =
+proc markScheduledDone*(db: DbConn, id, nextRun: int64,
+    owner = "", claimedAt: int64 = 0): bool =
   ## Reschedule after a firing and release the claim, so the next tick
   ## can take the row again. True when a row moved.
+  ##
+  ## With an `owner` token (the tick path, OCR slice 6) the update is
+  ## conditional on still holding that exact claim: a finisher whose
+  ## lease expired and whose row was reclaimed recovers `false` and
+  ## leaves the live owner's claim and next_run untouched, instead
+  ## of overwriting both by id alone. The empty-owner form stays the
+  ## direct unclaimed-reschedule the learner/tests use.
+  if owner.len > 0:
+    return db.execAffectedRows(sql("UPDATE scheduled_tasks SET next_run=?, " &
+      "claimed_at=0, claimed_by='' " &
+      "WHERE id=? AND claimed_by=? AND claimed_at=?"),
+      $nextRun, $id, owner, $claimedAt) > 0
   db.execAffectedRows(sql("UPDATE scheduled_tasks SET next_run=?, " &
     "claimed_at=0, claimed_by='' WHERE id=?"), $nextRun, $id) > 0
 
@@ -231,9 +250,18 @@ proc liveBriefRunner*(binary: string,
 proc tickOwner*(): string =
   ## A claim owner unique per process and per tick, so two loops never
   ## share a claim stamp and never read each other's rows (C2c).
+  ## The pid+second+nanosecond stamp could collide for concurrent
+  ## same-process ticks on a coarse clock (OCR slice 6), so a random
+  ## nonce rides along: uniqueness no longer depends on clock
+  ## resolution.
   let t = getTime()
-  "tick-" & $getCurrentProcessId() & "-" & $t.toUnix() & "-" &
-    $t.nanosecond
+  var nonce = ""
+  try:
+    for b in urandom(8):
+      nonce.add(toHex(int(b), 2).toLowerAscii())
+  except CatchableError:
+    nonce = $t.nanosecond
+  "tick-" & $getCurrentProcessId() & "-" & $t.toUnix() & "-" & nonce
 
 proc tickDue*(db: DbConn, nowUnix: int64, run: TickRunner,
     limit = 10, owner = ""): seq[string] =
@@ -255,7 +283,7 @@ proc tickDue*(db: DbConn, nowUnix: int64, run: TickRunner,
     except CatchableError as exc:
       line = "task '" & task.name & "' failed: " & exc.msg
     if not db.markScheduledDone(task.id,
-        nextRun(nowUnix, task.intervalSec)):
+        nextRun(nowUnix, task.intervalSec), claimer, task.claimedAt):
       line &= " (could not reschedule; it will fire again after the " &
         "claim expires)"
     result.add(line)

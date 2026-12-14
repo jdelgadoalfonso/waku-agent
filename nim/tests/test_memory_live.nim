@@ -1221,3 +1221,135 @@ suite "S18 skillWorkerTurn decision path":
       deadClient())
     assert not none.answered and none.skill == "" and none.reason == ""
     removeDir(home)
+
+# ── OCR slice 6: atomic write-back, bounded batch, keyed turn state ──────────
+
+proc failingOnceEpisodes(real: EpisodeStore, failFlag: ref bool): EpisodeStore =
+  ## An episode store whose next add raises once, then delegates.
+  result.add = proc(summary, happenedAt: string) =
+    if failFlag[]:
+      failFlag[] = false
+      raise newException(CatchableError, "episode store down")
+    real.add(summary, happenedAt)
+  result.recent = proc(topK: int): seq[string] = real.recent(topK)
+  result.search = proc(query: string, topK: int): seq[string] =
+    real.search(query, topK)
+  result.list = proc(limit: int): seq[EpisodeRec] = real.list(limit)
+  result.delete = proc(id: EpisodeId): bool = real.delete(id)
+
+suite "OCR slice 6 consolidation write-back":
+  test "a failing episode write rolls back facts and keeps rows pending":
+    # Facts were added one by one before the episode; a failure there
+    # used to leave the facts durable but the rows unmarked, so the
+    # next pass re-distilled and duplicated them.
+    let home = freshHome("waku-memlive-txn")
+    let db = connectDb(home)
+    let facts = store(db)
+    let failFlag = new(bool)
+    failFlag[] = true
+    let episodes = failingOnceEpisodes(sqliteEpisodeStore(db), failFlag)
+    logChat(db, "Alex likes mornings", "noted")
+    let client = scriptedClient(
+      """{"facts": [{"subject": "Alex", "content": "likes mornings"}],
+          "episode": "talked about Alex"}""")
+    var raised = false
+    try:
+      discard consolidateIfDue(db, facts, episodes, client, "mini", 1)
+    except CatchableError:
+      raised = true
+    assert raised
+    assert listFacts(db).len == 0, "the fact write must roll back"
+    assert listEpisodes(db).len == 0
+    for row in db.getAllRows(sql"SELECT consolidated FROM chat_log"):
+      assert row[0] == "0", "rows stay pending for the retry"
+    db.close()
+    removeDir(home)
+
+  test "only the oldest bounded batch enters the prompt and retires":
+    let home = freshHome("waku-memlive-cap")
+    let db = connectDb(home)
+    let facts = store(db)
+    let episodes = sqliteEpisodeStore(db)
+    for i in 0 ..< 250:
+      logChat(db, "exchange " & $i & " token" & $i, "reply " & $i)
+    var prompt = ""
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      prompt = req["messages"][0]["content"].getStr()
+      %*{"content": [{"type": "text",
+        "text": """{"facts": [], "episode": ""}"""}]})
+    discard consolidateIfDue(db, facts, episodes, client, "mini", 1)
+    assert "token99" in prompt
+    assert "token100" notin prompt, "the batch is capped at the oldest rows"
+    assert "token249" notin prompt
+    assert db.getValue(sql"""SELECT COUNT(*) FROM chat_log
+      WHERE consolidated = 1""") == "200"
+    assert db.getValue(sql"""SELECT COUNT(*) FROM chat_log
+      WHERE consolidated = 0""") == "300"
+    db.close()
+    removeDir(home)
+
+  test "recalled memory is keyed by turn, not shared across interleaved turns":
+    # Turn A recalls Alex, turn B recalls Priya, then A's afterTurn
+    # runs: suppression must read A's recalled text. The unkeyed cell
+    # held B's text, so A's restating fact was kept as new.
+    let home = freshHome("waku-memlive-keyed")
+    let db = connectDb(home)
+    addFact(db, "alex", "prefers morning meetings on 2026-10-05")
+    addFact(db, "priya", "dives on Saturdays in 2026-11-07")
+    logChat(db, "chat", "reply")
+    let client = scriptedClient(
+      """{"retrieve": true, "query": "", "reason": "a"}""",
+      """{"retrieve": true, "query": "", "reason": "b"}""",
+      """{"facts": [{"subject": "Alex",
+          "content": "Alex prefers meetings on 2026-10-05."}],
+          "episode": "talked"}""")
+    var w = newWaku(liveSettings(home), client, db)
+    wireMemory(w, liveSettings(home), db, client, @[])
+    w.tracer.turnId = "t_aaaa0001"
+    discard w.session.retrieve("Alex morning meetings", nil)
+    w.tracer.turnId = "t_bbbb0002"
+    discard w.session.retrieve("Priya Saturdays", nil)
+    w.tracer.turnId = "t_aaaa0001"
+    w.afterTurn(nil)
+    assert listFacts(db).len == 2,
+      "A's restating fact must drop against A's recalled text"
+    db.close()
+    removeDir(home)
+
+  test "a failed consolidation still exports MEMORY.md and keeps its suppression":
+    # Cells were cleared BEFORE consolidation ran and the export sat
+    # behind it: a mid-write failure lost the recalled context for
+    # the retry and left a stale mirror.
+    let home = freshHome("waku-memlive-fail-export")
+    let db = connectDb(home)
+    addFact(db, "alex", "prefers morning meetings on 2026-10-05")
+    logChat(db, "chat", "reply")
+    let distilled =
+      """{"facts": [{"subject": "Alex",
+          "content": "Alex prefers meetings on 2026-10-05."}],
+          "episode": "talked"}"""
+    let client = scriptedClient(
+      """{"retrieve": true, "query": "", "reason": "a"}""",
+      distilled, distilled)
+    var w = newWaku(liveSettings(home), client, db)
+    let failFlag = new(bool)
+    failFlag[] = true
+    w.episodes = failingOnceEpisodes(sqliteEpisodeStore(db), failFlag)
+    wireMemory(w, liveSettings(home), db, client, @[])
+    w.tracer.turnId = "t_cccc0003"
+    discard w.session.retrieve("Alex morning meetings", nil)
+    var raised = false
+    try:
+      w.afterTurn(nil)
+    except CatchableError:
+      raised = true
+    assert raised
+    assert fileExists(home / "MEMORY.md"), "the export must not be skipped"
+    assert listFacts(db).len == 1, "the failed pass must roll back"
+    assert listEpisodes(db).len == 0
+    w.afterTurn(nil)
+    assert listFacts(db).len == 1,
+      "the retained recalled text still suppresses the restating fact"
+    assert listEpisodes(db).len == 1
+    db.close()
+    removeDir(home)

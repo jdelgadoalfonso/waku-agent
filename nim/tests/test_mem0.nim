@@ -15,6 +15,7 @@
 
 import std/json
 import std/net
+import std/strutils
 import std/unittest
 
 import ../src/mem0
@@ -247,3 +248,67 @@ suite "failures answer, they never raise":
         rewrote = parseJson(call.body)["text"].getStr()
     assert rewrote == "alex: sails on weekends",
       "the subject was lost in the rewrite: " & rewrote
+
+suite "settle drains every pending add (OCR slice 6, MEMORY)":
+  proc fakeClock(c: Mem0Client): ref int =
+    ## A slept-ms cell the client's clock reads: settle polls without
+    ## real 2s sleeps (the pattern the pending-poll test above uses).
+    let cell = new(int)
+    c.nowMs = proc(): int64 = int64(cell[])
+    c.sleepMs = proc(ms: int64) = cell[] += int(ms)
+    cell
+
+  test "two adds are both polled before settle reports true":
+    # The single pendingEvent slot kept only the LAST add, so settle
+    # returned true while the first extraction was still unchecked.
+    let c = testClient("""{"event_id":"evt-1"}""")
+    discard fakeClock(c)
+    discard c.add("Alex", "one", "user")
+    nextAnswer = """{"event_id":"evt-2"}"""
+    discard c.add("Alex", "two", "user")
+    nextAnswer = """{"status":"DONE"}"""
+    assert c.settle(5000) == true
+    var polled: seq[string] = @[]
+    for call in seen:
+      if call.verb == "GET":
+        polled.add(call.path)
+    assert "/v1/event/evt-1/" in polled, $polled
+    assert "/v1/event/evt-2/" in polled, $polled
+
+  test "an earlier failed event makes settle false even if the last is done":
+    var adds = 0
+    let c = newMem0Client("m0-test-key", "waku",
+      send = proc(verb, path, body: string): Mem0Result =
+        seen.add((verb, path, body))
+        if verb == "POST":
+          inc adds
+          return Mem0Result(ok: true, status: 200,
+            body: """{"event_id":"evt-""" & $adds & """}""", detail: "")
+        let done = path.contains("evt-2")
+        Mem0Result(ok: true, status: 200,
+          body: if done: """{"status":"DONE"}"""
+                else: """{"status":"FAILED"}""", detail: "")
+      )
+    seen = @[]
+    discard fakeClock(c)
+    discard c.add("Alex", "one", "user")
+    discard c.add("Alex", "two", "user")
+    assert c.settle(5000) == false,
+      "settle must not pass over the failed first event"
+
+  test "a failed add is reported once, not settled as a stale success":
+    let c = newMem0Client("m0-test-key", "waku",
+      send = proc(verb, path, body: string): Mem0Result =
+        Mem0Result(ok: false, status: 500, body: "", detail: "quota"))
+    discard fakeClock(c)
+    discard c.add("Alex", "one", "user")
+    assert c.settle(50) == false, "a failed add must not settle true"
+    assert c.settle(50) == true,
+      "the terminal failure is reported once and cleared"
+
+  test "an ok add with no event id cannot settle true":
+    let c = testClient("{}")
+    discard fakeClock(c)
+    discard c.add("Alex", "one", "user")
+    assert c.settle(50) == false,
+      "no event id means nothing was ever checked"
