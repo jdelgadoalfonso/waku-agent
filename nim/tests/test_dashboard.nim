@@ -1491,6 +1491,84 @@ suite "phase 8b POST /api/memory":
     assert readFile(dest) == content.strip() & "\n"
     removeDir(root)
 
+  test "save_soul replaces a planted symlink instead of writing through it (AWRITES)":
+    # AWRITES (OCR slice 3, W3b): the SOUL write truncated in place,
+    # following a symlink at SOUL.md into its victim. Through the
+    # atomic seam the rename replaces the link itself.
+    when defined(posix):
+      let root = freshDir("waku-dash-soul-link")
+      createDir(root / "static")
+      let victim = root / "victim.txt"
+      writeFile(victim, "victim persona\n")
+      createSymlink(victim, root / "SOUL.md")
+      var d = testDeps(root, root / "static")
+      let (_, _, body) = handlePost(d, "/api/memory",
+        """{"action": "save_soul", "content": "Be kind."}""")
+      assert parseJson(body)["ok"].getBool(), body
+      assert readFile(victim) == "victim persona\n"
+      assert not symlinkExists(root / "SOUL.md")
+      assert readFile(root / "SOUL.md") == "Be kind.\n"
+      removeDir(root)
+
+  test "save_soul failure leaves the previous SOUL byte-identical (AWRITES)":
+    # Failure injection with no new seam: a read-only home still lets
+    # the old truncating write through (the file itself is writable),
+    # but the atomic stage cannot create its temp there — so the save
+    # fails and the previous persona survives whole.
+    when defined(posix):
+      let root = freshDir("waku-dash-soul-ro")
+      createDir(root / "static")
+      writeFile(root / "SOUL.md", "old persona\n")
+      var d = testDeps(root, root / "static")
+      setFilePermissions(root, {fpUserRead, fpUserExec})
+      let (_, _, body) = handlePost(d, "/api/memory",
+        """{"action": "save_soul", "content": "new persona"}""")
+      setFilePermissions(root, {fpUserRead, fpUserWrite, fpUserExec})
+      assert "error" in parseJson(body), body
+      assert readFile(root / "SOUL.md") == "old persona\n"
+      removeDir(root)
+
+  test "save_skill replaces a planted symlink at dest instead of writing through it (AWRITES)":
+    when defined(posix):
+      let root = freshDir("waku-dash-skill-link")
+      createDir(root / "static")
+      createDir(root / "skills" / "tidy")
+      let dest = root / "skills" / "tidy" / "SKILL.md"
+      let victim = root / "victim-skill.txt"
+      writeFile(victim, "victim skill\n")
+      createSymlink(victim, dest)
+      var d = testDeps(root, root / "static")
+      let content = "---\nname: tidy\ndescription: tidies\n---\n# Tidy\n"
+      let (_, _, body) = handlePost(d, "/api/memory",
+        $(%*{"action": "save_skill", "path": dest, "content": content}))
+      assert parseJson(body).getOrDefault("ok").getBool(false), body
+      assert readFile(victim) == "victim skill\n"
+      assert not symlinkExists(dest)
+      assert readFile(dest) == content.strip() & "\n"
+      removeDir(root)
+
+  test "save_skill failure leaves the previous dest byte-identical (AWRITES)":
+    # Same read-only-parent injection as save_soul: the staged temp
+    # cannot be created beside dest, so the previous SKILL.md (the
+    # user's edits) is never truncated.
+    when defined(posix):
+      let root = freshDir("waku-dash-skill-ro")
+      createDir(root / "static")
+      createDir(root / "skills" / "tidy")
+      let dest = root / "skills" / "tidy" / "SKILL.md"
+      let old = "---\nname: tidy\ndescription: old\n---\n# Old\n"
+      writeFile(dest, old)
+      var d = testDeps(root, root / "static")
+      let content = "---\nname: tidy\ndescription: tidies\n---\n# Tidy\n"
+      setFilePermissions(parentDir(dest), {fpUserRead, fpUserExec})
+      let (_, _, body) = handlePost(d, "/api/memory",
+        $(%*{"action": "save_skill", "path": dest, "content": content}))
+      setFilePermissions(parentDir(dest),
+        {fpUserRead, fpUserWrite, fpUserExec})
+      assert "error" in parseJson(body), body
+      assert readFile(dest) == old
+      removeDir(root)
+
   test "save_skill rejects bad frontmatter, wrong names and escapes":
     let root = freshDir("waku-dash-skillbad")
     createDir(root / "static")
@@ -2364,6 +2442,43 @@ suite "phase 8d judgment-arena wiring":
     writeDotenvKey(path, "WAKU_EXPERIMENTAL", "1")
     assert readFile(path) == "WAKU_EXPERIMENTAL=1\n"
     removeDir(root)
+
+  test "writeDotenvKey replaces a planted symlink instead of writing through it (AWRITES)":
+    # AWRITES (OCR slice 3, W3b): the dotenv rewrite truncated in
+    # place through whatever the path pointed at. The CR/LF gate (W2b)
+    # still runs first; the write itself is now the atomic seam — the
+    # link is replaced, the victim keeps its bytes, and the merged
+    # contents land byte-identically.
+    when defined(posix):
+      let root = freshDir("waku-dash-dotenv-link")
+      let path = root / ".env"
+      let victim = root / "victim-env.txt"
+      writeFile(victim, "KEEP=me\n")
+      createSymlink(victim, path)
+      writeDotenvKey(path, "WAKU_EXPERIMENTAL", "1")
+      assert readFile(victim) == "KEEP=me\n"
+      assert not symlinkExists(path)
+      assert readFile(path) == "KEEP=me\nWAKU_EXPERIMENTAL=1\n"
+      removeDir(root)
+
+  test "writeDotenvKey failure leaves the previous dotenv byte-identical (AWRITES)":
+    # Read-only parent: the old in-place write still succeeded (the
+    # file is writable); the atomic stage cannot create its temp, so
+    # the write refuses and the previous contents survive whole.
+    when defined(posix):
+      let root = freshDir("waku-dash-dotenv-ro")
+      let path = root / ".env"
+      writeFile(path, "A=1\n")
+      setFilePermissions(root, {fpUserRead, fpUserExec})
+      var raised = false
+      try:
+        writeDotenvKey(path, "WAKU_EXPERIMENTAL", "1")
+      except CatchableError:
+        raised = true
+      setFilePermissions(root, {fpUserRead, fpUserWrite, fpUserExec})
+      assert raised
+      assert readFile(path) == "A=1\n"
+      removeDir(root)
 
   test "judgment/stream validates the suite before any runner":
     let root = freshDir("waku-dash-jstream")

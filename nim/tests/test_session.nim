@@ -30,6 +30,38 @@ suite "phase 4b soul file":
     assert readFile(home / "SOUL.md") == defaultSoul
     removeDir(home)
 
+  test "load_soul creates the default user-only and never clobbers an edit (AWRITES)":
+    # AWRITES (OCR slice 3, W3b): the default create went through
+    # truncating writeFile under the umask. It is now an exclusive
+    # create: a fresh SOUL.md lands 0600, and re-running the ensure
+    # path leaves an edited SOUL byte-identical — the create itself
+    # refuses to replace what is there, race or no race.
+    let home = freshHome("waku-sess-soul-mode")
+    discard loadSoul(home)
+    assert readFile(home / "SOUL.md") == defaultSoul
+    when defined(posix):
+      let perms = getFilePermissions(home / "SOUL.md")
+      assert fpGroupRead notin perms and fpOthersRead notin perms
+    writeFile(home / "SOUL.md", "You are Custom.\n")
+    assert loadSoul(home) == "You are Custom.\n"
+    assert readFile(home / "SOUL.md") == "You are Custom.\n"
+    removeDir(home)
+
+  test "load_soul replaces a dangling symlink instead of writing through it (AWRITES)":
+    # A dangling link at SOUL.md: fileExists misses it, and the old
+    # writeFile followed the link, creating the victim elsewhere.
+    # The exclusive create refuses the name; the dead link is replaced
+    # by a regular SOUL.md and the victim path stays absent.
+    when defined(posix):
+      let home = freshHome("waku-sess-soul-dangle")
+      let victim = home / "elsewhere.txt"
+      createSymlink(victim, home / "SOUL.md")
+      assert loadSoul(home) == defaultSoul
+      assert readFile(home / "SOUL.md") == defaultSoul
+      assert not symlinkExists(home / "SOUL.md")
+      assert not fileExists(victim)
+      removeDir(home)
+
   test "load_soul never overwrites an existing SOUL.md":
     let home = freshHome("waku-sess-keep")
     writeFile(home / "SOUL.md", "You are Custom.")

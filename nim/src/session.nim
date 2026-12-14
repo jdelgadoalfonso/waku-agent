@@ -33,6 +33,7 @@ import std/times
 
 import db_connector/db_sqlite
 
+import ./atomicwrite
 import ./config
 import ./loop
 import ./memory
@@ -178,8 +179,16 @@ proc loadSoul*(home: string): string =
   ## changing it changes who your Waku is. Port of `load_soul`.
   let soulPath = home / "SOUL.md"
   if not fileExists(soulPath):
-    createDir(home)
-    writeFile(soulPath, defaultSoul)
+    # AWRITES (OCR slice 3, W3b): exclusive create at 0600 — the
+    # ensure-default contract is enforced by the create itself, so
+    # an existing (possibly edited) SOUL can never be overwritten,
+    # race included. A dangling symlink owns the name without
+    # satisfying fileExists: the dead link is replaced, never
+    # followed into whatever it pointed at.
+    if not writeFileExclusive(soulPath, defaultSoul) and
+        symlinkExists(soulPath) and not fileExists(soulPath):
+      removeFile(soulPath)
+      discard writeFileExclusive(soulPath, defaultSoul)
   readFile(soulPath)
 
 proc newSession*(settings: Settings, sessionId = "default",

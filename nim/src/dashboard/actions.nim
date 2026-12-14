@@ -24,6 +24,7 @@ import std/times
 import db_connector/db_sqlite
 
 import ../app
+import ../atomicwrite
 import ../episodes
 import ../arena
 import ../catalog
@@ -487,7 +488,11 @@ proc writeDotenvKey*(path, name, value: string) =
   var text = kept.join("\n")
   if kept.len > 0:
     text.add("\n")
-  writeFile(path, text)
+  # AWRITES (OCR slice 3, W3b): the CR/LF gate above still runs before
+  # any file is touched; the write itself is now temp+0600+rename, so
+  # a symlink at the dotenv path is replaced (never followed) and a
+  # failed write leaves the previous contents whole.
+  atomicWriteFile(path, text)
 
 proc applySettings*(d: var DashboardDeps, payload: JsonNode): JsonNode =
   ## Port of `settings_api.apply_settings`: the experimental toggle.
@@ -551,7 +556,7 @@ proc memoryAction*(d: DashboardDeps, payload: JsonNode): JsonNode =
     if text.len == 0:
       return %*{"error": "SOUL cannot be empty"}
     createDir(d.home)
-    writeFile(d.home / "SOUL.md", text & "\n")
+    atomicWriteFile(d.home / "SOUL.md", text & "\n")
     return %*{"ok": true}
   if action == "save_skill":
     let text = jsonStr(payload.jget("content")).strip()
@@ -563,7 +568,7 @@ proc memoryAction*(d: DashboardDeps, payload: JsonNode): JsonNode =
     if not validSkillDoc(text):
       return %*{"error": "invalid SKILL.md — needs a name and description in the frontmatter"}
     createDir(parentDir(dest))
-    writeFile(dest, text.strip() & "\n")
+    atomicWriteFile(dest, text.strip() & "\n")
     return %*{"ok": true}
   if action == "skill_graph_propose":
     return skillGraphPropose(d, payload)

@@ -365,6 +365,35 @@ suite "gmail_send: the draft default":
       written
     removeDir(home)
 
+suite "gmail draft atomic publish (AWRITES)":
+  test "an injected mid-write failure leaves no file at the draft path":
+    # AWRITES (OCR slice 3, W3b): writeDraft truncated in place, so a
+    # failure mid-write left a torn draft at the final path. Through
+    # the atomic seam the injected beforeRename failure happens after
+    # staging but before publishing: the caller still reads "could not
+    # write", and neither the draft nor a temp survives.
+    let home = freshHome("waku-gmail-draft-atomic")
+    let msg = writeDraft(home, 1_700_000_000, "ana@example.com", "Hola",
+      "cuerpo", "", "", beforeRename = proc() =
+        raise newException(IOError, "injected mid-write failure"))
+    assert msg.startsWith("Gmail could not write the draft"), msg
+    let finalPath = draftPath(home, "ana@example.com", 1_700_000_000)
+    assert not fileExists(finalPath)
+    for kind, path in walkDir(home / "outbox"):
+      assert false, "leftover after failed write: " & path
+    removeDir(home)
+
+  test "a benign draft is byte-identical through the atomic seam":
+    let home = freshHome("waku-gmail-draft-atomic-ok")
+    let msg = writeDraft(home, 1_700_000_000, "ana@example.com", "Hola",
+      "cuerpo", "", "")
+    assert msg == "Draft to ana@example.com placed in outbox (" &
+      "20231114T221320-ana-example-com.txt). Nothing was sent — review it there."
+    assert readFile(home / "outbox" /
+      "20231114T221320-ana-example-com.txt") ==
+      "To: ana@example.com\nSubject: Hola\n\ncuerpo\n"
+    removeDir(home)
+
 suite "gmail_send: the real switch":
   test "with the switch on it posts the base64url RFC 822 message":
     let home = freshHome("waku-gmail-send")

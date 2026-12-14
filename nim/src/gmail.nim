@@ -29,6 +29,7 @@ import std/times
 import std/unicode
 import std/uri
 
+import ./atomicwrite
 import ./google_auth
 import ./tools
 import ./wire
@@ -254,13 +255,19 @@ proc draftText*(to, subject, body, threadId, inReplyTo: string): string =
   headers.join("\n") & "\n\n" & body & "\n"
 
 proc writeDraft*(home: string, nowUnix: int64, to, subject, body, threadId,
-    inReplyTo: string): string =
+    inReplyTo: string, beforeRename: proc() {.closure.} = nil): string =
   ## Deliberately needs no token: nothing leaves the machine, so asking for
   ## credentials here would only hide the draft behind a sign-in.
+  ## `beforeRename` is the atomic seam's injectable failure point
+  ## (tests only; production passes nil).
   let path = draftPath(home, to, nowUnix)
   try:
     createDir(home / "outbox")
-    writeFile(path, draftText(to, subject, body, threadId, inReplyTo))
+    # AWRITES (OCR slice 3, W3b): publish by rename from a private
+    # temp — a failure mid-write leaves no torn draft at the final
+    # path. draftPath's collision-safe name selection is unchanged.
+    atomicWriteFile(path, draftText(to, subject, body, threadId, inReplyTo),
+      beforeRename)
   except IOError, OSError:
     # Both classes, deliberately: `createDir` raises `IOError` when
     # something (a file) is in the way and the broader `OSError` when the
