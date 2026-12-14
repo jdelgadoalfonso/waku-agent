@@ -206,31 +206,32 @@ proc sendDiscordText*(http: DiscordHttpFn, token, channelId,
     token) in 200 .. 299
 
 proc liveDiscordPost*(url, payload, token: string): int =
-  ## The real Discord REST call over `std/httpclient`. Real socket —
-  ## never called in tests (they inject `DiscordHttpFn` fakes). The
-  ## client comes from `http.nim`'s helper, so a `-d:wakuTls` build
-  ## sends this over TLS and the default build refuses the `https://`
-  ## before it writes a byte.
+  ## The real Discord REST call over `http.nim`'s capped seam. Real
+  ## socket — never called in tests (they inject `DiscordHttpFn`
+  ## fakes). The client comes from `http.nim`'s helper, so a
+  ## `-d:wakuTls` build sends this over TLS and the default build
+  ## refuses the `https://` before it writes a byte.
   ##
-  ## Transport failures PROPAGATE. The `finally` closes the client in one
-  ## bare call on purpose: a `try/except` nested in a `finally` that is
-  ## running during exception unwinding catches the exception that is
-  ## unwinding, which used to turn the no-TLS refusal into a returned 0
-  ## and every transport error into a silent failure. `sendDiscordText`
-  ## and `runGatewayTurn` are the callers that must stay total, and both
-  ## already handle the raise (`runGatewayTurn` records it as `reply
-  ## delivery` and answers the turn `false`).
-  var client = newTlsHttpClient(timeout = 15000)
-  try:
-    client.headers = newHttpHeaders([("Content-Type", "application/json"),
-      ("Authorization", "Bot " & token)])
-    let resp = client.post(url, payload)
-    try:
-      return parseInt(resp.status.split(' ')[0])
-    except ValueError:
-      return 0
-  finally:
-    client.close()
+  ## NETBOUNDS (OCR follow-ups slice B): the scheme is validated
+  ## BEFORE the `Authorization: Bot …` header is built, and the
+  ## exchange is single-hop (`maxRedirects = 0`) with
+  ## `wantBody = false` — only the status is read, so a body the old
+  ## sync `post` buffered whole (bounded by nothing, and a short
+  ## body under a huge Content-Length raised `ProtocolError`)
+  ## is never consumed at all. The client closes in `cappedFetch`'s
+  ## bare finally on every path.
+  ##
+  ## Transport failures PROPAGATE (the shape test_tls pins):
+  ## `sendDiscordText` and `runGatewayTurn` are the callers that must
+  ## stay total, and both already handle the raise (`runGatewayTurn`
+  ## records it as `reply delivery` and answers the turn `false`).
+  ## An unparseable status line still reads as 0, as before.
+  requireHttpScheme(url)
+  let headers = newHttpHeaders([("Content-Type", "application/json"),
+    ("Authorization", "Bot " & token)])
+  let r = cappedFetch(url, "POST", payload, headers, timeoutMs = 15000,
+    maxRedirects = 0, wantBody = false)
+  result = r.status
 
 # ── gateway constants (7d2) ───────────────────────────────────────────
 

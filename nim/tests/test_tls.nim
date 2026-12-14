@@ -727,22 +727,25 @@ proc closeIt(client: Socket) =
 
   test "every REST seam still closes its client in a bare finally":
     # The half of the old pin that is not about catching: a `close()` in a
-    # bare `finally` is what lets an in-flight exception out, which is
-    # what `liveTelegramHttp` always did and what the four seams now
-    # share. The scan above says nothing catches inside a finally; this
-    # says there is still a finally doing the closing.
+    # bare `finally` is what lets an in-flight exception out. The scan
+    # above says nothing catches inside a finally; this says there is
+    # still a finally doing the closing — in http.nim, on behalf of
+    # every seam that routes through `cappedFetch`.
     let closing = "finally:\n    client.close()"
-    for name in ["discord.nim", "mcp.nim", "telegram.nim"]:
+    # NETBOUNDS (OCR follow-ups slice B): discord, telegram and mcp
+    # joined whatsapp (slice 8) on http.nim's `cappedFetch`, which
+    # owns the client and closes it in its own bare finally; their
+    # local `finally: client.close()` shapes are gone because the
+    # client is no longer theirs to close. The pin follows the
+    # seams, as it did for whatsapp: each must route through
+    # cappedFetch, http.nim must carry the closing shape, and the
+    # fd-count pins (test_netbounds_confine for the factory,
+    # test_netbounds_clients for the adopted seams) prove it runs.
+    for name in ["discord.nim", "mcp.nim", "telegram.nim",
+        "whatsapp.nim"]:
       let text = readFile(repoRoot() / "nim" / "src" / name)
-      assert closing in text, name & " no longer closes in a bare finally"
-    # NETBOUNDS (slice 8): whatsapp's seam moved onto http.nim's
-    # `cappedFetch`, which owns the client and closes it in its own
-    # bare finally. The pin follows the seam: whatsapp must route
-    # through cappedFetch, and http.nim must carry the closing shape
-    # (the fd-count pin in test_netbounds_confine proves it runs).
-    let wa = readFile(repoRoot() / "nim" / "src" / "whatsapp.nim")
-    assert "cappedFetch(" in wa,
-      "whatsapp no longer routes through cappedFetch"
+      assert "cappedFetch(" in text,
+        name & " no longer routes through cappedFetch"
     let httpText = readFile(repoRoot() / "nim" / "src" / "http.nim")
     assert closing in httpText,
       "http.nim no longer closes in a bare finally"

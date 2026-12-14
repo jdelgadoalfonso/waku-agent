@@ -414,8 +414,11 @@ proc hostFetch(handle: uint64, requestJson: cstring): cstring
   ## The plugin's only door to the network: method, URL, headers and body
   ## in; status, headers and body out. No socket, no resolver and no client
   ## library crosses the boundary, so every outbound connection is a call
-  ## the host makes and could record or refuse. The client is the port's
-  ## one TLS-aware constructor, bounded by `fetchTimeoutMs`.
+  ## the host makes and could record or refuse. The exchange rides
+  ## `http.nim`'s capped seam (NETBOUNDS, OCR follow-ups slice B):
+  ## scheme validated before any dial, body aborted at `httpBodyCap`,
+  ## single-hop, client closed in `cappedFetch`'s bare finally,
+  ## bounded by `fetchTimeoutMs`.
   {.cast(gcsafe).}:
     try:
       if not liveCall(handle):
@@ -434,15 +437,17 @@ proc hostFetch(handle: uint64, requestJson: cstring): cstring
       let url = req.jget("url").getStr()
       if url.len == 0:
         return envelopeErr("fetch needs a url")
+      # NETBOUNDS: scheme before the plugin's headers are even built
+      # — a `gopher://` URL used to be dialed as plain HTTP with
+      # whatever headers (bearer tokens included) the plugin set.
+      # The refusal raises into the outer catch below: an
+      # envelopeErr with the scheme rule, and no `fetch` event,
+      # exactly like the unsupported-method refusal under it.
+      requireHttpScheme(url)
       let verb = req.jget("method").getStr("GET").toUpperAscii()
-      var httpVerb: HttpMethod
       case verb
-      of "GET": httpVerb = HttpGet
-      of "POST": httpVerb = HttpPost
-      of "PUT": httpVerb = HttpPut
-      of "DELETE": httpVerb = HttpDelete
-      of "PATCH": httpVerb = HttpPatch
-      of "HEAD": httpVerb = HttpHead
+      of "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD":
+        discard
       else:
         return envelopeErr("fetch method '" & verb & "' is not supported")
       var headers = newHttpHeaders()
@@ -459,27 +464,26 @@ proc hostFetch(handle: uint64, requestJson: cstring): cstring
       # (a JSON status of 400+ failed) on the answered status.
       let notify = activeScope.live[handle].notify
       let started = epochTime()
-      let client = newTlsHttpClient(timeout = fetchTimeoutMs)
       try:
-        try:
-          let resp = client.request(url, httpVerb,
-                                   req.jget("body").getStr(""), headers)
-          var outHeaders = newJObject()
-          for key, value in resp.headers:
-            outHeaders[key] = %value
-          let status = fetchedStatus(resp.status)
-          notifyToolEvent(notify, "fetch", started, status < 400,
-            resp.body, true)
-          return envelopeOk(%*{"status": status,
-                               "headers": outHeaders, "body": resp.body})
-        except CatchableError as exc:
-          notifyToolEvent(notify, "fetch", started, false)
-          return envelopeErr(errorText(exc))
-        except Defect as exc:
-          notifyToolEvent(notify, "fetch", started, false)
-          return envelopeErr($exc.name & ": " & exc.msg)
-      finally:
-        client.close()
+        let r = cappedFetch(url, verb, req.jget("body").getStr(""),
+          headers, timeoutMs = fetchTimeoutMs, maxRedirects = 0)
+        if r.truncated:
+          raise newException(ValueError,
+            "response body exceeds the " & $httpBodyCap & " byte cap")
+        var outHeaders = newJObject()
+        for (key, value) in r.headers:
+          outHeaders[key] = %value
+        let status = fetchedStatus(r.statusLine)
+        notifyToolEvent(notify, "fetch", started, status < 400,
+          r.text, true)
+        return envelopeOk(%*{"status": status,
+                             "headers": outHeaders, "body": r.text})
+      except CatchableError as exc:
+        notifyToolEvent(notify, "fetch", started, false)
+        return envelopeErr(errorText(exc))
+      except Defect as exc:
+        notifyToolEvent(notify, "fetch", started, false)
+        return envelopeErr($exc.name & ": " & exc.msg)
     except CatchableError as exc:
       return envelopeErr(errorText(exc))
     except Defect as exc:

@@ -639,16 +639,33 @@ proc listenGoogleLoopbackLive*(): GoogleLoopback =
 
 proc exchangeGoogleLive*(tokenUri, body: string): tuple[ok: bool,
     doc: JsonNode] =
-  ## The live code-for-token POST, through `http.nim`'s one helper so a
-  ## `-d:wakuTls` build carries the context (and the default build
-  ## refuses `https://` before any byte goes out). Real socket — never
-  ## called in tests.
-  var client = newTlsHttpClient(timeout = 30 * 1000)
+  ## The live code-for-token POST, through `http.nim`'s capped seam
+  ## so a `-d:wakuTls` build carries the context (and the default
+  ## build refuses `https://` before any byte goes out). Real socket
+  ## — never called in tests.
+  ##
+  ## NETBOUNDS (OCR follow-ups slice B): the scheme is validated
+  ## before any dial — the form body carries the client secret and
+  ## the PKCE verifier, so a `gopher://` token URI used to receive
+  ## them over plain HTTP. The body is read capped-and-streaming
+  ## (past `httpBodyCap` refuses), single-hop (`maxRedirects = 0`:
+  ## a 307 hop would re-send the secret body to a new host), and
+  ## the client closes in `cappedFetch`'s bare finally. The 4xx/5xx
+  ## relay preserves `postContent` semantics (it raised
+  ## `HttpRequestError` with the status line, which the catch below
+  ## reads as `(false, null)` — the same answer, the same channel).
   try:
-    client.headers = newHttpHeaders(
+    requireHttpScheme(tokenUri)
+    let headers = newHttpHeaders(
       [("Content-Type", "application/x-www-form-urlencoded")])
-    let res = client.postContent(tokenUri, body)
-    let doc = parseJson(res)
+    let r = cappedFetch(tokenUri, "POST", body, headers,
+      timeoutMs = 30 * 1000, maxRedirects = 0)
+    if r.status in 400 .. 599:
+      raise newException(HttpRequestError, r.statusLine)
+    if r.truncated:
+      raise newException(ValueError,
+        "response body exceeds the " & $httpBodyCap & " byte cap")
+    let doc = parseJson(r.text)
     if doc.kind == JObject and doc.jget("access_token").getStr().len > 0:
       return (true, doc)
     return (false, newJNull())

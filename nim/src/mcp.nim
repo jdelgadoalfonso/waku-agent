@@ -819,44 +819,39 @@ proc liveHttpPost*(url, body, sessionId, bearer: string): HttpResult =
   ## server gets the TLS context in a `-d:wakuTls` build — and the
   ## default build refuses the URL before the bearer token is written.
   ##
-  ## Transport failures PROPAGATE, and the bare `finally` is what does it:
-  ## a `try/except` nested in a `finally` running during exception
-  ## unwinding catches the in-flight exception, which used to turn the
-  ## no-TLS refusal into a status-0 `HttpResult` that every caller then
-  ## had to decode as an HTTP failure. Both live callers are total and
+  ## Transport failures PROPAGATE: both live callers are total and
   ## name the refusal verbatim: `oauthSignIn` turns a `CatchableError`
   ## into its `(false, msg, false)` triple, and `refreshAccessToken`
-  ## into `""` (a full sign-in).
-  var client = newTlsHttpClient(timeout = 30000)
-  try:
-    var hdrs = newHttpHeaders([("Content-Type", "application/json"),
-      ("Accept", "application/json, text/event-stream")])
-    if bearer.len > 0:
-      hdrs["Authorization"] = "Bearer " & bearer
-    if sessionId.len > 0:
-      hdrs["Mcp-Session-Id"] = sessionId
-    let resp = client.request(url, HttpPost, body, hdrs)
-    var code = 0
-    try:
-      code = parseInt(resp.status.split(' ')[0])
-    except ValueError:
-      discard
-    var sid = sessionId
-    try:
-      if resp.headers.hasKey("Mcp-Session-Id"):
-        let v: string = resp.headers["Mcp-Session-Id"]
-        if v.len > 0:
-          sid = v
-    except CatchableError:
-      discard
-    var text = ""
-    try:
-      text = resp.body
-    except CatchableError as exc:
-      raise newException(IOError, exc.msg)
-    return HttpResult(status: code, body: text, sessionId: sid)
-  finally:
-    client.close()
+  ## into `""` (a full sign-in). (The pre-migration sync shape turned
+  ## the no-TLS refusal into a status-0 `HttpResult` every caller then
+  ## had to decode as an HTTP failure; slice 8's test_tls pins keep
+  ## that from coming back.)
+  ##
+  ## NETBOUNDS (OCR follow-ups slice B): the scheme is validated
+  ## BEFORE the bearer header is built — a `gopher://` server URL
+  ## used to receive the Bearer token over plain HTTP — the body is
+  ## read capped-and-streaming (past `httpBodyCap` is a refusal,
+  ## raised like any transport failure), single-hop
+  ## (`maxRedirects = 0`: a redirecting MCP endpoint surfaces as its
+  ## own 3xx status instead of being followed), and the client
+  ## closes in `cappedFetch`'s bare finally on every path.
+  requireHttpScheme(url)
+  var hdrs = newHttpHeaders([("Content-Type", "application/json"),
+    ("Accept", "application/json, text/event-stream")])
+  if bearer.len > 0:
+    hdrs["Authorization"] = "Bearer " & bearer
+  if sessionId.len > 0:
+    hdrs["Mcp-Session-Id"] = sessionId
+  let r = cappedFetch(url, "POST", body, hdrs, timeoutMs = 30000,
+    maxRedirects = 0)
+  if r.truncated:
+    raise newException(ValueError,
+      "response body exceeds the " & $httpBodyCap & " byte cap")
+  var sid = sessionId
+  for (k, v) in r.headers:
+    if k.toLowerAscii() == "mcp-session-id" and v.len > 0:
+      sid = v
+  return HttpResult(status: r.status, body: r.text, sessionId: sid)
 
 proc decodeClaims*(token: string): JsonNode =
   ## Port of `_claims` in `mcp_cli.py`: the token's own claims, read
@@ -1388,29 +1383,25 @@ proc liveHttpGet*(url, bearer: string): tuple[status: int, body: string] =
   ## MCP wire stays on `liveHttpPost`). Real socket — never in tests.
   ## Same helper as the POST: the discovery document is fetched from the
   ## same server, so it needs the same TLS context. Transport failures
-  ## PROPAGATE (bare `finally`, as above), so `discoverOAuth`'s "HTTP 0
+  ## PROPAGATE, so `discoverOAuth`'s "HTTP 0
   ## at <url>" no longer stands in for "this build was never allowed to
   ## dial that server" — the refusal reaches `oauthSignIn` as the
   ## exception it is.
-  var client = newTlsHttpClient(timeout = 30000)
-  try:
-    var hdrs = newHttpHeaders([("Accept", "application/json")])
-    if bearer.len > 0:
-      hdrs["Authorization"] = "Bearer " & bearer
-    let resp = client.request(url, HttpGet, "", hdrs)
-    var code = 0
-    try:
-      code = parseInt(resp.status.split(' ')[0])
-    except ValueError:
-      discard
-    var text = ""
-    try:
-      text = resp.body
-    except CatchableError as exc:
-      raise newException(IOError, exc.msg)
-    return (code, text)
-  finally:
-    client.close()
+  ##
+  ## NETBOUNDS (OCR follow-ups slice B): same shape as the POST —
+  ## scheme before the bearer header, capped streaming body
+  ## (past `httpBodyCap` raises), single-hop, close in
+  ## `cappedFetch`'s bare finally.
+  requireHttpScheme(url)
+  var hdrs = newHttpHeaders([("Accept", "application/json")])
+  if bearer.len > 0:
+    hdrs["Authorization"] = "Bearer " & bearer
+  let r = cappedFetch(url, "GET", "", hdrs, timeoutMs = 30000,
+    maxRedirects = 0)
+  if r.truncated:
+    raise newException(ValueError,
+      "response body exceeds the " & $httpBodyCap & " byte cap")
+  return (r.status, r.text)
 
 proc resourceMetadataUrl*(serverUrl: string): string =
   ## The RFC 9728 well-known lookup the SDK did: insert

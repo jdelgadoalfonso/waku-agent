@@ -117,40 +117,35 @@ proc mem0Headers(c: Mem0Client): HttpHeaders =
   newHttpHeaders([("Content-Type", "application/json"),
                   ("Authorization", "Token " & c.apiKey)])
 
-proc postSpansSafe(verb: HttpMethod, url, body: string,
+proc postSpansSafe(verb, url, body: string,
                    headers: HttpHeaders): Mem0Result =
-  ## The one live round trip, over `http.nim`'s helper so an `https://` host
-  ## gets the TLS context in a `-d:wakuTls` build and is refused honestly in
-  ## the default one. A refused or broken socket is `ok: false` with a short
-  ## reason: the contract forbids raising from a memory backend.
-  var client = newTlsHttpClient(timeout = 30 * 1000)
+  ## The one live round trip, over `http.nim`'s capped seam so an
+  ## `https://` host gets the TLS context in a `-d:wakuTls` build and
+  ## is refused honestly in the default one. A refused or broken
+  ## socket is `ok: false` with a short reason: the contract forbids
+  ## raising from a memory backend.
+  ##
+  ## NETBOUNDS (OCR follow-ups slice B): capped streaming body (past
+  ## `httpBodyCap` is `ok: false`, never a whole-body buffer),
+  ## single-hop (`maxRedirects = 0`), client closed in
+  ## `cappedFetch`'s bare finally. The verb rides as the string the
+  ## seam already takes — `cappedFetch` maps it — so the old
+  ## string->enum->wire round trip is gone. An unparseable status
+  ## still reads as 0 and any non-2xx as a failure, as before.
   try:
-    let response = client.request(url, verb, body, headers)
-    # `status` is the human string ("200 OK") and `code` the enum, so the
-    # number comes from splitting the string; anything unparseable is 0 and
-    # reads as a failure, which is the safe direction.
-    result.ok = response.status.startsWith("2")
-    try:
-      result.status = parseInt(response.status.split(' ')[0])
-    except ValueError:
-      result.status = 0
-    result.body = response.body
+    let r = cappedFetch(url, verb, body, headers,
+      timeoutMs = 30 * 1000, maxRedirects = 0)
+    if r.truncated:
+      raise newException(ValueError,
+        "response body exceeds the " & $httpBodyCap & " byte cap")
+    result.ok = r.status in 200 .. 299
+    result.status = r.status
+    result.body = r.text
     if not result.ok:
-      result.detail = "HTTP " & $result.status & ": " & bounded(response.body.strip())
+      result.detail = "HTTP " & $result.status & ": " & bounded(r.text.strip())
   except CatchableError as exc:
     result.ok = false
     result.detail = bounded(exc.msg)
-  finally:
-    client.close()
-
-proc parseMethod(name: string): HttpMethod =
-  ## "GET"/"POST"/"PUT"/"DELETE" as the wire verb. The seam takes the verb as
-  ## a string so a test can assert on it without importing httpclient.
-  case name
-  of "GET": HttpGet
-  of "PUT": HttpPut
-  of "DELETE": HttpDelete
-  else: HttpPost
 
 proc newMem0Client*(apiKey, userId: string, topK = 4,
                     host = "https://api.mem0.ai",
@@ -170,8 +165,17 @@ proc newMem0Client*(apiKey, userId: string, topK = 4,
     client.send = send
   else:
     client.send = proc(verb, path, body: string): Mem0Result =
-      postSpansSafe(parseMethod(verb), client.host & path, body,
-                    mem0Headers(client))
+      # NETBOUNDS: scheme validated BEFORE the Authorization header
+      # is built (a `gopher://` host used to receive the API key over
+      # plain HTTP). The refusal is an `ok: false` answer, never a
+      # raise: the backend contract forbids raising.
+      let url = client.host & path
+      try:
+        requireHttpScheme(url)
+      except ValueError as exc:
+        return Mem0Result(ok: false, status: 0, body: "",
+                          detail: bounded(exc.msg))
+      postSpansSafe(verb, url, body, mem0Headers(client))
   if nowMs != nil:
     client.nowMs = nowMs
   else:

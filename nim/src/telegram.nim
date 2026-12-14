@@ -204,20 +204,43 @@ proc classifyTelegram*(ids: HashSet[string],
   return taAnswer
 
 proc liveTelegramHttp*(url, payload: string): string =
-  ## The real Bot API call over `std/httpclient`: POST with a JSON body
-  ## for `sendMessage`, GET for `getUpdates` (empty payload). The 45s
-  ## timeout covers the 30s long-poll plus margin. Never called in tests.
-  ## The client comes from `http.nim`'s helper: `api.telegram.org` is
-  ## `https://`, so a `-d:wakuTls` build needs the context, and the
-  ## default build refuses the URL before the token is written anywhere.
-  let client = newTlsHttpClient(timeout = 45000)
-  try:
-    if payload.len > 0:
-      client.headers = newHttpHeaders([("Content-Type", "application/json")])
-      return client.postContent(url, payload)
-    return client.getContent(url)
-  finally:
-    client.close()
+  ## The real Bot API call over `http.nim`'s capped seam: POST with a
+  ## JSON body for `sendMessage`, GET for `getUpdates` (empty
+  ## payload). The 45s timeout covers the 30s long-poll plus margin.
+  ## Never called in tests. The client comes from `http.nim`'s
+  ## helper: `api.telegram.org` is `https://`, so a `-d:wakuTls` build
+  ## needs the context, and the default build refuses the URL before
+  ## the token is written anywhere.
+  ##
+  ## NETBOUNDS (OCR follow-ups slice B): the scheme is validated
+  ## before any dial — the bot token rides in this URL's path, so a
+  ## `gopher://` base used to receive it over plain HTTP. The body
+  ## is read capped-and-streaming (past `httpBodyCap` is a refusal
+  ## the poll loop retries, not a whole-body buffer), single-hop
+  ## (`maxRedirects = 0`), and the client closes in `cappedFetch`'s
+  ## bare finally on every path. The long-poll shape is unchanged:
+  ## one request-response per call, just a long one.
+  ##
+  ## The 4xx/5xx relay preserves `postContent`/`getContent`
+  ## semantics: those raised `HttpRequestError` carrying the status
+  ## line (and dropped the body), which is exactly what
+  ## `telegramFault` classifies (409 conflict, 401 fatal) — so a
+  ## non-2xx answer raises the same exception with the same message
+  ## here, and only 2xx/3xx bodies reach the caller.
+  requireHttpScheme(url)
+  let verb = if payload.len > 0: "POST" else: "GET"
+  let headers = if payload.len > 0:
+      newHttpHeaders([("Content-Type", "application/json")])
+    else:
+      newHttpHeaders()
+  let r = cappedFetch(url, verb, payload, headers, timeoutMs = 45000,
+    maxRedirects = 0)
+  if r.status in 400 .. 599:
+    raise newException(HttpRequestError, r.statusLine)
+  if r.truncated:
+    raise newException(ValueError,
+      "response body exceeds the " & $httpBodyCap & " byte cap")
+  result = r.text
 
 # ── the live long-poll (7d1) ───────────────────────────────────────────
 

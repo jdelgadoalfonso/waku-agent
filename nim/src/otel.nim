@@ -199,28 +199,31 @@ proc postSpans(url, body: string): ExportResult =
   ## answers 500 has not taken the spans, and Python's exporter retries
   ## and reports the failure rather than pretending it worked.
   ##
-  ## Through `newTlsHttpClient`, like every live call in the port: a
-  ## client built any other way is a context-less one, which
-  ## `tests/test_tls.nim` fails on. A fresh client per POST and closed in
-  ## the `finally`, the shape the REST seams use, so a long-lived chat
-  ## loop does not accumulate sockets (one POST per turn is one
-  ## connection, opened and dropped).
-  var client = newTlsHttpClient(timeout = flushTimeoutMs)
+  ## Through `http.nim`'s capped seam, like every live call in the
+  ## port: a client built any other way is a context-less one, which
+  ## `tests/test_tls.nim` fails on. NETBOUNDS (OCR follow-ups slice
+  ## B): `wantBody = false` — only the status is read, so a body
+  ## the old sync `request` buffered whole is never consumed;
+  ## single-hop (`maxRedirects = 0`); the client closes in
+  ## `cappedFetch`'s bare finally on every path, so a long-lived
+  ## chat loop does not accumulate sockets (one POST per turn is
+  ## one connection, opened and dropped). `cappedFetch` also
+  ## re-validates the scheme before dialing, behind
+  ## `parseOtlpEndpoint`'s own http/https gate.
   try:
     let headers = newHttpHeaders({"Content-Type": protobufMediaType,
                                   "Accept": protobufMediaType})
-    let response = client.request(url, HttpPost, body, headers)
-    if response.status.startsWith("2"):
+    let r = cappedFetch(url, "POST", body, headers,
+      timeoutMs = flushTimeoutMs, maxRedirects = 0, wantBody = false)
+    if r.status in 200 .. 299:
       return (ok: true, detail: "")
-    return (ok: false, detail: "collector answered " & response.status)
+    return (ok: false, detail: "collector answered " & r.statusLine)
   except CatchableError as exc:
     # A refused connection, a timeout, a TLS failure: a reason, never the
     # payload. Nothing secret can be in this text — the endpoint
     # validator refuses an `@`, so there are no credentials in the URL to
     # echo — but the payload is the user's turn, so it is not here at all.
     return (ok: false, detail: boundedText(exc.msg, reasonLimit))
-  finally:
-    client.close()
 
 proc bytesToString(buf: seq[uint8]): string =
   ## The protobuf body as the `string` a socket writes.
