@@ -4,12 +4,17 @@
 import std/json
 import std/os
 import std/strutils
+import std/times
 import std/unittest
 
 import ../src/a2a
 import ../src/delegation
 import ../src/supervisor
 import ../src/tools
+
+proc writeExecPipe(path, body: string) =
+  writeFile(path, body)
+  setFilePermissions(path, {fpUserRead, fpUserWrite, fpUserExec})
 
 suite "supervisor T1.2":
 
@@ -488,3 +493,33 @@ when defined(posix):
       check answer.res.stdout.strip() ==
         "SOCK=[" & minted.path & "] PORT=[]"
       check not dirExists(minted.dir)
+
+suite "supervisor stdio flood (PIPE)":
+
+  test "feeding a large stdin while the child floods stdout does not deadlock":
+    # The child floods stdout past the pipe buffer BEFORE reading any
+    # stdin, and the task parcel is larger than the stdin pipe buffer.
+    # A runner that writes stdin first (blocking) and only then waits
+    # and drains never makes progress: the write blocks because the
+    # child is not reading, the child blocks because nobody drains.
+    let dir = getTempDir() / "waku-supervisor-stdin-flood"
+    if dirExists(dir):
+      removeDir(dir)
+    createDir(dir)
+    let scriptPath = dir / "floodthenread"
+    writeExecPipe(scriptPath, """#!/bin/sh
+head -c 1000000 /dev/zero
+cat >/dev/null
+echo STDIN-DONE
+exit 0
+""")
+    let started = epochTime()
+    let (res, pid) = stdioWorkerRunner(@[scriptPath],
+      repeat("x", 1_000_000), 20)
+    let elapsed = epochTime() - started
+    assert pid > 0
+    assert not res.timedOut, "worker was killed, not drained"
+    assert res.code == 0
+    assert "STDIN-DONE" in res.stdout
+    assert elapsed < 20.0, "flood took " & $elapsed & "s"
+    removeDir(dir)

@@ -1,23 +1,23 @@
 ## Supervisor — lot 1 T1.2: spawn one worker, supervise, fail open.
 ##
-## Reuses the `tools.runProcess` deadline pattern (sleep 50ms, kill on
-## deadline, `timedOut`, exit 124 on kill, 127 when the binary is
-## missing) but carries the task on stdin, because a worker reads one
-## task line and emits child lines on stdout (see `delegation.nim`).
-## Tests inject `WorkerRunner`; the binary passes `defaultWorkerRunner`
-## for the live path. No network, no waiting in tests.
+## Runs one worker through the shared `procrun` seam (concurrent
+## drain, byte cap, deadline kill with bounded reap, exit 124 on
+## kill, 127 when the binary is missing) but carries the task on
+## stdin, because a worker reads one task line and emits child
+## lines on stdout (see `delegation.nim`). Tests inject
+## `WorkerRunner`; the binary passes `defaultWorkerRunner` for the
+## live path. No network, no waiting in tests.
 
 import std/json
 import std/monotimes
 import std/os
-import std/osproc
-import std/streams
 import std/strtabs
 import std/strutils
 import std/times
 
 import ./a2a
 import ./delegation
+import ./procrun
 import ./tools
 
 type
@@ -68,77 +68,22 @@ proc collectChildLines*(output: string): tuple[lines: seq[JsonNode],
       inc bad
   (lines: lines, malformed: bad)
 
-proc spawnWorker(argv: seq[string], env: StringTableRef = nil):
-    tuple[p: Process, pid: int, err: string] =
-  ## Start one worker process. `err` is set (and `p` nil) when it
-  ## cannot start, which the callers answer as exit 127.
-  if argv.len == 0:
-    return (p: nil, pid: 0, err: "no command")
-  try:
-    let child = startProcess(argv[0], args = argv[1 .. ^1], env = env,
-      options = {poUsePath})
-    (p: child, pid: child.processID, err: "")
-  except OSError as exc:
-    (p: nil, pid: 0, err: exc.msg)
-
-proc writeWorkerInput(p: Process, stdinText: string) =
-  ## The task line, then EOF: a worker that kept reading would hang on
-  ## a parent that already went away.
-  try:
-    write(p.inputStream, stdinText & "\n")
-    flush(p.inputStream)
-    close(p.inputStream)
-  except OSError, IOError:
-    discard
-
-proc waitWorker(p: Process,
-    timeoutSec: int): tuple[timedOut: bool, code: int] =
-  ## Wait to the deadline, kill past it (exit 124, like `runProcess`).
-  let deadline = getMonoTime() + initDuration(seconds = max(0, timeoutSec))
-  while p.running and getMonoTime() < deadline:
-    sleep(50)
-  if p.running:
-    try:
-      p.kill()
-    except OSError:
-      discard
-    # Reap before returning: a killed child that is never waited on
-    # stays a zombie under the parent (live 2026-12-10: the timed-out
-    # brief worker sat defunct under the dashboard), and the caller's
-    # pipe drain below only terminates once the child is gone.
-    try:
-      discard p.waitForExit()
-    except OSError:
-      discard
-    return (timedOut: true, code: 124)
-  (timedOut: false, code: p.waitForExit())
-
-proc readWorkerOutput(p: Process): tuple[stdout, stderr: string] =
-  ## Drain both pipes after the process is done (or killed) and close it.
-  try:
-    result.stdout = readAll(p.outputStream)
-  except OSError, IOError:
-    discard
-  try:
-    result.stderr = readAll(p.errorStream)
-  except OSError, IOError:
-    discard
-  p.close()
-
 proc stdioWorkerRunner*(argv: seq[string], stdinText: string,
     timeoutSec: int): tuple[res: ProcResult, pid: int] =
-  ## Phase 1: write the task line, wait to `timeoutSec`, kill past the
-  ## deadline. Mirrors `tools.runProcess` outcomes. The `pid` is the
-  ## observed child pid via `processID`, 0 when the child never started.
-  let started = spawnWorker(argv)
-  if started.p.isNil:
+  ## Phase 1: feed the task line, drain both streams, wait to
+  ## `timeoutSec`, kill past the deadline — all concurrent, in the
+  ## `procrun` seam. Mirrors `tools.runProcess` outcomes. The `pid`
+  ## is the observed child pid, 0 when the child never started.
+  let started = startProcSession(argv, stdinText & "\n")
+  if started.session.isNil:
     return (res: ProcResult(timedOut: false, code: 127, stdout: "",
       stderr: started.err), pid: 0)
-  writeWorkerInput(started.p, stdinText)
-  let waited = waitWorker(started.p, timeoutSec)
-  let output = readWorkerOutput(started.p)
-  (res: ProcResult(timedOut: waited.timedOut, code: waited.code,
-    stdout: output.stdout, stderr: output.stderr), pid: started.pid)
+  let pid = sessionPid(started.session)
+  let res = sessionFinish(started.session, timeoutSec * 1000)
+  (res: ProcResult(timedOut: res.timedOut, code: res.code,
+    stdout: res.stdout, stderr: res.stderr,
+    stdoutTruncated: res.stdoutTruncated,
+    stderrTruncated: res.stderrTruncated), pid: pid)
 
 proc isGraphBuilderSpawn(argv: seq[string]): bool =
   ## Phase 2 is for the graph-builder clone only: the other worker
@@ -221,13 +166,20 @@ proc makeA2aWorkerRunner*(exchange: A2aExchangeFn = nil,
       childEnv[a2aSockEnv] = ""
     childEnv[a2aTokenEnv] = token
     childEnv[a2aDeadlineEnv] = $max(1000, timeoutSec * 1000 - 2000)
-    let started = spawnWorker(argv, childEnv)
-    if started.p.isNil:
+    let started = startProcSession(argv, stdinText & "\n",
+      env = childEnv)
+    if started.session.isNil:
       return (res: ProcResult(timedOut: false, code: 127, stdout: "",
         stderr: started.err), pid: 0)
+    let childPid = sessionPid(started.session)
     let totalSec = max(1, timeoutSec)
     let startedAt = getMonoTime()
-    writeWorkerInput(started.p, stdinText)
+    # Feed the parcel while draining stdout/stderr: the child reads
+    # it before binding its server socket, and a parcel past the
+    # pipe buffer must not wedge against the child's own output.
+    # (The socket exchange below still runs to its own deadline;
+    # what the child prints meanwhile lands in the capped buffers.)
+    discard feedSession(started.session, totalSec * 1000)
     var answer: tuple[ok: bool, lines: seq[JsonNode], err: string]
     try:
       if useUnix:
@@ -242,18 +194,19 @@ proc makeA2aWorkerRunner*(exchange: A2aExchangeFn = nil,
       answer = (ok: false, lines: @[], err: "a2a socket failed")
     if answer.ok:
       # The child exits right after answering; a short grace covers it.
-      discard waitWorker(started.p, 5)
-      let output = readWorkerOutput(started.p)
+      discard sessionWait(started.session, 5_000)
+      let output = sessionDrainAndClose(started.session)
       var stdoutText = ""
       for line in answer.lines:
         stdoutText.add($line & "\n")
       return (res: ProcResult(timedOut: false, code: 0,
-        stdout: stdoutText, stderr: output.stderr), pid: started.pid)
+        stdout: stdoutText, stderr: output.stderr), pid: childPid)
     # The exchange did not answer: the child may have failed to bind and
     # run the stdio turn, so wait what is left of the budget and read it.
     let elapsed = (getMonoTime() - startedAt).inSeconds.int
-    let waited = waitWorker(started.p, max(1, totalSec - elapsed))
-    let output = readWorkerOutput(started.p)
+    let waited = sessionWait(started.session,
+      max(1, totalSec - elapsed) * 1000)
+    let output = sessionDrainAndClose(started.session)
     if output.stdout.strip().len > 0:
       # Fixed marker only: `answer.err` may carry peer-chosen text and
       # is never echoed onto the child's stderr.
@@ -262,10 +215,10 @@ proc makeA2aWorkerRunner*(exchange: A2aExchangeFn = nil,
         errText.add("\n")
       errText.add("a2a fallback to stdio\n")
       return (res: ProcResult(timedOut: waited.timedOut, code: waited.code,
-        stdout: output.stdout, stderr: errText), pid: started.pid)
+        stdout: output.stdout, stderr: errText), pid: childPid)
     (res: ProcResult(timedOut: waited.timedOut, code: waited.code,
       stdout: output.stdout, stderr: "a2a exchange failed: " & answer.err),
-      pid: started.pid)
+      pid: childPid)
 
 proc defaultWorkerRunner*(argv: seq[string], stdinText: string,
     timeoutSec: int): tuple[res: ProcResult, pid: int] =

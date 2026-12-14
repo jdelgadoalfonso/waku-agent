@@ -11,22 +11,24 @@
 ## progress events); the loop's observer is wired in phase 3, not here.
 
 import std/json
-import std/monotimes
-import std/os
-import std/osproc
-import std/streams
 import std/strtabs
-import std/times
+
+import ./procrun
 
 type
   ProcResult* = object
     ## One finished (or killed) subprocess: `timedOut` means the
     ## deadline fired first (exit code is then meaningless) — the
     ## explicit shape Python's `TimeoutExpired` branch carries.
+    ## The `*Truncated` flags say the retained stream stopped at
+    ## the runner's cap (`procrun`); the text itself is unmarked,
+    ## so downstream parsers never see a marker line.
     timedOut*: bool
     code*: int
     stdout*: string
     stderr*: string
+    stdoutTruncated*: bool
+    stderrTruncated*: bool
 
   ProcRunner* = proc(argv: seq[string], workdir: string,
       timeoutSec: int): ProcResult {.closure.}
@@ -103,51 +105,26 @@ proc execute*(reg: ToolRegistry, name: string, args: JsonNode): string =
   return "Error: unknown tool '" & name & "'"
 
 proc runProcess*(argv: seq[string], workdir = "", timeoutSec = 20,
-    env: StringTableRef = nil): ProcResult =
+    env: StringTableRef = nil,
+    maxOutputBytes = defaultMaxOutputBytes): ProcResult =
   ## One subprocess, captured, with an explicit deadline: stdin starts
-  ## closed (readers see EOF, like `DEVNULL`), a live deadline kills at
-  ## `timeoutSec` (`timedOut`), anything else returns its exit code. A
-  ## missing binary is `code: 127` with the OS reason — callers map it
-  ## to their install hint. `env: nil` inherits the process environment.
+  ## closed (readers see EOF, like `DEVNULL`), stdout/stderr drain
+  ## concurrently under a per-stream byte cap, a live deadline kills
+  ## at `timeoutSec` (`timedOut`, code 124, output kept), anything
+  ## else returns its exit code. A missing binary is `code: 127` with
+  ## the OS reason — callers map it to their install hint. `env: nil`
+  ## inherits the process environment. All mechanics live in
+  ## `procrun`; this wrapper keeps the ProcResult contract.
   if argv.len == 0:
     return ProcResult(timedOut: false, code: 127, stdout: "",
       stderr: "no command")
-  var p: Process
-  try:
-    p = startProcess(argv[0], workingDir = workdir, args = argv[1 .. ^1],
-      env = env, options = {poUsePath})
-  except OSError as exc:
-    return ProcResult(timedOut: false, code: 127, stdout: "",
-      stderr: exc.msg)
-  try:
-    p.inputStream.close()
-  except OSError, IOError:
-    discard
-  let deadline = getMonoTime() + initDuration(seconds = timeoutSec)
-  while p.running and getMonoTime() < deadline:
-    sleep(50)
-  if p.running:
-    try:
-      p.kill()
-    except OSError:
-      discard
-    # Reap (mirror of supervisor.waitWorker): never leave the killed
-    # child as a zombie under this process.
-    try:
-      discard p.waitForExit()
-    except OSError:
-      discard
-    result = ProcResult(timedOut: true, code: 124, stdout: "",
-      stderr: "")
-  else:
-    result = ProcResult(timedOut: false, code: p.waitForExit(),
-      stdout: "", stderr: "")
-  try:
-    result.stdout = readAll(p.outputStream)
-    result.stderr = readAll(p.errorStream)
-  except OSError, IOError:
-    discard
-  p.close()
+  let res = runProc(argv, workdir = workdir, env = env,
+    timeoutMs = max(0, timeoutSec) * 1000,
+    maxOutputBytes = maxOutputBytes)
+  ProcResult(timedOut: res.timedOut, code: res.code,
+    stdout: res.stdout, stderr: res.stderr,
+    stdoutTruncated: res.stdoutTruncated,
+    stderrTruncated: res.stderrTruncated)
 
 proc hasTool*(reg: ToolRegistry, name: string): bool =
   ## True when `name` is registered (convenience; Python uses `in` on dict).

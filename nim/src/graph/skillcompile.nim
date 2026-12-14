@@ -4,21 +4,22 @@
 ## boundary), generates the Nim source (skillgen's fixed template), and
 ## runs `nim c --app:lib` as a child process with a timeout and a minimal
 ## environment — the child never inherits the parent's secrets.
-## The child's combined output is drained WHILE it runs (S11): reading only
-## after `waitForExit` lets a child that writes more than the pipe buffer
-## block on write forever, and the deadlock was reported as a "compile
-## timeout" — a diagnosis naming the wrong subsystem. The captured output is
-## bounded, so a compiler that never stops writing cannot exhaust memory.
+## The run itself is the shared `procrun` seam (OCR slice 4): the
+## child's combined output drains WHILE it runs (S11: reading only
+## after exit lets a child that writes more than the pipe buffer
+## block forever, misreported as a "compile timeout"), the capture
+## keeps the bounded tail below so a compiler that never stops
+## writing cannot exhaust memory, and the post-exit drain is
+## budget-bounded so a chatty grandchild holding the pipe cannot
+## stall the parent after the compiler is already gone.
 ## Every failure is an error result, never a raise into the caller's turn.
 
 import std/json
 import std/os
-import std/osproc
-import std/posix  # select() on the child's pipe; the target is linux-only
 import std/strtabs
 import std/strutils
-import std/times
 
+import ../procrun
 import ./skillgraph
 import ./skillgen
 
@@ -31,74 +32,22 @@ const maxCapturedOutputBytes* = 16 * 1024
   ## 16 KB. A real error dump is far smaller and its tail is the part that
   ## names the failure; a hostile compiler gets a fixed budget, not the heap.
 
-const drainPollMs = 20
-  ## Longest single wait on the pipe. Bounds how late an exit or the
-  ## deadline is noticed, and how long a final drain may sit on a quiet
-  ## pipe, so a grandchild holding the write end cannot stall the parent.
-
-const readChunkBytes = 8 * 1024
-
 type
   SkillCompileResult* = object
     ok*: bool
     soPath*: string
     error*: string
 
-  CapturedOutput = object
-    ## The child's output, bounded to its tail. `totalBytes` counts
-    ## everything read so the truncation note can say what was cut.
-    text: string
-    totalBytes: int
-    truncated: bool
-
-proc addCaptured(captured: var CapturedOutput, chunk: string) =
-  captured.totalBytes += chunk.len
-  captured.text.add(chunk)
-  if captured.text.len > maxCapturedOutputBytes:
-    captured.truncated = true
-    captured.text = captured.text[^maxCapturedOutputBytes .. ^1]
-
-proc boundedText(captured: CapturedOutput): string =
+proc boundedText(res: ProcRunResult): string =
   ## What an error message may quote. The marker is part of the shape: an
   ## error that silently stops mid-line would look like the whole story.
-  let tail = captured.text.strip()
-  if captured.truncated:
+  let tail = res.stdout.strip()
+  if res.stdoutTruncated:
     result = "[compiler output truncated: kept the last " &
-      $maxCapturedOutputBytes & " of " & $captured.totalBytes &
+      $maxCapturedOutputBytes & " of " & $res.stdoutTotal &
       " bytes]\n" & tail
   else:
     result = tail
-
-proc waitReadable(fd: cint, waitMs: int): bool =
-  ## True when the pipe has data or is at end of file within `waitMs`.
-  ## `select` is what keeps the drain loop off a blocking read: a blocking
-  ## read with no output would sail past the compiler deadline.
-  var readSet: TFdSet
-  FD_ZERO(readSet)
-  FD_SET(fd, readSet)
-  var timeout = Timeval(tv_sec: posix.Time(waitMs div 1000),
-                        tv_usec: Suseconds((waitMs mod 1000) * 1000))
-  result = select(fd + 1, addr readSet, nil, nil, addr timeout) > 0
-
-proc drainChunk(fd: cint, captured: var CapturedOutput, waitMs: int): bool =
-  ## Wait up to `waitMs` for output and append at most one chunk of it.
-  ## False means the pipe stayed quiet or hit end of file; the caller owns
-  ## the clock, so it decides whether that is a timeout or just a pause.
-  if not waitReadable(fd, waitMs):
-    return false
-  var buffer = newString(readChunkBytes)
-  let got = posix.read(fd, addr buffer[0], buffer.len)
-  if got <= 0:
-    return false
-  captured.addCaptured(buffer[0 ..< got])
-  result = true
-
-proc drainRemaining(fd: cint, captured: var CapturedOutput) =
-  ## Read what the child already wrote, then stop at EOF or at the first
-  ## quiet window — a surviving grandchild may hold the pipe open, and the
-  ## parent must never wait on that.
-  while drainChunk(fd, captured, drainPollMs):
-    discard
 
 proc minimalEnv(): StringTableRef =
   ## The child's whole environment: PATH so nim can find its own tools
@@ -153,42 +102,25 @@ proc compileSkillGraph*(manifest: JsonNode, workDir: string,
 
   let args = @["c", "--app:lib", "--panics:off", "--hints:off",
                "-o:" & soFile, nimFile]
-  var process: Process
-  try:
-    process = startProcess(nim, workDir, args, minimalEnv(),
-      {poStdErrToStdOut, poUsePath})
-  except OSError as exc:
-    return SkillCompileResult(error: "cannot start compiler: " & exc.msg)
+  # One seam, merged stderr, tail capture at this module's bound:
+  # concurrent drain while the compiler runs, deadline kill with
+  # bounded reap, and a post-exit drain that a chatty grandchild
+  # cannot extend past its budget.
+  let res = runProc(@[nim] & args, workdir = workDir,
+    env = minimalEnv(), timeoutMs = max(0, timeoutMs),
+    maxOutputBytes = maxCapturedOutputBytes,
+    mergeStderr = true, keepTail = true)
+  if res.spawnError.len > 0:
+    return SkillCompileResult(
+      error: "cannot start compiler: " & res.spawnError)
+  let code = res.code
 
-  # Drain and watch the clock in one loop: the child can never block on a
-  # full pipe, and a child that hangs is still killed on time.
-  let outputFd = cint(process.outputHandle())
-  var captured: CapturedOutput
-  var timedOut = false
-  let deadline = epochTime() + (timeoutMs.float / 1000.0)
-  while true:
-    if process.peekExitCode() != -1:
-      break
-    if epochTime() > deadline:
-      if process.peekExitCode() == -1:
-        timedOut = true
-        try:
-          process.kill()
-        except OSError:
-          discard  # it exited as the deadline passed; the verdict stands
-      break
-    let remainingMs = int((deadline - epochTime()) * 1000.0)
-    discard drainChunk(outputFd, captured, min(remainingMs, drainPollMs))
-  drainRemaining(outputFd, captured)
-  let code = process.waitForExit()
-  process.close()
-
-  if timedOut:
+  if res.timedOut:
     if fileExists(soFile):
       removeFile(soFile)
     return SkillCompileResult(
       error: "compile timeout after " & $timeoutMs & "ms: child killed")
-  let output = captured.boundedText()
+  let output = boundedText(res)
   if code != 0:
     if fileExists(soFile):
       removeFile(soFile)

@@ -252,3 +252,24 @@ sleep 30
     assert not dumped.contains("do-not-leak")
     assert not dumped.contains("WAKU_TEST_SECRET_LEAK")
     removeDir(dir)
+
+  test "a chatty grandchild holding the pipe cannot stall the post-exit drain":
+    let dir = getTempDir() / "waku-skillcompile-grandchild"
+    if dirExists(dir):
+      removeDir(dir)
+    createDir(dir)
+    # The "compiler" exits 3 at once but leaves a grandchild holding
+    # the output pipe and writing forever. The post-exit drain must
+    # stop on its own bound, not on the grandchild going quiet: a
+    # drain that only stops at a quiet window never ends here.
+    let scriptPath = dir / "chattyparent"
+    writeFile(scriptPath, "#!/bin/sh\nyes x &\nprintf 'parent-tail\\n'\nexit 3\n")
+    setFilePermissions(scriptPath, {fpUserRead, fpUserWrite, fpUserExec})
+    let started = epochTime()
+    let res = compileSkillGraph(validManifest(), dir, nimExe = scriptPath,
+                                timeoutMs = 10_000)
+    let elapsed = epochTime() - started
+    assert not res.ok
+    assert res.error.contains("exited 3")
+    assert elapsed < 8.0, "post-exit drain stalled: " & $elapsed & "s"
+    removeDir(dir)

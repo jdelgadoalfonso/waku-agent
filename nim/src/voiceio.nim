@@ -41,11 +41,12 @@
 import std/math
 import std/os
 import std/osproc
-import std/streams
 import std/strutils
 import std/tables
+import std/times
 
 import ./gateway
+import ./procrun
 
 proc le16(value: int): string =
   ## One little-endian 16-bit field (a WAV chunk is a byte layout, not
@@ -411,6 +412,12 @@ proc micClose*(m: ExternalMic) =
 
 # ── the live adapters (never called in tests) ─────────────────────────
 
+const runCommandTimeoutMs* = 120_000
+  ## One engine run is bounded at two minutes. The old live adapter
+  ## waited forever: a stuck or chatty engine (stdin written first,
+  ## then stdout read to EOF, then stderr) could hang the turn —
+  ## or deadlock it, once the engine filled a pipe nobody drained.
+
 proc runCommandLive*(argv: seq[string], stdin: string): tuple[
     code: int, output: string] =
   ## Run one engine and wait: stdout and stderr stay on SEPARATE pipes.
@@ -420,30 +427,18 @@ proc runCommandLive*(argv: seq[string], stdin: string): tuple[
   ## stderr, because an engine's error is usually on stderr and a
   ## person needs it. Stdin is the text the mouth speaks. Real
   ## subprocess — never called in tests, which inject `RunCommandFn`
-  ## scripts and read the argv back.
-  var child: Process
-  try:
-    child = startProcess(argv[0], args = argv[1 .. ^1],
-      options = {poUsePath})
-  except CatchableError as exc:
-    return (code: 127, output: exc.msg)
-  let toChild = FileStream(child.inputStream)
-  if stdin.len > 0:
-    try:
-      toChild.write(stdin)
-      toChild.flush()
-    except CatchableError:
-      discard
-  toChild.close()
-  let outp = child.outputStream.readAll()
-  let errp = child.errorStream.readAll()
-  let code = child.waitForExit()
-  child.close()
-  if code == 0:
-    return (code: code, output: outp)
-  if outp.len > 0 and errp.len > 0:
-    return (code: code, output: outp & "\n" & errp)
-  return (code: code, output: outp & errp)
+  ## scripts and read the argv back. Mechanics (concurrent drain,
+  ## cap, deadline, bounded reap) live in `procrun`; a timeout now
+  ## answers code 124 with what was captured instead of hanging.
+  if argv.len == 0:
+    return (code: 127, output: "no command")
+  let res = runProc(argv, stdinText = stdin,
+    timeoutMs = runCommandTimeoutMs)
+  if res.code == 0:
+    return (code: 0, output: res.stdout)
+  if res.stdout.len > 0 and res.stderr.len > 0:
+    return (code: res.code, output: res.stdout & "\n" & res.stderr)
+  (code: res.code, output: res.stdout & res.stderr)
 
 proc startRecorderLive*(argv: seq[string]): MicProcess =
   ## Start a long-running recorder: `argv[0]` is the command, the rest is
@@ -458,5 +453,26 @@ proc startRecorderLive*(argv: seq[string]): MicProcess =
     stop: proc() {.closure.} =
       if running(child):
         terminate(child)
-      discard child.waitForExit()
-      child.close())
+      # Bounded reap (the procrun rule): a recorder that shrugs off
+      # SIGTERM gets SIGKILL after a grace, and stop still returns
+      # instead of hanging the turn on waitForExit forever.
+      proc exited(p: Process): bool =
+        try:
+          result = p.peekExitCode() != -1
+        except OSError:
+          result = true
+      let graceEnd = epochTime() + 2.0
+      while not exited(child) and epochTime() < graceEnd:
+        sleep(20)
+      if not exited(child):
+        try:
+          child.kill()
+        except OSError:
+          discard
+        let killEnd = epochTime() + 1.0
+        while not exited(child) and epochTime() < killEnd:
+          sleep(20)
+      try:
+        child.close()
+      except OSError, IOError:
+        discard)
