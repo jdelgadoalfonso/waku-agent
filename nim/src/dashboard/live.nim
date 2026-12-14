@@ -71,7 +71,7 @@ import ./deps
 import ./actions
 import ./status
 import ./server
-import ./gateway
+import ./gateway as dashGateway
 
 # ---------------------------------------------------------------------------
 # Live wiring: the lazy browser-gateway agent behind the chat/session
@@ -848,7 +848,7 @@ proc buildDashboardDeps*(providers: seq[Provider], settings: Settings,
 
 proc gatewayAgents*(providers: seq[Provider], settings: Settings,
     dotenvPath: string,
-    envOf: proc(): Table[string, string] {.closure.}): GatewayRespondFn =
+    envOf: proc(): Table[string, string] {.closure.}): dashGateway.GatewayRespondFn =
   ## One agent per supervised gateway, built on its first turn: Python's
   ## `GatewayAgentRunner(_build_agent, session_id=key)` pair, where the
   ## build happens inside the runner's first turn too. Each box owns its own
@@ -886,13 +886,13 @@ proc gatewayAgents*(providers: seq[Provider], settings: Settings,
 
 proc liveGatewayHooks*(providers: seq[Provider], settings: Settings,
     dotenvPath: string,
-    envOf: proc(): Table[string, string] {.closure.}): GatewayHooks =
+    envOf: proc(): Table[string, string] {.closure.}): dashGateway.GatewayHooks =
   ## The process's seams: the real Bot API, Graph API and Discord REST
   ## clients, the real gateway dial, stdout as the terminal mirror, and one
   ## lazy agent per gateway. Only here does a gateway touch the network.
-  result = GatewayHooks(
+  result = dashGateway.GatewayHooks(
     envOf: envOf,
-    logger: nil,   # plain stdout, the default `loggerOf` resolves
+    logger: nil,   # plain stdout, the default `dashGateway.loggerOf` resolves
     respond: gatewayAgents(providers, settings, dotenvPath, envOf),
     telegramHttp: liveTelegramHttp,
     whatsappHttp: liveWhatsappPost,
@@ -937,7 +937,7 @@ proc serveDashboardCmd*(providers: seq[Provider], settings: Settings,
     # from the connections panel is the next `reconcile`'s input. Building
     # this after `prepareDashboard` is what makes it the SERVER's table
     # rather than the local one the server was copied from — see
-    # `GatewayHooks.envOf` for why that distinction is load-bearing.
+    # `dashGateway.GatewayHooks.envOf` for why that distinction is load-bearing.
     proc envLive(): Table[string, string] = srv.deps.env
     # The browser seams were bound to the pre-server box in
     # `buildDashboardDeps`; rebind them against the server's live env
@@ -948,10 +948,10 @@ proc serveDashboardCmd*(providers: seq[Provider], settings: Settings,
       srv.deps.chatFn = liveChatFn(srv.deps.box, envLive)
       srv.deps.chatStreamFn = liveChatStreamFn(srv.deps.box)
       srv.deps.voiceFn = liveVoiceFn(envLive)
-    let rig = newGatewayRig(
+    let rig = dashGateway.newGatewayRig(
       liveGatewayHooks(providers, settings, dotenvPath, envLive))
-    srv.deps.gatewayStatus = rig.gatewayStatusFn()
-    srv.deps.gatewayReload = rig.reloadHook()
+    srv.deps.gatewayStatus = dashGateway.gatewayStatusFn(rig)
+    srv.deps.gatewayReload = dashGateway.reloadHook(rig)
     var arenaEnv = initTable[string, string]()
     for k, v in envPairs():
       arenaEnv[k] = v
@@ -971,8 +971,8 @@ proc serveDashboardCmd*(providers: seq[Provider], settings: Settings,
     # but the model call this block's box gives a race (spec S14d).
     srv.deps.memoryRunFn = makeLiveMemoryRun(adeps)
     srv.deps.judgmentRaceFn = makeLiveJudgmentRace(adeps)
-    return runDashboardCmd(srv, rig.reconcileHook(), rig.shutdownHook(),
-      rig.serveFn())
+    return runDashboardCmd(srv, dashGateway.reconcileHook(rig),
+      dashGateway.shutdownHook(rig), dashGateway.serveFn(rig))
   except CatchableError as exc:
     stderr.writeLine(exc.msg)
     return 1
