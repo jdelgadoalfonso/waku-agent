@@ -269,8 +269,10 @@ proc streamRemote*(t: Transport, req: JsonNode, onText: TextFn): JsonNode =
       let body = waitFor resp.body
       client.close()
       raiseRefused(t.wire, resp.status, body)
-    waitFor pumpLines(resp.bodyStream, onLine)
-    client.close()
+    try:
+      waitFor pumpLines(resp.bodyStream, onLine)
+    finally:
+      client.close()
     return finalOpenAi(st)
   else:
     var st: AnthropicSse
@@ -285,8 +287,10 @@ proc streamRemote*(t: Transport, req: JsonNode, onText: TextFn): JsonNode =
       let body = waitFor resp.body
       client.close()
       raiseRefused(t.wire, resp.status, body)
-    waitFor pumpLines(resp.bodyStream, onLine)
-    client.close()
+    try:
+      waitFor pumpLines(resp.bodyStream, onLine)
+    finally:
+      client.close()
     return finalAnthropic(st)
 
 proc toLlmClient*(t: Transport): LlmClient =

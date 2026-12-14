@@ -35,6 +35,20 @@ const
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" &
     "event: message_stop\n" &
     "data: {\"type\":\"message_stop\"}\n\n"
+  chatSseErrorBody = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n" &
+    "data: {\"error\":{\"message\":\"provider blew up mid-stream\",\"type\":\"server_error\"}}\n\n" &
+    "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n" &
+    "data: [DONE]\n\n"
+  chatSseEarlyErrorBody = "data: {\"error\":{\"message\":\"early boom\"}}\n\n" &
+    "data: [DONE]\n\n"
+  msgSseErrorBody = "event: message_start\n" &
+    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":6,\"output_tokens\":0}}}\n\n" &
+    "event: content_block_start\n" &
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" &
+    "event: content_block_delta\n" &
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n" &
+    "event: error\n" &
+    "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded mid-stream\"}}\n\n"
   refusedBody = """{"error":{"message":"bad key"}}"""
   flakyErrorBody = """{"error":{"message":"unknown parameter: max_completion_tokens"}}"""
 
@@ -90,7 +104,12 @@ proc serveStub(cfg: StubCfg) {.thread.} =
       elif "/v1/chat/completions" in reqLine:
         if "\"stream\":true" in body.replace(" ", ""):
           ctype = "text/event-stream"
-          respBody = chatSseBody
+          if "stream-error-early-model" in body:
+            respBody = chatSseEarlyErrorBody
+          elif "stream-error-model" in body:
+            respBody = chatSseErrorBody
+          else:
+            respBody = chatSseBody
         elif "flaky-model" in body and "max_completion_tokens" in body:
           # stateless retry probe: fail only the new key name, succeed legacy
           status = "400 Bad Request"
@@ -100,7 +119,10 @@ proc serveStub(cfg: StubCfg) {.thread.} =
       elif "/v1/messages" in reqLine:
         if "\"stream\":true" in body.replace(" ", ""):
           ctype = "text/event-stream"
-          respBody = msgSseBody
+          if "stream-error-model" in body:
+            respBody = msgSseErrorBody
+          else:
+            respBody = msgSseBody
         else:
           respBody = msgJsonBody
       else:
@@ -214,6 +236,57 @@ suite "phase 3e transport":
     req["model"] = %"flaky-model"
     let msg = openAiTransport().createRemote(req)
     assert msg["content"] == %*[{"type": "text", "text": "hi from stub"}]
+
+  test "openai mid-stream error chunk surfaces once, deltas kept":
+    ensureStub()
+    var deltas: seq[string] = @[]
+    var req = turnReq()
+    req["model"] = %"stream-error-model"
+    try:
+      discard openAiTransport().streamRemote(req,
+        proc(d: string) = deltas.add(d))
+      assert false, "must raise"
+    except CatchableError as e:
+      # `in`, not `==`: the async pump appends its traceback to msg.
+      assert "provider blew up mid-stream" in e.msg
+    assert deltas == @["Hel"]
+
+  test "openai stream error before any delta surfaces empty-handed":
+    ensureStub()
+    var deltas: seq[string] = @[]
+    var req = turnReq()
+    req["model"] = %"stream-error-early-model"
+    try:
+      discard openAiTransport().streamRemote(req,
+        proc(d: string) = deltas.add(d))
+      assert false, "must raise"
+    except CatchableError as e:
+      assert "early boom" in e.msg
+    assert deltas.len == 0
+
+  test "anthropic mid-stream error event surfaces once, deltas kept":
+    ensureStub()
+    var deltas: seq[string] = @[]
+    var req = turnReq()
+    req["model"] = %"stream-error-model"
+    try:
+      discard anthropicTransport().streamRemote(req,
+        proc(d: string) = deltas.add(d))
+      assert false, "must raise"
+    except CatchableError as e:
+      assert "Overloaded mid-stream" in e.msg
+    assert deltas == @["Hi"]
+
+  test "loop over http does not resend after streamed deltas":
+    ensureStub()
+    var reg: ToolRegistry
+    var messages = @[%*{"role": "user", "content": "hi"}]
+    try:
+      discard runLoop(openAiTransport().toLlmClient(), "stream-error-model",
+                      "sys", messages, reg, 10, 2048, nil, true)
+      assert false, "must raise"
+    except CatchableError as e:
+      assert "provider blew up mid-stream" in e.msg
 
   test "loop runs end to end against the stub":
     ensureStub()

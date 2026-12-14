@@ -8,7 +8,10 @@
 ## Streaming errors: a refusal (4xx) is a decision, not a transport fault —
 ## it is re-raised, never retried without streaming (that would double what
 ## a metered tenant spends on being told no). Any other streaming hiccup
-## falls back to one plain call.
+## falls back to one plain call — but only before any text delta was
+## emitted: once the user has seen partial text, resending the identical
+## request would duplicate (or silently replace) that answer, so the
+## failure surfaces instead.
 
 import std/json
 import std/strutils
@@ -258,20 +261,29 @@ proc runLoop*(client: LlmClient, model, system: string,
     req["messages"] = %messages
     req["tools"] = %schemas
     var response: JsonNode = nil
+    var streamEmitted = false
     if canStream:
       try:
         response = client.stream(req, proc(delta: string) =
+          streamEmitted = true
           notify("text", %*{"delta": delta}))
       except LlmRefused as exc:
-        if exc.statusCode >= 400 and exc.statusCode < 500:
+        # 4xx is a decision (never retried); after emitted deltas any
+        # refusal — 5xx included — must surface rather than resend.
+        if streamEmitted or
+            (exc.statusCode >= 400 and exc.statusCode < 500):
           raise
         response = nil
       except CatchableError:
+        if streamEmitted:
+          raise
         response = nil
       except Defect:
         # A streaming hiccup is a transport fault whatever its type:
-        # fall back to the one plain call, like any other hiccup. Only
-        # a refusal (above) is a decision that must not be retried.
+        # fall back to the one plain call, like any other hiccup —
+        # unless deltas already went out, when the failure surfaces.
+        if streamEmitted:
+          raise
         response = nil
     if response.isNil:
       response = client.create(req)

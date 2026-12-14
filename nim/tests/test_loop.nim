@@ -5,6 +5,7 @@ import std/strutils
 import std/unittest
 
 import ../src/loop
+import ../src/sse
 import ../src/tools
 import ../src/trim
 
@@ -276,6 +277,134 @@ suite "phase 3d run_loop":
     let res = runLoop(flaky, "m", "sys", messages2, echoRegistry(),
                       10, 2048, nil, true)
     assert res.reply == "recovered"
+
+suite "stream failure after deltas (slice 7)":
+  test "catchable failure after a delta surfaces, with no resend":
+    var createCalls = 0
+    let client = LlmClient(
+      create: proc(req: JsonNode): JsonNode =
+        inc createCalls
+        textResp("resent answer"),
+      stream: proc(req: JsonNode, onText: TextFn): JsonNode =
+        onText("Hel")
+        raise newException(CatchableError, "provider blew up mid-stream"))
+    var messages = @[%*{"role": "user", "content": "hi"}]
+    var deltas: seq[string] = @[]
+    try:
+      discard runLoop(client, "m", "sys", messages, echoRegistry(), 10, 2048,
+        proc(kind: string, ev: JsonNode) =
+          if kind == "text": deltas.add(ev["delta"].getStr()),
+        stream = true)
+      assert false, "must raise"
+    except CatchableError as e:
+      assert e.msg == "provider blew up mid-stream"
+    assert createCalls == 0, "identical request must not be resent"
+    assert deltas == @["Hel"]
+
+  test "defect after a delta surfaces, with no resend":
+    var createCalls = 0
+    var defect: ref RangeDefect
+    new(defect)
+    defect.msg = "stream defect mid-flight"
+    let client = LlmClient(
+      create: proc(req: JsonNode): JsonNode =
+        inc createCalls
+        textResp("resent answer"),
+      stream: proc(req: JsonNode, onText: TextFn): JsonNode =
+        onText("Hel")
+        raise defect)
+    var messages = @[%*{"role": "user", "content": "hi"}]
+    try:
+      discard runLoop(client, "m", "sys", messages, echoRegistry(),
+                      10, 2048, nil, true)
+      assert false, "must raise"
+    except RangeDefect as e:
+      assert e.msg == "stream defect mid-flight"
+    assert createCalls == 0
+
+  test "5xx refusal after a delta surfaces, with no resend":
+    var createCalls = 0
+    var refused: ref LlmRefused
+    new(refused)
+    refused.msg = "provider melted"
+    refused.statusCode = 500
+    let client = LlmClient(
+      create: proc(req: JsonNode): JsonNode =
+        inc createCalls
+        textResp("resent answer"),
+      stream: proc(req: JsonNode, onText: TextFn): JsonNode =
+        onText("Hel")
+        raise refused)
+    var messages = @[%*{"role": "user", "content": "hi"}]
+    try:
+      discard runLoop(client, "m", "sys", messages, echoRegistry(),
+                      10, 2048, nil, true)
+      assert false, "must raise"
+    except LlmRefused as e:
+      assert e.msg == "provider melted"
+    assert createCalls == 0
+
+  test "failure before any delta still falls back to one plain call":
+    var createCalls = 0
+    let client = LlmClient(
+      create: proc(req: JsonNode): JsonNode =
+        inc createCalls
+        textResp("recovered"),
+      stream: proc(req: JsonNode, onText: TextFn): JsonNode =
+        raise newException(CatchableError, "connection reset"))
+    var messages = @[%*{"role": "user", "content": "hi"}]
+    var deltas: seq[string] = @[]
+    let res = runLoop(client, "m", "sys", messages, echoRegistry(), 10, 2048,
+      proc(kind: string, ev: JsonNode) =
+        if kind == "text": deltas.add(ev["delta"].getStr()),
+      stream = true)
+    assert res.reply == "recovered"
+    assert createCalls == 1
+    assert deltas.len == 0
+
+  test "5xx refusal before any delta still falls back":
+    var createCalls = 0
+    var refused: ref LlmRefused
+    new(refused)
+    refused.msg = "provider melted"
+    refused.statusCode = 503
+    let client = LlmClient(
+      create: proc(req: JsonNode): JsonNode =
+        inc createCalls
+        textResp("recovered"),
+      stream: proc(req: JsonNode, onText: TextFn): JsonNode =
+        raise refused)
+    var messages = @[%*{"role": "user", "content": "hi"}]
+    let res = runLoop(client, "m", "sys", messages, echoRegistry(),
+                      10, 2048, nil, true)
+    assert res.reply == "recovered"
+    assert createCalls == 1
+
+  test "a provider error chunk after deltas stops the loop, no resend":
+    var createCalls = 0
+    var st: OpenAiSse
+    let client = LlmClient(
+      create: proc(req: JsonNode): JsonNode =
+        inc createCalls
+        textResp("resent answer"),
+      stream: proc(req: JsonNode, onText: TextFn): JsonNode {.closure.} =
+        for chunk in [%*{"choices": [{"delta": {"content": "Hel"}}]},
+          %*{"error": {"message": "provider blew up mid-stream"}}]:
+          for d in feedOpenAi(st, chunk):
+            onText(d)
+        return newJNull())
+    var messages = @[%*{"role": "user", "content": "hi"}]
+    var deltas: seq[string] = @[]
+    try:
+      discard runLoop(client, "m", "sys", messages, echoRegistry(), 10, 2048,
+        proc(kind: string, ev: JsonNode) =
+          if kind == "text": deltas.add(ev["delta"].getStr()),
+        stream = true)
+      assert false, "must raise"
+    except CatchableError as e:
+      assert e.msg == "provider blew up mid-stream"
+    assert createCalls == 0
+    assert deltas == @["Hel"]
 
 suite "phase 3d error_text":
   test "refusal message wins, bugs keep their type":

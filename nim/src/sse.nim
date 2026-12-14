@@ -19,6 +19,9 @@ type
     id*: string
     name*: string
     args*: string
+    extra*: JsonNode
+      ## `extra_content` (Gemini thought_signature), echoed onto the
+      ## assembled tool_use block like `fromOpenAi` does non-streaming.
 
   OpenAiSse* = object
     ## Accumulator for one OpenAI chat.completions stream.
@@ -26,11 +29,34 @@ type
     slots*: seq[OpenAiSlot]
     usageIn*: int
     usageOut*: int
+    errorMsg*: string
+      ## A mid-stream provider `error` chunk, recorded before it
+      ## raises so final assembly can never silently succeed past it.
+
+proc streamErrorMessage(err: JsonNode): string =
+  ## The human sentence inside a provider error node: its `message`
+  ## when it has one, the string itself, else the whole node as JSON.
+  if err.kind == JString:
+    return err.getStr()
+  if err.kind == JObject:
+    let msg = err.jget("message").getStr()
+    if msg.len > 0:
+      return msg
+  return $err
 
 proc feedOpenAi*(st: var OpenAiSse, chunk: JsonNode): seq[string] =
   ## Fold one parsed chunk (`choices[].delta` + optional `usage`) into the
   ## accumulator. Returns this chunk's text deltas for live display.
   ## Port of `_OpenAIStream.text_stream` minus the network iteration.
+  ## A mid-stream provider `error` chunk is terminal: record it and
+  ## raise through the same CatchableError channel transport failures
+  ## use, instead of dropping it and assembling a silent partial.
+  ## A null/absent error (some compat providers send one per chunk)
+  ## is benign and ignored.
+  let errNode = chunk.jget("error")
+  if extraTruthy(errNode):
+    st.errorMsg = streamErrorMessage(errNode)
+    raise newException(CatchableError, st.errorMsg)
   let usage = chunk.jget("usage")
   if usage.kind == JObject:
     if usage.hasKey("prompt_tokens"):
@@ -67,6 +93,9 @@ proc feedOpenAi*(st: var OpenAiSse, chunk: JsonNode): seq[string] =
       let tcId = tc.jget("id").getStr()
       if tcId.len > 0:
         st.slots[slotPos].id = tcId
+      let extra = tc.jget("extra_content")
+      if extraTruthy(extra):
+        st.slots[slotPos].extra = extra
       let fn = tc.jget("function")
       if fn.kind == JObject:
         let fnName = fn.jget("name").getStr()
@@ -80,14 +109,19 @@ proc finalOpenAi*(st: OpenAiSse): JsonNode =
   ## Assemble the Anthropic-shape message. Port of `get_final_message`:
   ## text block only when non-empty, slots in first-seen order, `tool_use`
   ## stop reason iff any tool call arrived. Truncated args raise (see wire).
+  if st.errorMsg.len > 0:
+    raise newException(CatchableError, st.errorMsg)
   var blocks = newJArray()
   let text = st.text.join("")
   if text.len > 0:
     blocks.add(%*{"type": "text", "text": text})
   for s in st.slots:
     let parsed = if s.args.len == 0: newJObject() else: parseJson(s.args)
-    blocks.add(%*{"type": "tool_use", "id": s.id, "name": s.name,
-                  "input": parsed})
+    var toolBlock = %*{"type": "tool_use", "id": s.id, "name": s.name,
+                      "input": parsed}
+    if extraTruthy(s.extra):
+      toolBlock["extra"] = s.extra
+    blocks.add(toolBlock)
   result = %*{"stop_reason": "end_turn", "content": blocks,
     "usage": {"in": st.usageIn, "out": st.usageOut}}
   if st.slots.len > 0:
@@ -109,6 +143,9 @@ type
     usageIn*: int
     usageOut*: int
     stopReason*: string
+    errorMsg*: string
+      ## A mid-stream `error` event, recorded before it raises so
+      ## final assembly can never silently succeed past it.
 
 proc feedAnthropic*(st: var AnthropicSse, event: JsonNode): seq[string] =
   ## Fold one parsed SSE event (`message_start`, `content_block_start`,
@@ -163,6 +200,13 @@ proc feedAnthropic*(st: var AnthropicSse, event: JsonNode): seq[string] =
       let frag = delta.jget("partial_json").getStr()
       if frag.len > 0:
         st.blocks[pos].inputJson.add(frag)
+  of "error":
+    # Terminal, like the OpenAI side: record and raise through the
+    # same CatchableError channel, never assemble a silent partial.
+    let err = event.jget("error")
+    st.errorMsg = if extraTruthy(err): streamErrorMessage(err)
+                  else: "provider stream error"
+    raise newException(CatchableError, st.errorMsg)
   of "message_delta":
     let stop = event.jget("delta").jget("stop_reason").getStr()
     if stop.len > 0:
@@ -176,6 +220,8 @@ proc feedAnthropic*(st: var AnthropicSse, event: JsonNode): seq[string] =
 proc finalAnthropic*(st: AnthropicSse): JsonNode =
   ## Assemble the loop's message shape: text/tool_use blocks in first-seen
   ## order, event stop reason (default `end_turn`), streamed usage.
+  if st.errorMsg.len > 0:
+    raise newException(CatchableError, st.errorMsg)
   var blocks = newJArray()
   for b in st.blocks:
     if b.kind == "text":
