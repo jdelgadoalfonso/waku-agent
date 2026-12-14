@@ -284,10 +284,10 @@ suite "the OTLP endpoint, the dashboard probe's rules":
     # `src/otel.nim` cannot import the probe — it is a closure inside a
     # 3700-line dashboard module — so the rules are duplicated and the
     # duplication needs a guard. Restating the table above would not be
-    # one: a change to dashboard.nim alone would still leave this suite
+    # one: a change to dashboard/live.nim alone would still leave this suite
     # green. So the two SOURCES are compared instead, on the sentences the
     # probe prints and the characters it walks the endpoint looking for.
-    let dashboard = readFile(repoRoot() / "nim" / "src" / "dashboard.nim")
+    let dashboard = readFile(repoRoot() / "nim" / "src" / "dashboard" / "live.nim")
     let exporter = readFile(repoRoot() / "nim" / "src" / "otel.nim")
     for sentence in ["OTLP endpoint must be host:port (for example localhost:4317)",
                      "OTLP endpoint must be a valid host:port"]:
