@@ -114,7 +114,7 @@ const
     ## GET paths this port serves that the `pinned_get` contract does not
     ## name YET, each one a documented divergence rather than a drift.
     ## `/api/ws` is the one deliberate entry: the port-only
-    ## WebSocket push channel (see the server-loop section). The
+    ## WebSocket push channel (see `dashboard/server.nim`). The
     ## pinned set scans the Python dashboard only, so it cannot see
     ## this route; where the hosted loop or a proxy does not serve
     ## the upgrade, the dashboard client falls back to the pinned

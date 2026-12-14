@@ -249,7 +249,7 @@ suite "the OTLP endpoint, the dashboard probe's rules":
 
   test "every rejection the dashboard otel probe makes":
     # Same refusals, same sentences as `liveProbes()["otel"]` in
-    # `src/dashboard.nim`: no path, no query, no fragment, no `@`, exactly
+    # `src/dashboard/live.nim`: no path, no query, no fragment, no `@`, exactly
     # one colon, a numeric port in range. Written out here rather than
     # imported from there because the point of the pin is that the two
     # copies agree, which an import could not check.
@@ -281,8 +281,8 @@ suite "the OTLP endpoint, the dashboard probe's rules":
         assert exc.msg.len <= 80, "unbounded refusal: " & exc.msg
 
   test "both copies of the rules are the same rules":
-    # `src/otel.nim` cannot import the probe — it is a closure inside a
-    # 3700-line dashboard module — so the rules are duplicated and the
+    # `src/otel.nim` cannot import the probe — it is a closure in
+    # `src/dashboard/live.nim` — so the rules are duplicated and the
     # duplication needs a guard. Restating the table above would not be
     # one: a change to dashboard/live.nim alone would still leave this suite
     # green. So the two SOURCES are compared instead, on the sentences the

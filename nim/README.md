@@ -22,7 +22,7 @@ stats from the trace events — plus `turns`/`stats` and the rest of the
 tools, settings, providers, eval report, inline trace sections), and OTLP
 span export (`OTEL_EXPORTER_OTLP_ENDPOINT` -> `src/otel.nim`, one POST per
 turn, hand-rolled protobuf, no SDK), plus the WebSocket state-push channel
-(`/api/ws` in `src/dashboard.nim` over `src/ws.nim`: trace events and dirty
+(`/api/ws` in `src/dashboard/server.nim` over `src/ws.nim`: trace events and dirty
 ticks pushed to the browser with a server-side cursor; the 5s/450ms polling
 stays as the fallback wherever the upgrade is refused — the gateway rig
 loop, a proxy, or the hosted Python dashboard, which serves no upgrade).
@@ -253,17 +253,31 @@ down costs that turn's spans and nothing else.
 
 ## The dashboard frontend is inside the binary
 
-`src/dashboard.nim` freezes `data/static/` into the executable at
+`src/dashboard/static_embed.nim` freezes `data/static/` into the executable at
 compile time (`staticRead`, 62 files, ~600 KB, the `.woff2` fonts
 included — bytes, not text). Nothing is copied into `nim/`, nothing under
 `design/` is touched (AGENTS.md rule 8), and LICENSE-BRAND still holds:
 those files are included unmodified, so they reach the binary exactly as
 they sit in the checkout.
 
+The dashboard backend lives in `src/dashboard/`, and `src/dashboard.nim`
+is a facade that imports and re-exports its eight submodules, so
+`import dashboard` keeps every name it had. `deps.nim` holds the shared
+seam types and `DashboardDeps`. `static_embed.nim` holds this embed and
+the static serving. `skills.nim` holds skill authoring: the
+`skillGraphPropose`/`skillGraphApprove` pair and forking a bundled skill.
+`status.nim` builds the `/api/data` status document. `actions.nim`
+dispatches the GET reads, the POST mutations and the SSE streams.
+`server.nim` runs the server loop and the `/api/ws` push tick.
+`gateway.nim` supervises the gateways and runs `multiplexServe`.
+`live.nim` wires the live browser agent, the slash commands and probes,
+and the `serveDashboardCmd` entry.
+
 Two rules fall out of that:
 
-- **Build from a checkout.** The walk reads the tree beside
-  `nim/src/dashboard.nim`, so the compiler needs it there.
+- **Build from a checkout.** The walk derives `data/static` from
+  `nim/src/dashboard/static_embed.nim`'s own path, so the compiler needs
+  the checkout there.
 - **Run from anywhere.** `nim/waku dashboard` serves the SPA and
   `/static/...` with no checkout on disk — that is what a shipped binary
   has. `tests/test_embed.nim` pins every embedded byte against the

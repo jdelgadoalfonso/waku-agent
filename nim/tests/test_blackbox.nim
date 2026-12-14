@@ -37,7 +37,7 @@
 ##    was compiled from `nim/` or from the repo root.
 ##
 ## The second suite is the divergence pin. `pythonPinnedGet` and
-## `pythonPinnedPost` in `src/dashboard.nim` are hand copies of the
+## `pythonPinnedPost` in `src/dashboard/actions.nim` are hand copies of the
 ## contract in `data/dashboard_routes.json`, and this suite compares the
 ## two. The contract is the port's own file: a missing contract fails
 ## instead of skipping. If the two sets HAVE diverged, that is a finding
@@ -494,7 +494,7 @@ suite "phase 9c pinned-surface divergence":
     let (gets, _) = contractRoutes()
     assert gets.len > 0, "missing contract: " & contractPath()
     let mine = toHashSet(pythonPinnedGet)
-    assert mine == gets, "only in src/dashboard.nim: " &
+    assert mine == gets, "only in src/dashboard/actions.nim: " &
       $(sorted(toSeq(mine - gets))) &
       "\nonly in data/dashboard_routes.json: " &
       $(sorted(toSeq(gets - mine)))
@@ -503,7 +503,7 @@ suite "phase 9c pinned-surface divergence":
     let (_, posts) = contractRoutes()
     assert posts.len > 0, "missing contract: " & contractPath()
     let mine = toHashSet(pythonPinnedPost)
-    assert mine == posts, "only in src/dashboard.nim: " &
+    assert mine == posts, "only in src/dashboard/actions.nim: " &
       $(sorted(toSeq(mine - posts))) &
       "\nonly in data/dashboard_routes.json: " &
       $(sorted(toSeq(posts - mine)))

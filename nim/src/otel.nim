@@ -152,7 +152,7 @@ proc parseOtlpEndpoint*(raw: string): string =
   ## `http` without.
   ##
   ## Every rejection below is the rule the dashboard's `otel` connection
-  ## probe (`src/dashboard.nim`) already applies, in the same order and
+  ## probe (`src/dashboard/live.nim`) already applies, in the same order and
   ## with the same sentences, so the two can never disagree about what
   ## this variable means: no path, no query, no fragment, no `@`; exactly
   ## one colon with a numeric port in 1..65535. The scheme is this

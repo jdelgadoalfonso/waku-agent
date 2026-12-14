@@ -52,7 +52,12 @@
 ##   A configured `staticDir` still wins and still reads the disk, so
 ##   frontend edits in a checkout need no rebuild and the Python
 ##   behaviour is unchanged there. The embed is what makes the shipped
-##   binary a single file (see the embed section below).
+##   binary a single file. The embed lives in `dashboard/static_embed.nim`,
+##   the request handlers in `dashboard/actions.nim`, the server loop and
+##   the `/api/ws` push tick in `dashboard/server.nim`, gateway supervision
+##   in `dashboard/gateway.nim` and the live wiring in `dashboard/live.nim`;
+##   this facade only re-exports those submodules (plus `dashboard/deps.nim`,
+##   `dashboard/skills.nim` and `dashboard/status.nim`, which they build on).
 import ./arena
 import ./catalog
 import ./dashboard/deps
