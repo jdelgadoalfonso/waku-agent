@@ -87,6 +87,22 @@ const
     "engine)"
   recordSeamMissing* = "voice RecordFn/SampleFn is not wired: " &
     "sounddevice has no stdlib port (waku voice needs an external mic)"
+  respondSeamMissing* = "voice RespondFn is not wired: the agent loop " &
+    "behind this voice gateway is not available (a transcript has " &
+    "nowhere to go)"
+  logSeamMissing* = "voice LogFn is not wired: a voice turn needs " &
+    "somewhere to put its lines"
+  drainSeamMissing* = "voice DrainFn is not wired: the mic backlog " &
+    "cannot be drained (the WAKU_MIC_COMMAND recorder seam is missing)"
+  micOpenSeamMissing* = "voice MicOpenFn is not wired: no recorder " &
+    "can be opened for a take (waku voice needs WAKU_MIC_COMMAND)"
+  promptSeamMissing* = "voice PromptFn is not wired: push-to-talk " &
+    "cannot prompt without its terminal seam"
+  lineSeamMissing* = "voice LineFn is not wired: push-to-talk cannot " &
+    "read the Enter press without its terminal seam"
+  wakeWordMissing* = "voice wake word is not configured: " &
+    "WAKU_WAKE_WORD is empty (hands-free listening needs a wake word; " &
+    "empty means push-to-talk)"
 
 # ── what actually gets voiced ──────────────────────────────────────────
 
@@ -352,13 +368,26 @@ proc matchesWake*(text, wakeWord: string): bool =
 
 # ── mic threshold and env config ───────────────────────────────────────
 
+proc finiteNumber(x: float): bool =
+  ## True for an ordinary finite float: not NaN (unequal to itself)
+  ## and not either infinity. (`std/math` has no `isFinite`.)
+  x == x and x != Inf and x != NegInf
+
 proc parseMicThreshold*(raw: string): float =
   ## `float(os.getenv("WAKU_MIC_THRESHOLD", "0.005"))`: garbage raises
   ## `ValueError`, like Python's `float()`. Divergence: the raw value is
   ## a parameter (never `os.environ`, so tests pin tuning without
   ## touching the process) and is stripped first — `float()` tolerates
-  ## surrounding whitespace, `parseFloat` does not.
-  parseFloat(raw.strip())
+  ## surrounding whitespace, `parseFloat` does not. Slice 9: `nan`/`inf`
+  ## PARSE successfully and then poison every comparison downstream
+  ## (a nan threshold is never exceeded, an infinite one never
+  ## reached), so a non-finite or negative value raises here too —
+  ## the same `ValueError` shape garbage already raised.
+  result = parseFloat(raw.strip())
+  if not finiteNumber(result) or result < 0.0:
+    raise newException(ValueError,
+      "WAKU_MIC_THRESHOLD must be a finite, non-negative number: " &
+      raw.strip())
 
 proc handsFree*(wakeWord: string): bool =
   ## Which mode `main` picks: a non-empty wake word is always-listening,
@@ -405,6 +434,10 @@ proc voiceConfig*(env: Table[string, string]): VoiceConfig =
   result.ack = env.getOrDefault("WAKU_WAKE_ACK", wakeAckDefault)
   result.followupSeconds = parseFloat(
     env.getOrDefault("WAKU_FOLLOWUP_SECONDS", $followupSecondsDefault).strip())
+  if not finiteNumber(result.followupSeconds) or result.followupSeconds < 0.0:
+    raise newException(ValueError,
+      "WAKU_FOLLOWUP_SECONDS must be a finite, non-negative number: " &
+      env.getOrDefault("WAKU_FOLLOWUP_SECONDS", "").strip())
   result.threshold = parseMicThreshold(
     env.getOrDefault("WAKU_MIC_THRESHOLD", $micThresholdDefault))
   result.wakeLang = wakeLanguage(env.getOrDefault("WAKU_WAKE_LANG", ""),
@@ -628,6 +661,17 @@ proc voiceTurn*(text: string, respond: RespondFn, tts: TtsFn,
   ## not a supervised gateway — so there is no error reply to send
   ## here either, and `runGatewayTurn`'s accounting stays where Python
   ## has it. 7d's live loop owns what a voice crash does.
+  ##
+  ## Slice 9: the seams are validated AT ENTRY, mirroring
+  ## `transcribe`/`speak` — a nil logger/respond/tts used to crash as
+  ## a nil-closure Defect AFTER a partial turn had already been
+  ## logged, bypassing every caller's `except CatchableError`.
+  if logger.isNil:
+    raise newException(CatchableError, logSeamMissing)
+  if respond.isNil:
+    raise newException(CatchableError, respondSeamMissing)
+  if tts.isNil:
+    raise newException(CatchableError, ttsSeamMissing)
   if text.len == 0:
     logger(noSpeechReply)
     return false
@@ -706,10 +750,16 @@ proc heartbeatLine*(msg: string): string =
   ## `sys.stdout.write(f"\r\x1b[2m{msg[:72]:<72}\x1b[0m")`: a carriage
   ## return, dim, the message truncated and padded to 72 columns, then a
   ## reset. A scanner that never prints looks dead, and a line per
-  ## 2.5-second window would bury the transcript.
+  ## 2.5-second window would bury the transcript. Slice 9: 72 is runes
+  ## (Python slices and pads by character), not bytes — byte cutting
+  ## split multibyte kana/CJK transcripts mid-rune.
   const width = 72
-  let shown = if msg.len > width: msg[0 ..< width] else: msg
-  "\r\x1b[2m" & shown & " ".repeat(width - shown.len) & "\x1b[0m"
+  let msgRunes = toRunes(msg)
+  let shownCount = min(msgRunes.len, width)
+  var shown = newStringOfCap(msg.len)
+  for i in 0 ..< shownCount:
+    shown.add(msgRunes[i])
+  "\r\x1b[2m" & shown & " ".repeat(width - shownCount) & "\x1b[0m"
 
 proc concatBlocks(blocks: seq[seq[float32]]): seq[float32] =
   ## One 2.5s window as a single block: `np.concatenate(window)[:, 0]`.
@@ -743,6 +793,28 @@ proc wakeLoop*(rig: VoiceRig) =
   ## observed between blocks — including inside the two command state
   ## machines, which is why they take a `stop` — rather than as a
   ## `KeyboardInterrupt` at an arbitrary bytecode.
+  ##
+  ## Slice 9: the seams this loop actually calls are validated AT
+  ## ENTRY (read/drain/stt/tts/respond + a non-empty wake word),
+  ## mirroring `recordCommand`/`transcribe`/`speak` — a partially
+  ## wired rig used to crash as a nil-closure Defect mid-loop,
+  ## bypassing the caller's `except CatchableError` cleanup and
+  ## orphaning the recorder. Logger/status keep their echo/heartbeat
+  ## fallbacks; trace/recycle/stop stay genuinely optional. Validation
+  ## is PER-LOOP: the push-to-talk rig legitimately leaves read/drain
+  ## nil and never comes here.
+  if rig.read.isNil:
+    raise newException(CatchableError, recordSeamMissing)
+  if rig.drain.isNil:
+    raise newException(CatchableError, drainSeamMissing)
+  if rig.stt.isNil:
+    raise newException(CatchableError, sttSeamMissing)
+  if rig.tts.isNil:
+    raise newException(CatchableError, ttsSeamMissing)
+  if rig.respond.isNil:
+    raise newException(CatchableError, respondSeamMissing)
+  if rig.config.wakeWord.len == 0:
+    raise newException(CatchableError, wakeWordMissing)
   let log: LogFn =
     if rig.logger.isNil:
       proc(line: string) = echo line
@@ -764,6 +836,11 @@ proc wakeLoop*(rig: VoiceRig) =
       continue
     let chunk = concatBlocks(window)
     window = window[wakeWindowBlocks - wakeTailBlocks .. ^1]
+    # Stop may have landed in the block that just completed the window
+    # (slice 9): do not spend a transcription — let alone an ack — on a
+    # session the user already quit.
+    if stopping(rig):
+      break
     # one completed window, so one recycle check (a single `stat`): a
     # session that never hears its wake word would otherwise grow the
     # spool forever
@@ -776,12 +853,21 @@ proc wakeLoop*(rig: VoiceRig) =
     let scan = scanWake(level, rig.config.threshold, rig.config.wakeWord,
       transcript)
     if scan.action == waWake:
+      # Ctrl-C may have landed during the scan transcription (slice 9):
+      # quitting must not speak an ack on its way out.
+      if stopping(rig):
+        break
       log(wakeWordLine)
       speak(rig.tts, rig.config.ack)
       discard rig.drain()
       while not stopping(rig):
         let take = recordCommand(rig.read, rig.config.threshold,
           stop = rig.stop)
+        # `recordCommand` ends early on stop, but the partial take is
+        # still handed back: recheck before transcribing it into a
+        # full agent turn and a spoken reply (slice 9).
+        if stopping(rig):
+          break
         discard voiceTurn(transcribe(rig.stt, take), rig.respond, rig.tts,
           log)
         discard rig.drain()
@@ -808,6 +894,29 @@ proc pushToTalk*(rig: VoiceRig, openMic: MicOpenFn, prompt: PromptFn,
   ## session with `byeLine`. A take that cannot be captured (no mic
   ## seam) prints the honest error and ends, because there is nothing
   ## else a person could do with a voice command.
+  ##
+  ## Slice 9: the seams THIS loop calls are validated AT ENTRY
+  ## (openMic/prompt/readLine + stt/tts/respond), mirroring
+  ## `recordCommand`/`transcribe`/`speak` — a nil prompt, readLine or
+  ## openMic used to crash as a nil-closure Defect that bypassed the
+  ## `except CatchableError` cleanup below. Per-loop on purpose: the
+  ## push-to-talk rig legitimately leaves read/drain nil. And
+  ## `stopping(rig)` is rechecked after every blocking prompt, after
+  ## the take, and after transcription: Ctrl-C during any of them
+  ## used to still open the mic, record, transcribe and speak a whole
+  ## utterance before the loop-top check could fire.
+  if openMic.isNil:
+    raise newException(CatchableError, micOpenSeamMissing)
+  if prompt.isNil:
+    raise newException(CatchableError, promptSeamMissing)
+  if readLine.isNil:
+    raise newException(CatchableError, lineSeamMissing)
+  if rig.stt.isNil:
+    raise newException(CatchableError, sttSeamMissing)
+  if rig.tts.isNil:
+    raise newException(CatchableError, ttsSeamMissing)
+  if rig.respond.isNil:
+    raise newException(CatchableError, respondSeamMissing)
   let log: LogFn =
     if rig.logger.isNil:
       proc(line: string) = echo line
@@ -824,17 +933,32 @@ proc pushToTalk*(rig: VoiceRig, openMic: MicOpenFn, prompt: PromptFn,
       # prompt one: the person says when they start talking
       prompt("\npress Enter to talk… ")
       discard readLine()
+      if stopping(rig):
+        break
       mic = openMic()
       # prompt two, from `record_until_enter`: the recorder is already
       # running, so this Enter ends the take
       prompt("recording — press Enter when done… ")
       discard readLine()
+      if stopping(rig):
+        micClose(mic)
+        mic = nil
+        break
       var audio: seq[float32]
       try:
         audio = take(mic)
       finally:
+        # Single ownership (slice 9): the mic is closed HERE and the
+        # variable cleared, so the outer handlers' `micClose(mic)` is a
+        # deliberate no-op on nil — not a second close of a stale
+        # recorder that only stayed safe via `micClose`'s own flag.
         micClose(mic)
+        mic = nil
+      if stopping(rig):
+        break
       let heard = transcribe(rig.stt, audio)
+      if stopping(rig):
+        break
       case pushToTalkStep(audio.len, heard)
       of ptTooShort:
         log(tooShortReply)

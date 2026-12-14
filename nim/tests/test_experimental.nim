@@ -154,6 +154,42 @@ suite "delegate_task":
     assert "no python found in PATH" in msg
     removeDir(home)
 
+  test "pi and auto-run spawns get the allowlisted delegate env":
+    # Slice 9 (CFGENV): both subprocess paths — pi and the auto-run
+    # python executing pi-generated code — receive `liveDelegateEnv()`.
+    # A planted provider key must reach NEITHER; PATH reaches both.
+    let home = freshDir("waku-exp-envhome")
+    var seams = stubSeams()
+    seams.autorunOff = false
+    let savedKey = getEnv("ANTHROPIC_API_KEY")
+    let hadKey = existsEnv("ANTHROPIC_API_KEY")
+    let savedPath = getEnv("PATH")
+    putEnv("ANTHROPIC_API_KEY", "sk-planted-slice9")
+    defer:
+      if hadKey: putEnv("ANTHROPIC_API_KEY", savedKey)
+      else: delEnv("ANTHROPIC_API_KEY")
+      putEnv("PATH", savedPath)
+    var piEnv: StringTableRef
+    var pyEnv: StringTableRef
+    seams.run = proc(argv: seq[string], workdir: string,
+        timeoutSec: int, env: StringTableRef): ProcResult {.closure.} =
+      piEnv = env
+      writeFile(workdir / "main.py", "print('ran')")
+      ProcResult(timedOut: false, code: 0,
+        stdout: "{\"type\": \"message_end\", \"message\": {\"role\": " &
+        "\"assistant\", \"content\": [{\"type\": \"text\", " &
+        "\"text\": \"done\"}]}}", stderr: "")
+    seams.runPy = proc(argv: seq[string], workdir: string,
+        timeoutSec: int, env: StringTableRef): ProcResult {.closure.} =
+      pyEnv = env
+      ProcResult(timedOut: false, code: 0, stdout: "py ok", stderr: "")
+    discard delegateTask(seams, "anthropic", "claude", home, "do it",
+      "", 0, 300, "2026-10-03/130000")
+    assert not piEnv.isNil and not piEnv.hasKey("ANTHROPIC_API_KEY")
+    assert not pyEnv.isNil and not pyEnv.hasKey("ANTHROPIC_API_KEY")
+    assert piEnv.hasKey("PATH") and pyEnv.hasKey("PATH")
+    removeDir(home)
+
   test "stubs stay honest":
     let tools = makeExperimentalTools(stubSeams(), "a", "m",
       freshDir("h5"))

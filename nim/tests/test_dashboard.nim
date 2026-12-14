@@ -6,6 +6,7 @@
 import std/json
 import std/os
 import std/osproc
+import std/strtabs
 import std/strutils
 import std/tables
 import std/times
@@ -1416,15 +1417,15 @@ suite "phase 8b POST /api/voice":
     removeDir(root)
 
   test "liveVoiceFn refuses empty audio without touching the engine":
-    proc noRun(argv: seq[string], stdin: string): tuple[code: int,
-        output: string] =
+    proc noRun(argv: seq[string], stdin: string,
+        env: StringTableRef): tuple[code: int, output: string] =
       raise newException(CatchableError, "engine must not run")
     let fn = liveVoiceFn(nil, noRun)
     assert fn("")["error"].getStr() == "no audio received"
 
   test "liveVoiceFn names WAKU_STT_COMMAND when unset":
-    proc noRun(argv: seq[string], stdin: string): tuple[code: int,
-        output: string] =
+    proc noRun(argv: seq[string], stdin: string,
+        env: StringTableRef): tuple[code: int, output: string] =
       raise newException(CatchableError, "engine must not run")
     proc emptyEnv(): Table[string, string] = initTable[string, string]()
     let fn = liveVoiceFn(emptyEnv, noRun)
@@ -1432,8 +1433,8 @@ suite "phase 8b POST /api/voice":
 
   test "liveVoiceFn transcribes the raw blob through the engine":
     var seenPath = ""
-    proc fakeRun(argv: seq[string],
-        stdin: string): tuple[code: int, output: string] =
+    proc fakeRun(argv: seq[string], stdin: string,
+        env: StringTableRef): tuple[code: int, output: string] =
       assert argv.len == 4
       assert argv[0] == "whisper-cli"
       seenPath = argv[^1]
@@ -1448,8 +1449,8 @@ suite "phase 8b POST /api/voice":
     assert not fileExists(seenPath)
 
   test "liveVoiceFn surfaces engine failures as JSON errors":
-    proc failRun(argv: seq[string],
-        stdin: string): tuple[code: int, output: string] =
+    proc failRun(argv: seq[string], stdin: string,
+        env: StringTableRef): tuple[code: int, output: string] =
       (code: 1, output: "boom")
     proc sttEnv(): Table[string, string] =
       result = initTable[string, string]()

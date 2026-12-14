@@ -2,6 +2,7 @@
 ## command table. Offline only: no network calls, no `.waku/` writes.
 
 import std/os
+import std/tables
 import std/unittest
 
 import ../src/config
@@ -91,6 +92,77 @@ suite "phase 0 config":
     assert s.model == "kimi-k3"
     assert s.home == "/tmp/waku-test"
     restoreEnv(saved)
+
+suite "slice 9 loadSettings single resolution":
+  # The two state-dir definitions (slice 9, CFGENV): `loadSettings` is
+  # the choke point every startup path shares, so ITS home must agree
+  # with `resolveHome` — unset, blank and explicit alike — instead of
+  # the cwd-relative ".waku" the raw env read used to leave behind.
+  proc savedEnv(keys: openArray[string]): seq[(string, bool, string)] =
+    for name in keys:
+      result.add((name, existsEnv(name), getEnv(name)))
+
+  proc restoreSaved(saved: seq[(string, bool, string)]) =
+    for (name, wasSet, value) in saved:
+      if wasSet:
+        putEnv(name, value)
+      else:
+        delEnv(name)
+
+  proc processTable(): Table[string, string] =
+    result = initTable[string, string]()
+    for key, value in envPairs():
+      result[key] = value
+
+  test "loadSettings home agrees with resolveHome (unset/blank/set)":
+    let saved = savedEnv(["WAKU_HOME"])
+    delEnv("WAKU_HOME")
+    check loadSettings().home ==
+      resolveHome(processTable(), getCurrentDir(), getHomeDir()).path
+    check loadSettings().home.len > 0
+    putEnv("WAKU_HOME", "   ")
+    check loadSettings().home ==
+      resolveHome(processTable(), getCurrentDir(), getHomeDir()).path
+    check loadSettings().home.len > 0
+    putEnv("WAKU_HOME", "/tmp/waku-slice9-home")
+    check loadSettings().home == "/tmp/waku-slice9-home"
+    restoreSaved(saved)
+
+  test "out-of-range ints fall back to defaults at load":
+    let saved = savedEnv(["WAKU_MAX_ITERATIONS", "WAKU_MAX_TOKENS",
+      "WAKU_HISTORY_TURNS", "WAKU_RETRIEVAL_TOP_K",
+      "WAKU_CONSOLIDATE_EVERY"])
+    putEnv("WAKU_MAX_ITERATIONS", "0")
+    check loadSettings().maxIterations == defaultMaxIterations
+    putEnv("WAKU_MAX_ITERATIONS", "-3")
+    check loadSettings().maxIterations == defaultMaxIterations
+    putEnv("WAKU_MAX_ITERATIONS", "999999")
+    check loadSettings().maxIterations == defaultMaxIterations
+    putEnv("WAKU_MAX_ITERATIONS", "7")
+    check loadSettings().maxIterations == 7
+    putEnv("WAKU_MAX_TOKENS", "-1")
+    check loadSettings().maxTokens == defaultMaxTokens
+    putEnv("WAKU_MAX_TOKENS", "0")
+    check loadSettings().maxTokens == defaultMaxTokens
+    putEnv("WAKU_MAX_TOKENS", "999999999")
+    check loadSettings().maxTokens == defaultMaxTokens
+    putEnv("WAKU_RETRIEVAL_TOP_K", "-1")
+    check loadSettings().retrievalTopK == 4
+    putEnv("WAKU_RETRIEVAL_TOP_K", "0")
+    check loadSettings().retrievalTopK == 4
+    putEnv("WAKU_CONSOLIDATE_EVERY", "0")
+    check loadSettings().consolidateEvery == 6
+    putEnv("WAKU_CONSOLIDATE_EVERY", "-2")
+    check loadSettings().consolidateEvery == 6
+    # historyTurns keeps its documented 0 = whole-thread sentinel
+    # (session.nim/app.nim both honour it); negative and absurd fall back.
+    putEnv("WAKU_HISTORY_TURNS", "0")
+    check loadSettings().historyTurns == 0
+    putEnv("WAKU_HISTORY_TURNS", "-1")
+    check loadSettings().historyTurns == defaultHistoryTurns
+    putEnv("WAKU_HISTORY_TURNS", "999999")
+    check loadSettings().historyTurns == defaultHistoryTurns
+    restoreSaved(saved)
 
 suite "phase 0 dotenv parser":
   test "parseDotenvLine skips blanks and # comments":

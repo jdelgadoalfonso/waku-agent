@@ -2,13 +2,14 @@
 ## pins it: the helper's contracts, a REAL child process, and the spawn
 ## wiring. Offline only — no network, no key.
 ##
-## A denylist that has quietly stopped working looks EXACTLY like one that
-## works: the call still succeeds, the child still runs, nothing logs a
-## warning. So the helper is asked what it returned, and a real witness
+## An env policy that has quietly stopped working looks EXACTLY like one
+## that works: the call still succeeds, the child still runs, nothing logs
+## a warning. So the helper is asked what it returned, and a real witness
 ## process is asked what it can SEE — with its twin, the same witness under
-## no policy, which is what makes the denial mean anything. Without the
-## pair, a helper that returned an empty table, or one that stripped
-## nothing at all, would pass just as happily.
+## no policy, which is what makes the withholding mean anything. Without
+## the pair, a helper that returned an empty table, or one that forwarded
+## everything, would pass just as happily. (Slice 9 changed the policy
+## from opt-in denylist to allowlist; the pins below say so.)
 ##
 ## The last suite guards the wiring, the half most likely to rot: adding a
 ## spawn point is a one-line change and forgetting the policy is invisible
@@ -49,30 +50,42 @@ template withEnv(vars: openArray[tuple[key: string, value: string]],
         else: delEnv(key)
 
 suite "delegate_env, the helper":
-  test "no policy strips nothing":
-    # Opt-in: with nothing configured, the delegate sees what it always saw.
-    withEnv({"SOME_KEY": "value", denyVar: ""}):
+  test "only allowlisted vars reach the delegate, deny or no deny":
+    # Slice 9 (CFGENV): the old opt-in denylist copied the ENTIRE parent
+    # environment — provider keys included — into the pi subprocess and
+    # the auto-run python executing pi-generated code. The delegate env
+    # is now an ALLOWLIST (session vars a local tool legitimately
+    # needs); an unlisted planted secret is absent even with an empty
+    # deny list, and allowlisted PATH/LC_* ride along.
+    withEnv({"SOME_KEY": "value", "ANTHROPIC_API_KEY": "sk-planted",
+        denyVar: "", "PATH": "/sentinel/path", "LC_ALL": "C.UTF-8"}):
       let env = liveDelegateEnv()
-      assert env.hasKey("SOME_KEY")
-      assert env["SOME_KEY"] == "value"
+      assert not env.hasKey("SOME_KEY")
+      assert not env.hasKey("ANTHROPIC_API_KEY")
+      assert env.hasKey("PATH")
+      assert env["PATH"] == "/sentinel/path"
+      assert env["LC_ALL"] == "C.UTF-8"
 
-  test "the policy is read at call time, never cached":
+  test "the deny list is still read at call time, never cached":
     # A host application configures the policy after `import waku`, and a
     # value captured at module load would miss it — or go stale in a
-    # long-running process. The three reads below are the whole claim.
-    withEnv({"SECRET": "hunter2", denyVar: ""}):
-      assert liveDelegateEnv().hasKey("SECRET")
-      putEnv(denyVar, "SECRET")
+    # long-running process. The deny list now only removes ALLOWLISTED
+    # vars (listed ones never reach the delegate anyway), read live.
+    withEnv({"SECRET": "hunter2", "PATH": "/p/bin", denyVar: ""}):
       assert not liveDelegateEnv().hasKey("SECRET")
+      assert liveDelegateEnv().hasKey("PATH")
+      putEnv(denyVar, "PATH")
+      assert not liveDelegateEnv().hasKey("PATH")
       delEnv(denyVar)
-      assert liveDelegateEnv().hasKey("SECRET")
+      assert liveDelegateEnv().hasKey("PATH")
 
-  test "vars the policy does not name survive":
-    withEnv({"SECRET": "hunter2", "KEEP": "fine"}):
-      let env = delegateEnv("SECRET")
+  test "the deny list removes an allowlisted var and spares the rest":
+    withEnv({"SECRET": "hunter2", "PATH": "/p/bin", "HOME": "/h"}):
+      let env = delegateEnv("SECRET,PATH")
       assert not env.hasKey("SECRET")
-      assert env.hasKey("KEEP")
-      assert env["KEEP"] == "fine"
+      assert not env.hasKey("PATH")
+      assert env.hasKey("HOME")
+      assert env["HOME"] == "/h"
 
   test "the policy var itself is never stripped":
     # A nested waku inside the delegate must inherit the same policy. Strip
@@ -84,23 +97,27 @@ suite "delegate_env, the helper":
       assert env[denyVar] == "SECRET"
 
   test "the list tolerates spaces and empty entries":
-    withEnv({"A1": "x", "B2": "y", "C3": "z"}):
-      let env = delegateEnv(" A1 , ,B2 ")
-      assert not env.hasKey("A1")
-      assert not env.hasKey("B2")
-      assert env.hasKey("C3"), "an unnamed var did not survive"
+    withEnv({"PATH": "/p", "HOME": "/h", "LC_ALL": "C"}):
+      let env = delegateEnv(" PATH , ,HOME ")
+      assert not env.hasKey("PATH")
+      assert not env.hasKey("HOME")
+      assert env.hasKey("LC_ALL"), "an unnamed allowlisted var was stripped"
 
   test "names match exactly, case included":
     # `WAKU_DELEGATE_ENV_DENY` is matched against the environment keys as
-    # written; a differently cased name is a different name.
-    withEnv({"MiXeD": "x"}):
-      assert delegateEnv("mixed").hasKey("MiXeD")
-      assert not delegateEnv("MiXeD").hasKey("MiXeD")
+    # written; a differently cased name is a different name, so denying
+    # `path` leaves the allowlisted `PATH` alone.
+    withEnv({"PATH": "/p"}):
+      assert delegateEnv("path").hasKey("PATH")
+      assert not delegateEnv("PATH").hasKey("PATH")
 
   test "naming a var that is not set is not an error":
-    let env = delegateEnv("NEVER_SET_ANYWHERE")
-    assert env.len > 0, "the copy came back empty"
-    assert not env.hasKey("NEVER_SET_ANYWHERE")
+    withEnv({"PATH": "/p", "SOME_PLANTED": "x"}):
+      let env = delegateEnv("NEVER_SET_ANYWHERE")
+      assert env.len > 0, "the copy came back empty"
+      assert env.hasKey("PATH")
+      assert not env.hasKey("SOME_PLANTED")
+      assert not env.hasKey("NEVER_SET_ANYWHERE")
 
 proc witness(): string =
   ## The absolute path of `env`: it prints every variable the child was
@@ -125,17 +142,33 @@ suite "a real child process":
         # The policy rides along, so a nested waku inherits it.
         assert (denyVar & "=MY_SECRET") in child.stdout, child.stdout
 
-  test "the control child normally can read it":
-    # The twin that makes the test above mean something. Drop the policy
-    # from the spawn and THIS one keeps passing while the one above fails —
-    # which is exactly the signal we want.
+  test "an unlisted secret reaches no child even with an empty deny":
+    # Slice 9: the twin that used to bless `delegateEnv("")` copying
+    # everything is inverted — with NO deny configured the allowlist
+    # still withholds the planted secret, while PATH (allowlisted)
+    # proves the witness itself works.
+    let witnessBin = witness()
+    if witnessBin.len == 0:
+      echo "SKIP: no `env` binary to report what a child was given"
+      skip()
+    else:
+      withEnv({"MY_SECRET": "hunter2", denyVar: "", "PATH": getEnv("PATH")}):
+        let child = runProcess(@[witnessBin], env = liveDelegateEnv())
+        assert child.code == 0, child.stderr
+        assert "MY_SECRET=hunter2" notin child.stdout, child.stdout
+        assert "PATH=" in child.stdout, child.stdout
+
+  test "the control child with no env policy can read it":
+    # The twin that makes the pins above mean something: the same
+    # witness spawned with `env = nil` (full inheritance) DOES see the
+    # planted secret, so its absence above is the policy, not the tool.
     let witnessBin = witness()
     if witnessBin.len == 0:
       echo "SKIP: no `env` binary to report what a child was given"
       skip()
     else:
       withEnv({"MY_SECRET": "hunter2"}):
-        let child = runProcess(@[witnessBin], env = delegateEnv(""))
+        let child = runProcess(@[witnessBin])
         assert child.code == 0, child.stderr
         assert "MY_SECRET=hunter2" in child.stdout, child.stdout
 

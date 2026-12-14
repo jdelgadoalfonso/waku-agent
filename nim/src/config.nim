@@ -181,7 +181,11 @@ proc loadFromEnv*(s: var Settings) =
   s.provider = getEnv("WAKU_PROVIDER", "anthropic")
   s.apiKey = getEnv("WAKU_API_KEY")
   s.model = getEnv("WAKU_MODEL")
-  s.home = getEnv("WAKU_HOME", ".waku")
+  # Blank-aware like the other defaulted strings (slice 9): the
+  # Connections form writes `WAKU_HOME=''` for a blank field, and a raw
+  # getenv collapsed that to `""` (state in the cwd). `loadSettings`
+  # then resolves this placeholder through `resolveHome` — see there.
+  s.home = envOrDefault("WAKU_HOME", ".waku")
   s.smallModel = getEnv("WAKU_SMALL_MODEL")
   s.baseUrl = getEnv("WAKU_BASE_URL")
   s.maxIterations = envInt("WAKU_MAX_ITERATIONS", defaultMaxIterations)
@@ -218,11 +222,31 @@ proc loadFromEnv*(s: var Settings) =
   s.mem0UserId = envOrDefault("MEM0_USER_ID", "waku")
   s.zepUserId = envOrDefault("ZEP_USER_ID", "waku")
 
+proc processEnvTable(): Table[string, string] =
+  ## The live process env as the table `resolveHome` takes, built at
+  ## call time (never cached: a `.env` load just before repoints it).
+  result = initTable[string, string]()
+  for key, value in envPairs():
+    result[key] = value
+
+proc validateLoadedSettings(s: var Settings)
+  ## Forward declaration: defined beside `resolveHome` below, which
+  ## is the one definition `loadSettings` resolves the home through.
+
 proc loadSettings*(): Settings =
   ## Port of `waku/config.py` `load_settings`: read the env vars once
-  ## at startup.
+  ## at startup, then run the single resolve+validate pass
+  ## (`validateLoadedSettings`): the state directory is resolved
+  ## through `resolveHome` — the ONE home rule (WAKU_HOME, then a
+  ## legacy `./.waku` holding state.db, then `~/.waku`) — and the int
+  ## settings are range-checked. Before slice 9 `loadSettings`
+  ## returned the raw cwd-relative `".waku"` (or `""` for a blank
+  ## WAKU_HOME) while `resolveHome` sat applied only by env-write
+  ## targets and key-location reporting, so the same assistant read
+  ## and wrote a different state.db depending on the launch folder.
   result = defaultSettings()
   result.loadFromEnv()
+  result.validateLoadedSettings()
 
 proc parseDotenvLine*(line: string): (string, string) =
   ## Parse one `.env` line as `KEY=VALUE`.
@@ -256,11 +280,24 @@ proc findDotenv*(startDir = ""): string =
   ## where the user IS, not where the binary lives, so running `waku` from
   ## a subdirectory of a project still finds the `.env` at its root.
   ## Returns the path found, or `""` when the filesystem root is reached.
+  ##
+  ## Slice 9 bound: the walk stops at the CHECKOUT boundary — the first
+  ## ancestor holding a `.git` (a directory in a main checkout, a file
+  ## in a linked worktree, the marker `key_locations.worktreeMain`
+  ## already walks to). That ancestor's own `.env` still loads; a
+  ## `.env` ABOVE it never does. The old walk reached the filesystem
+  ## root, so running the binary inside an untrusted extracted tree
+  ## let a stranger's parent-folder `.env` set application-critical
+  ## variables. Outside any checkout (no `.git` ancestor at all) the
+  ## walk is unchanged, to the root.
   var dir = if startDir.len > 0: startDir else: getCurrentDir()
   while true:
     let candidate = dir / ".env"
     if fileExists(candidate):
       return candidate
+    let marker = dir / ".git"
+    if dirExists(marker) or fileExists(marker):
+      return ""
     let parent = parentDir(dir)
     if parent == dir:
       return ""
@@ -319,6 +356,40 @@ proc resolveHome*(env: Table[string, string],
       not fileExists(globalHome / "state.db"):
     return HomeChoice(path: legacy, rule: "legacy")
   HomeChoice(path: globalHome, rule: "global")
+
+proc validateLoadedSettings(s: var Settings) =
+  ## The single resolve+validate pass `loadSettings` runs after the
+  ## raw env read (slice 9, CFGENV). Two jobs, both at this one seam
+  ## so no caller can forget either:
+  ##
+  ## 1. Resolve the state directory through `resolveHome` above —
+  ##    including a blank `WAKU_HOME`, which `resolveHome` already
+  ##    treats as unset (legacy/global). After this pass the two
+  ##    definitions agree by construction: `loadSettings().home` IS
+  ##    `resolveHome(...).path`, every time.
+  ## 2. Range-check the int settings, falling back to the field's
+  ##    default when out of range — the same error shape `envInt`
+  ##    already used for unparseable values, extended to the values
+  ##    that parse fine and then misbehave downstream: a
+  ##    non-positive `maxIterations` emptied the agent loop, a
+  ##    negative `retrievalTopK` reached SQLite `LIMIT ?` where it
+  ##    means UNLIMITED, `consolidateEvery <= 0` was due every turn.
+  ##    Ceilings are generous (an order of magnitude past any sane
+  ##    tuning); `historyTurns = 0` keeps its documented whole-thread
+  ##    sentinel (`session.nim`/`app.nim` honour it), so its floor
+  ##    is 0, not 1.
+  s.home = resolveHome(processEnvTable(), getCurrentDir(),
+    getHomeDir()).path
+  if s.maxIterations < 1 or s.maxIterations > 100:
+    s.maxIterations = defaultMaxIterations
+  if s.maxTokens < 1 or s.maxTokens > 1_000_000:
+    s.maxTokens = defaultMaxTokens
+  if s.historyTurns < 0 or s.historyTurns > 10_000:
+    s.historyTurns = defaultHistoryTurns
+  if s.retrievalTopK < 1 or s.retrievalTopK > 100:
+    s.retrievalTopK = 4
+  if s.consolidateEvery < 1 or s.consolidateEvery > 1_000:
+    s.consolidateEvery = 6
 
 proc envWriteTarget*(env: Table[string, string],
                      cwd = getCurrentDir(),

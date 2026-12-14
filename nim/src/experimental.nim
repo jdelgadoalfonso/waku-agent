@@ -74,17 +74,38 @@ type
       ## `_project_pi_flags` live: this repo's extensions + skills ride
       ## along (empty in tests).
 
+const delegateEnvAllowList = [
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE",
+    "TERM", "TMPDIR", "TEMP", "TMP", "TZ", "EDITOR", "VISUAL",
+    "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+    "SSH_AUTH_SOCK", "NO_COLOR", "COLORTERM", "PI_CODING_AGENT_DIR",
+    "WAKU_DELEGATE_ENV_DENY"]
+  ## The session vars a delegate subprocess (pi, and the auto-run
+  ## python executing pi-generated code) legitimately needs: tool
+  ## lookup, home (pi's own auth/config live under it — credentials
+  ## are read by pi from ITS files, never forwarded in env), locale,
+  ## terminal and display session. Prefixes `LC_*` and `XDG_*` ride
+  ## along too. Everything else stays in the parent.
+
 proc delegateEnv*(deny: string): StringTableRef =
-  ## Copy of the process environment minus `WAKU_DELEGATE_ENV_DENY`
-  ## (comma-separated, exact names). The deny var itself propagates, so
-  ## a nested waku inside the delegate inherits the same policy.
+  ## The delegate environment: an ALLOWLIST copy of the process env
+  ## (slice 9, CFGENV), minus any allowlisted names `deny` — the
+  ## `WAKU_DELEGATE_ENV_DENY` list, comma-separated exact names —
+  ## additionally removes. Before slice 9 this copied the ENTIRE
+  ## environment minus the deny list, so with the default empty deny
+  ## every provider key and token the assistant held reached both
+  ## the pi subprocess and, critically, the auto-run python running
+  ## pi-generated code. The deny var itself is allowlisted and
+  ## propagates, so a nested waku inside the delegate inherits the
+  ## same policy instead of silently losing it.
   result = newStringTable()
   var denied: seq[string] = @[]
   for name in deny.split(','):
     if name.strip().len > 0:
       denied.add(name.strip())
   for key, value in envPairs():
-    if key notin denied:
+    if (key in delegateEnvAllowList or key.startsWith("LC_") or
+        key.startsWith("XDG_")) and key notin denied:
       result[key] = value
 
 proc liveDelegateEnv*(): StringTableRef =

@@ -23,9 +23,11 @@
 import std/json
 import std/math
 import std/os
+import std/strtabs
 import std/strutils
 import std/tables
 import std/unittest
+import std/unicode
 
 import ../src/gateway
 import ../src/voice
@@ -562,18 +564,24 @@ proc windows(count: int, amp = 0.1f32): seq[seq[float32]] =
 
 suite "phase 7d1 voice heartbeat":
   test "the status line is one rewritten row, 72 columns wide":
+    # Slice 9: the 72 is COLUMNS (runes), not bytes — padding or cutting
+    # by byte count splits a multibyte rune in half on kana near misses
+    # and pads short. The visible middle is 72 runes either way.
+    const prefix = "\r\x1b[2m"
+    const suffix = "\x1b[0m"
+    proc middle(beat: string): string =
+      beat[prefix.len ..< beat.len - suffix.len]
     let beat = heartbeatLine("· listening…")
     assert beat.startsWith("\r\x1b[2m· listening…")
     assert beat.endsWith("\x1b[0m")
-    # padded to the full width, so a shorter line cannot leave the
-    # previous scan's characters on screen
-    assert beat.len == "\r\x1b[2m".len + 72 + "\x1b[0m".len
-    assert beat == "\r\x1b[2m" & "· listening…" &
-      " ".repeat(72 - "· listening…".len) & "\x1b[0m"
+    assert middle(beat).toRunes.len == 72
+    assert middle(beat).startsWith("· listening…")
     let long = heartbeatLine("x".repeat(100))
-    assert long.len == "\r\x1b[2m".len + 72 + "\x1b[0m".len
+    assert middle(long).toRunes.len == 72
     assert "x".repeat(72) in long
     assert "x".repeat(73) notin long
+    let kana = heartbeatLine("·".repeat(100))
+    assert middle(kana) == "·".repeat(72)
 
 suite "phase 7d1 voice wake loop":
   test "a quiet window listens, and spends nothing on the ears":
@@ -751,7 +759,8 @@ suite "phase 7d1 voice command":
         return nil
     let collect: LogFn = proc(line: string) {.closure.} = said.add(line)
     let run: RunCommandFn =
-      proc(argv: seq[string], stdin: string): (int, string) {.closure.} =
+      proc(argv: seq[string], stdin: string,
+        env: StringTableRef): (int, string) {.closure.} =
         if argv[0] == "say":
           spoken.add(stdin)
           return (0, "")
@@ -800,7 +809,8 @@ suite "phase 7d1 voice recording file (AWRITES)":
       var seenPermsOk = false
       var seenIsLink = true
       let run: RunCommandFn =
-        proc(argv: seq[string], stdin: string): (int, string) {.closure.} =
+        proc(argv: seq[string], stdin: string,
+        env: StringTableRef): (int, string) {.closure.} =
           if argv.len > 0 and argv[0] == "whisper-cli":
             seenPath = argv[^1]
             seenIsLink = symlinkExists(seenPath)
@@ -856,3 +866,237 @@ suite "phase 7d1 voice recorder recycling":
     state.stopAfter = 0
     wakeLoop(rig)  # would raise on a nil call if the loop did not guard
     assert state.beats.len == 0
+
+suite "slice 9 voice seam guards":
+  test "voiceTurn rejects a nil seam before any partial turn":
+    var lines: seq[string] = @[]
+    var spoken: seq[string] = @[]
+    var respondCalls = 0
+    let logger: LogFn = proc(line: string) {.closure.} = lines.add(line)
+    let tts: TtsFn = proc(text: string) {.closure.} = spoken.add(text)
+    let respond: RespondFn = proc(text: string): string {.closure.} =
+      inc respondCalls
+      return "reply"
+    let noRespond: RespondFn = nil
+    try:
+      discard voiceTurn("hi", noRespond, tts, logger)
+      assert false, "must raise"
+    except CatchableError as exc:
+      check "RespondFn" in exc.msg
+    check lines.len == 0
+    check spoken.len == 0
+    let noLog: LogFn = nil
+    try:
+      discard voiceTurn("hi", respond, tts, noLog)
+      assert false, "must raise"
+    except CatchableError as exc:
+      check "LogFn" in exc.msg
+    check respondCalls == 0
+    try:
+      discard voiceTurn("hi", respond, nil, logger)
+      assert false, "must raise"
+    except CatchableError as exc:
+      check "TtsFn" in exc.msg
+    check respondCalls == 0
+    check lines.len == 0
+    check spoken.len == 0
+
+  test "wakeLoop validates the seams it needs at entry, before the banner":
+    for missing in ["read", "drain", "stt", "tts", "respond", "wakeWord"]:
+      let (rig0, state) = rigOf(windows(25), @["waku waku"], shortFollowup())
+      var rig = rig0
+      var needle = ""
+      case missing
+      of "read": rig.read = nil; needle = "RecordFn"
+      of "drain": rig.drain = nil; needle = "DrainFn"
+      of "stt": rig.stt = nil; needle = "SttFn"
+      of "tts": rig.tts = nil; needle = "TtsFn"
+      of "respond": rig.respond = nil; needle = "RespondFn"
+      else: rig.config.wakeWord = ""; needle = "wake word"
+      try:
+        wakeLoop(rig)
+        assert false, "must raise for missing " & missing
+      except CatchableError as exc:
+        check needle in exc.msg
+      check state.lines.len == 0
+      check state.spoken.len == 0
+
+  test "pushToTalk validates openMic/prompt/readLine/stt at entry":
+    let (rig0, state) = rigOf(quietBlocks(2), @["x"], shortFollowup(""))
+    var rig = rig0
+    var lines: seq[string] = @[]
+    rig.logger = proc(line: string) {.closure.} = lines.add(line)
+    let openMicOk: MicOpenFn = proc(): ExternalMic {.closure.} = nil
+    let promptOk: PromptFn = proc(msg: string) {.closure.} = discard
+    let lineOk: LineFn = proc(): string {.closure.} = ""
+    let noOpen: MicOpenFn = nil
+    let noPrompt: PromptFn = nil
+    let noLine: LineFn = nil
+    proc expectRaise(r: VoiceRig, openMic: MicOpenFn, prompt: PromptFn,
+        readLine: LineFn, needle: string) =
+      try:
+        discard pushToTalk(r, openMic, prompt, readLine)
+        assert false, "must raise for " & needle
+      except CatchableError as exc:
+        check needle in exc.msg
+    expectRaise(rig, noOpen, promptOk, lineOk, "MicOpenFn")
+    expectRaise(rig, openMicOk, noPrompt, lineOk, "PromptFn")
+    expectRaise(rig, openMicOk, promptOk, noLine, "LineFn")
+    rig.stt = nil
+    expectRaise(rig, openMicOk, promptOk, lineOk, "SttFn")
+    check lines.len == 0
+    discard state
+
+suite "slice 9 voice stopping":
+  test "stop landing in the last window block skips transcribe and ack":
+    let (rig0, state) = rigOf(windows(25), @["waku waku", "cmd"],
+      shortFollowup())
+    var rig = rig0
+    let orig = rig.read
+    var reads = 0
+    rig.read = proc(frameCount: int): seq[float32] {.closure.} =
+      inc reads
+      result = orig(frameCount)
+      if reads >= 25:
+        state.stopAfter = 0
+    wakeLoop(rig)
+    check state.nextTranscript == 0   # the ears never ran
+    check state.spoken.len == 0        # and nothing was acked
+    check state.drains == 0
+
+  test "stop during recordCommand skips transcribe/respond/speak":
+    let blocks = windows(25) & windows(3) & quietBlocks(12) &
+      quietBlocks(3)
+    let (rig0, state) = rigOf(blocks, @["waku waku", "what is on today"],
+      shortFollowup())
+    var rig = rig0
+    let orig = rig.read
+    var reads = 0
+    rig.read = proc(frameCount: int): seq[float32] {.closure.} =
+      inc reads
+      result = orig(frameCount)
+      if reads >= 28:   # 25 window + 3 command blocks: stop lands mid-take
+        state.stopAfter = 0
+    wakeLoop(rig)
+    check state.nextTranscript == 1   # only the wake scan was transcribed
+    check state.replies == 0
+    check state.spoken == @["Yes?"]   # the ack, spoken before the stop
+
+  test "stop during the first push-to-talk prompt opens nothing":
+    let (rig0, state) = rigOf(quietBlocks(2), @["hello there"],
+      shortFollowup(""))
+    var rig = rig0
+    rig.stop = proc(): bool {.closure.} = state.stopAfter == 0
+    var opens = 0
+    let openMic: MicOpenFn = proc(): ExternalMic {.closure.} =
+      inc opens
+      return nil
+    let readLine: LineFn = proc(): string {.closure.} =
+      state.stopAfter = 0   # Ctrl-C lands while blocked in the prompt
+      return ""
+    check pushToTalk(rig, openMic,
+      proc(msg: string) {.closure.} = discard, readLine)
+    check opens == 0
+    check state.nextTranscript == 0
+    check state.spoken.len == 0
+    check state.lines[^1] == byeLine
+
+  test "stop during the second prompt takes nothing":
+    let (rig0, state) = rigOf(quietBlocks(2), @["hello there"],
+      shortFollowup(""))
+    var rig = rig0
+    rig.stop = proc(): bool {.closure.} = state.stopAfter == 0
+    var opens = 0
+    var takes = 0
+    var presses = 0
+    let readLine: LineFn = proc(): string {.closure.} =
+      inc presses
+      if presses >= 2:
+        state.stopAfter = 0
+      return ""
+    check pushToTalk(rig,
+      proc(): ExternalMic {.closure.} =
+        inc opens
+        return nil,
+      proc(msg: string) {.closure.} = discard, readLine,
+      proc(mic: ExternalMic): seq[float32] {.closure.} =
+        inc takes
+        return tone(0.1, shortUtteranceSamples + 10))
+    check opens == 1
+    check takes == 0
+    check state.nextTranscript == 0
+    check state.spoken.len == 0
+
+  test "stop during the take never reaches the ears":
+    let (rig0, state) = rigOf(quietBlocks(2), @["hello there"],
+      shortFollowup(""))
+    var rig = rig0
+    rig.stop = proc(): bool {.closure.} = state.stopAfter == 0
+    check pushToTalk(rig,
+      proc(): ExternalMic {.closure.} = nil,
+      proc(msg: string) {.closure.} = discard,
+      proc(): string {.closure.} = "",
+      proc(mic: ExternalMic): seq[float32] {.closure.} =
+        state.stopAfter = 0
+        return tone(0.1, shortUtteranceSamples + 10))
+    check state.nextTranscript == 0
+    check state.replies == 0
+    check state.spoken.len == 0
+
+  test "stop during transcribe never reaches respond or the mouth":
+    let (rig0, state) = rigOf(quietBlocks(2), @["unused"], shortFollowup(""))
+    var rig = rig0
+    rig.stop = proc(): bool {.closure.} = state.stopAfter == 0
+    rig.stt = proc(audio: seq[float32]): string {.closure.} =
+      inc state.nextTranscript
+      state.stopAfter = 0
+      return "book the dentist please"
+    check pushToTalk(rig,
+      proc(): ExternalMic {.closure.} = nil,
+      proc(msg: string) {.closure.} = discard,
+      proc(): string {.closure.} = "",
+      proc(mic: ExternalMic): seq[float32] {.closure.} =
+        tone(0.1, shortUtteranceSamples + 10))
+    check state.replies == 0
+    check state.spoken.len == 0
+
+  test "a failing take closes its mic once and ends the session":
+    let (rig0, state) = rigOf(quietBlocks(2), @["unused"], shortFollowup(""))
+    var rig = rig0
+    rig.stop = nil
+    let path = getTempDir() / ("waku-slice9-mic-" &
+      $getCurrentProcessId() & ".s16")
+    writeFile(path, "xx")
+    var stops = 0
+    let openMic: MicOpenFn = proc(): ExternalMic {.closure.} =
+      externalMic(proc(argv: seq[string],
+          env: StringTableRef): MicProcess {.closure.} =
+        MicProcess(alive: proc(): bool {.closure.} = true,
+          stop: proc() {.closure.} = inc stops), "cat", path)
+    check not pushToTalk(rig, openMic,
+      proc(msg: string) {.closure.} = discard,
+      proc(): string {.closure.} = "",
+      proc(mic: ExternalMic): seq[float32] {.closure.} =
+        raise newException(CatchableError, "take failed"))
+    check stops == 1
+    check not fileExists(path)
+    check "take failed" in state.lines
+    check state.lines[^1] == byeLine
+
+suite "slice 9 voice float config":
+  test "nan/inf/negative threshold and follow-up are rejected":
+    for raw in ["nan", "inf", "-inf", "-1"]:
+      try:
+        discard voiceConfig(envOf([("WAKU_MIC_THRESHOLD", raw)]))
+        assert false, "must raise for threshold " & raw
+      except ValueError:
+        discard
+    for raw in ["nan", "inf", "-0.5"]:
+      try:
+        discard voiceConfig(envOf([("WAKU_FOLLOWUP_SECONDS", raw)]))
+        assert false, "must raise for followup " & raw
+      except ValueError:
+        discard
+    check voiceConfig(envOf([("WAKU_MIC_THRESHOLD", "0")])).threshold == 0.0
+    check voiceConfig(envOf([("WAKU_FOLLOWUP_SECONDS", "0")])).
+      followupSeconds == 0.0

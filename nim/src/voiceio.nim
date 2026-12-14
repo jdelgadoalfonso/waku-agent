@@ -41,10 +41,12 @@
 import std/math
 import std/os
 import std/osproc
+import std/strtabs
 import std/strutils
 import std/tables
 import std/times
 
+import ./atomicwrite
 import ./gateway
 import ./procrun
 
@@ -154,29 +156,25 @@ proc encodeWav*(samples: openArray[float32],
 # ── the command contract ──────────────────────────────────────────────
 
 type
-  RunCommandFn* = proc(argv: seq[string], stdin: string): tuple[
-      code: int, output: string] {.closure.}
-    ## Run one external engine to completion: argv, optional stdin,
+  RunCommandFn* = proc(argv: seq[string], stdin: string,
+      env: StringTableRef): tuple[code: int, output: string] {.closure.}
+    ## Run one external engine to completion: argv (leading `NAME=value`
+    ## assignments already stripped — see `splitCommandWithEnv`), optional
+    ## stdin, the assignments as the child's extra env, and
     ## `(exit code, stdout + stderr)`. The live implementation is
-    ## `runCommandLive` (a real subprocess, never called in tests);
-    ## tests script it and read the argv back.
+    ## `runCommandLive` (a real subprocess); tests script it and read
+    ## the argv and env back.
   MicProcess* = ref object
     ## One running recorder. Two facts about it, no more: is it still
     ## alive, and stop it. The process itself stays private to the live
     ## adapter, because a spool file is the whole interface.
     alive*: proc(): bool {.closure.}
     stop*: proc() {.closure.}
-  MicStarter* = proc(argv: seq[string]): MicProcess {.closure.}
-    ## Start a recorder whose last argument is the spool path. Nil (or a
-    ## starter that returns nil) is an honest failure, not a silent mic.
-
-proc splitCommand*(raw: string): seq[string] =
-  ## `WAKU_*_COMMAND` as argv: split on whitespace, blanks dropped. A
-  ## quoted path with spaces is NOT supported — the spool path lives in
-  ## the temp dir, and a quoting scheme would be a knob nobody sets
-  ## right.
-  for word in raw.splitWhitespace():
-    result.add(word)
+  MicStarter* = proc(argv: seq[string],
+      env: StringTableRef): MicProcess {.closure.}
+    ## Start a recorder whose last argument is the spool path, with the
+    ## command's leading assignments as its extra env. A starter that
+    ## returns nil is an honest failure, not a silent mic.
 
 proc assignmentName(word: string): string =
   ## The `NAME` of a `NAME=value` variable assignment, or `""` when the
@@ -194,6 +192,42 @@ proc assignmentName(word: string): string =
       return ""
   name
 
+proc splitCommandWithEnv*(raw: string): tuple[argv: seq[string],
+    env: StringTableRef] =
+  ## `WAKU_*_COMMAND` parsed ONCE (OCR slice 9): split on whitespace,
+  ## blanks dropped (a quoted path with spaces is NOT supported — the
+  ## spool path lives in the temp dir, and a quoting scheme would be a
+  ## knob nobody sets right), then the LEADING run of `NAME=value`
+  ## assignments is lifted out as the child's env.
+  ##
+  ## The boundary is the leading run, exactly like a shell: once the
+  ## program token appears, `NAME=value`-shaped tokens are ordinary
+  ## arguments (`whisper-cli MODEL=base.bin` keeps `MODEL=base.bin` in
+  ## argv) and flags keep theirs (`--model=a.bin` was never an
+  ## assignment — `assignmentName` rejects the leading `-`). A repeated
+  ## leading name keeps its last value, one table entry, like a shell.
+  ## Before slice 9 these tokens were harvested for redaction but left
+  ## in argv, so `HF_TOKEN=... whisper-cli` exec'd a program literally
+  ## named `HF_TOKEN=...` and failed.
+  result.env = newStringTable()
+  let words = raw.splitWhitespace()
+  var i = 0
+  while i < words.len:
+    let name = assignmentName(words[i])
+    if name.len == 0:
+      break
+    result.env[name] = words[i][name.len + 1 .. ^1]
+    inc i
+  if i < words.len:
+    result.argv = words[i .. ^1]
+
+proc splitCommand*(raw: string): seq[string] =
+  ## The argv half of `splitCommandWithEnv`: whitespace-split with the leading
+  ## `NAME=value` run stripped (slice 9), so every consumer that asks
+  ## "is a command configured, and what is argv[0]?" sees the program,
+  ## never an assignment.
+  splitCommandWithEnv(raw).argv
+
 proc commandEnv(command: string): Table[string, string] =
   ## The `NAME=value` assignments a command line carries, as the `env`
   ## table `safeException` redacts from. A credential can only reach an
@@ -203,7 +237,10 @@ proc commandEnv(command: string): Table[string, string] =
   ## `safeException`'s suffix policy (`_TOKEN`, `_API_KEY`, `_SECRET`,
   ## `_PASSWORD`, at least 4 chars) instead of a second policy here.
   result = initTable[string, string]()
-  for word in splitCommand(command):
+  # Raw tokens, not `splitCommand`: redaction must still see the
+  # leading assignments `splitCommandWithEnv` strips out of argv (slice 9),
+  # and keeps harvesting assignment-shaped tokens anywhere, as before.
+  for word in command.splitWhitespace():
     let name = assignmentName(word)
     if name.len > 0:
       result[name] = word[name.len + 1 .. ^1]
@@ -238,10 +275,10 @@ proc externalStt*(run: RunCommandFn, command: string, wavPath: string): string =
   ## (Python's `Ears` joins stripped segments and strips the result, so a
   ## caller can treat what it gets as ready). An unset command raises
   ## naming the variable to set.
-  let argv = splitCommand(command)
-  if argv.len == 0:
+  let parsed = splitCommandWithEnv(command)
+  if parsed.argv.len == 0:
     raise newException(CatchableError, externalSttMissing)
-  let (code, output) = run(argv & @[wavPath], "")
+  let (code, output) = run(parsed.argv & @[wavPath], "", parsed.env)
   if code != 0:
     raise newException(CatchableError, engineFailure(command, code, output))
   return output.strip()
@@ -253,10 +290,10 @@ proc externalTts*(run: RunCommandFn, command: string, text: string): bool =
   ## returns `false` — a missing mouth is not a failure, it is the
   ## `(no TTS engine on this platform — …)` branch in plain text, and
   ## `voiceMain` says so once at startup.
-  let argv = splitCommand(command)
-  if argv.len == 0:
+  let parsed = splitCommandWithEnv(command)
+  if parsed.argv.len == 0:
     return false
-  let (code, _) = run(argv, text)
+  let (code, _) = run(parsed.argv, text, parsed.env)
   return code == 0
 
 # ── the recorder spool ────────────────────────────────────────────────
@@ -279,20 +316,40 @@ type
 proc externalMic*(starter: MicStarter, command: string,
     pathTo = ""): ExternalMic =
   ## Bind the spool and start the recorder with the path as its last
-  ## argument. `path` defaults to a file in the temp dir, named after
-  ## this process so two Waku voices cannot share a spool. A blank
-  ## command, a nil starter or a starter that declines raises naming
-  ## `WAKU_MIC_COMMAND` — the honest answer instead of a silent mic.
-  let argv = splitCommand(command)
-  if argv.len == 0 or starter.isNil:
+  ## argument. `path` defaults to a PRIVATE temp file (slice 9): minted
+  ## through the atomicwrite seam — unpredictable name, `O_EXCL`,
+  ## mode 0600 — before the recorder starts, so the old predictable
+  ## `waku-voice-<pid>.s16` in the shared temp dir can no longer be
+  ## preplanted as a symlink for the recorder to follow (ffmpeg `-y`
+  ## happily truncates through one). An explicit `pathTo` stays the
+  ## caller's own file and its own responsibility (tests drive those);
+  ## production always takes the default. A blank command, a nil
+  ## starter or a starter that declines raises naming
+  ## `WAKU_MIC_COMMAND` — the honest answer instead of a silent mic —
+  ## and a minted spool is removed again on any start failure.
+  let parsed = splitCommandWithEnv(command)
+  if parsed.argv.len == 0 or starter.isNil:
     raise newException(CatchableError, externalMicMissing)
   var path = pathTo
+  var minted = false
   if path.len == 0:
-    path = getTempDir() / ("waku-voice-" & $getCurrentProcessId() & ".s16")
-  let handle = starter(argv & @[path])
+    try:
+      path = createPrivateTemp(getTempDir(), "waku-voice-", ".s16", "")
+      minted = true
+    except CatchableError:
+      raise newException(CatchableError, externalMicMissing)
+  var handle: MicProcess
+  try:
+    handle = starter(parsed.argv & @[path], parsed.env)
+  except CatchableError:
+    if minted:
+      discard tryRemoveFile(path)
+    raise
   if handle.isNil:
+    if minted:
+      discard tryRemoveFile(path)
     raise newException(CatchableError, externalMicMissing)
-  ExternalMic(path: path, pos: 0, engine: argv[0], process: handle,
+  ExternalMic(path: path, pos: 0, engine: parsed.argv[0], process: handle,
     closed: false)
 
 proc micPending*(m: ExternalMic): int =
@@ -317,19 +374,29 @@ proc micDrain*(m: ExternalMic): int =
   ## Throw the backlog away, exactly like `drain()` after Waku speaks:
   ## the offset jumps to the end of the file, so the wake scanner cannot
   ## transcribe the tail of Waku's own voice. Returns how many samples
-  ## were dropped (zero is a valid answer).
+  ## were dropped (zero is a valid answer). One size snapshot decides
+  ## both numbers, and `pos` lands on a SAMPLE boundary (slice 9): the
+  ## recorder may be mid-sample when drained, and parking on the odd
+  ## byte would byte-shift every sample that follows.
   if m.isNil:
     return 0
-  let pending = micPending(m)
-  m.pos = spoolSize(m)
+  let size = spoolSize(m)
+  let pending = if size > m.pos: (size - m.pos) div 2 else: 0
+  m.pos = size - (size mod 2)
   pending
 
 proc needsMicRecycle*(m: ExternalMic, cap = spoolCapBytes): bool =
-  ## Whether the spool has outgrown its cap (`spoolCapBytes`). The caller
-  ## recycles BETWEEN takes, never mid-phrase.
+  ## Whether the spool FILE has outgrown its cap (`spoolCapBytes`). The
+  ## caller recycles BETWEEN takes, never mid-phrase. Slice 9: the cap
+  ## is on the file size, not the unread backlog — in steady operation
+  ## the caller reads (or drains) constantly, so backlog stayed near
+  ## zero forever while the spool grew ~32KB/s unbounded on a tmpfs.
   if m.isNil:
     return false
-  (if fileExists(m.path): getFileSize(m.path) else: 0) - m.pos > cap
+  spoolSize(m) > cap
+
+proc micReadOnce*(m: ExternalMic, frameCount: int): seq[float32]
+  ## Forward declaration: `micRead` waits, then delegates the read.
 
 proc micRead*(m: ExternalMic, frameCount: int, timeoutMs = 1000): seq[float32] =
   ## One block of `frameCount` samples, the `stream.read(block)` every
@@ -357,17 +424,39 @@ proc micRead*(m: ExternalMic, frameCount: int, timeoutMs = 1000): seq[float32] =
         $frameCount & " samples in " & $timeoutMs & "ms")
     sleep(micReadPollMs)
     waited += micReadPollMs
-  # one open per read: the recorder holds its own handle on the far end
-  # of the spool, and at a 10Hz read rate the open is noise next to the
-  # model call that follows it
+  result = micReadOnce(m, frameCount)
+
+proc micReadOnce*(m: ExternalMic, frameCount: int): seq[float32] =
+  ## One immediate spool read of up to `frameCount` samples — the read
+  ## half of `micRead` without the wait, exported so the short-read
+  ## contract is pinnable (slice 9). The byte count `readBuffer`
+  ## actually returns is honoured: `pos` advances only by whole samples
+  ## actually read, never by the requested length. The old code
+  ## discarded the count and jumped `pos` past a short read, decoding
+  ## the zero-filled tail as silence and desyncing every later sample;
+  ## a torn final byte is left unconsumed so the next read pairs it.
+  ## One open per read: the recorder holds its own handle on the far
+  ## end of the spool, and at a 10Hz read rate the open is noise next
+  ## to the model call that follows it. A nil or closed mic is the
+  ## same honest error `micRead` raises.
+  if m.isNil:
+    raise newException(CatchableError, externalMicMissing)
+  if m.closed:
+    raise newException(CatchableError,
+      "voice mic is closed: " & m.engine)
+  if frameCount <= 0:
+    return @[]
   var raw = newString(frameCount * 2)
   let f = open(m.path, fmRead)
   try:
     f.setFilePos(m.pos)
-    discard f.readBuffer(addr raw[0], raw.len)
+    let n = f.readBuffer(addr raw[0], raw.len)
+    let usable = n - (n mod 2)
+    if usable < raw.len:
+      raw.setLen(usable)
+    m.pos += usable
   finally:
     f.close()
-  m.pos += raw.len
   var carry = ""
   result = decodePcm16(raw, carry)
 
@@ -403,14 +492,50 @@ proc micClose*(m: ExternalMic) =
   if m.isNil or m.closed:
     return
   m.closed = true
-  if not m.process.isNil and m.process.stop != nil:
-    m.process.stop()
+  # Cleanup-first (slice 9): a stop that raises must not skip the spool
+  # removal — and `closed` is already latched, so a retry would never
+  # come. The stop failure is swallowed AFTER both attempts: micClose
+  # runs from `finally` blocks where raising would mask the real error
+  # and orphan the recording (private audio) in the temp dir.
+  try:
+    if not m.process.isNil and m.process.stop != nil:
+      m.process.stop()
+  except CatchableError:
+    discard
   try:
     removeFile(m.path)
   except CatchableError:
     discard
 
-# ── the live adapters (never called in tests) ─────────────────────────
+# ── the live adapters ─────────────────────────────────────────────────
+
+const voiceEnvAllowList = [
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE",
+    "TERM", "TMPDIR", "TEMP", "TMP", "TZ", "DISPLAY", "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "PIPEWIRE_REMOTE",
+    "CUDA_VISIBLE_DEVICES", "HF_HOME", "HF_HUB_CACHE", "PYTHONPATH",
+    "LD_LIBRARY_PATH"]
+  ## The session vars a local engine/recorder legitimately needs from
+  ## the parent (slice 9): the executable search path, home/caches,
+  ## locale, the audio/display session. Prefixes `LC_*` and `XDG_*` ride
+  ## along too. Everything else — every token, key and credential the
+  ## assistant happens to hold — stays in the parent; an engine that
+  ## needs a specific var gets it the documented way, as a leading
+  ## `NAME=value` assignment on its command line.
+
+proc voiceChildEnv(overrides: StringTableRef): StringTableRef =
+  ## The env a live engine/recorder actually spawns with: the
+  ## allowlisted session vars, with the command's own assignments
+  ## applied exactly once on top (table semantics). Passing `env` at
+  ## all is what stops the old full-inheritance default in startProcess.
+  result = newStringTable()
+  for key, value in envPairs():
+    if key in voiceEnvAllowList or key.startsWith("LC_") or
+        key.startsWith("XDG_"):
+      result[key] = value
+  if not overrides.isNil:
+    for key, value in overrides:
+      result[key] = value
 
 const runCommandTimeoutMs* = 120_000
   ## One engine run is bounded at two minutes. The old live adapter
@@ -418,21 +543,22 @@ const runCommandTimeoutMs* = 120_000
   ## then stdout read to EOF, then stderr) could hang the turn —
   ## or deadlock it, once the engine filled a pipe nobody drained.
 
-proc runCommandLive*(argv: seq[string], stdin: string): tuple[
-    code: int, output: string] =
+proc runCommandLive*(argv: seq[string], stdin: string,
+    env: StringTableRef): tuple[code: int, output: string] =
   ## Run one engine and wait: stdout and stderr stay on SEPARATE pipes.
   ## Success answers stdout only, so an engine's own chatter on stderr
   ## (whisper-cli's `read_audio_data: …` lines, progress, warnings)
   ## never lands inside a transcription; failure answers stdout plus
   ## stderr, because an engine's error is usually on stderr and a
-  ## person needs it. Stdin is the text the mouth speaks. Real
-  ## subprocess — never called in tests, which inject `RunCommandFn`
-  ## scripts and read the argv back. Mechanics (concurrent drain,
-  ## cap, deadline, bounded reap) live in `procrun`; a timeout now
-  ## answers code 124 with what was captured instead of hanging.
+  ## person needs it. Stdin is the text the mouth speaks. The child
+  ## spawns with `voiceChildEnv` (allowlist + the command's leading
+  ## assignments), never the full parent environment. Mechanics
+  ## (concurrent drain, cap, deadline, bounded reap) live in
+  ## `procrun`; a timeout now answers code 124 with what was captured
+  ## instead of hanging.
   if argv.len == 0:
     return (code: 127, output: "no command")
-  let res = runProc(argv, stdinText = stdin,
+  let res = runProc(argv, stdinText = stdin, env = voiceChildEnv(env),
     timeoutMs = runCommandTimeoutMs)
   if res.code == 0:
     return (code: 0, output: res.stdout)
@@ -440,19 +566,30 @@ proc runCommandLive*(argv: seq[string], stdin: string): tuple[
     return (code: res.code, output: res.stdout & "\n" & res.stderr)
   (code: res.code, output: res.stdout & res.stderr)
 
-proc startRecorderLive*(argv: seq[string]): MicProcess =
+proc startRecorderLive*(argv: seq[string],
+    env: StringTableRef): MicProcess =
   ## Start a long-running recorder: `argv[0]` is the command, the rest is
   ## its arguments (the spool path is already the last one), and the
   ## child inherits stderr so a recorder that complains (a missing
-  ## device, a busy one) says so on the terminal. Real subprocess —
-  ## never called in tests.
-  let child = startProcess(argv[0], args = argv[1 .. ^1],
-    options = {poUsePath})
+  ## device, a busy one) says so on the terminal. The child spawns
+  ## with `voiceChildEnv` like the engines, and a start failure (the
+  ## binary is not there) answers nil — the `MicStarter` contract maps
+  ## nil to the honest `externalMicMissing` line naming
+  ## `WAKU_MIC_COMMAND`, instead of leaking a raw OS error (slice 9).
+  var child: Process
+  try:
+    child = startProcess(argv[0], args = argv[1 .. ^1],
+      env = voiceChildEnv(env), options = {poUsePath})
+  except OSError:
+    return nil
   result = MicProcess(
     alive: proc(): bool {.closure.} = running(child),
     stop: proc() {.closure.} =
-      if running(child):
-        terminate(child)
+      try:
+        if running(child):
+          terminate(child)
+      except OSError:
+        discard
       # Bounded reap (the procrun rule): a recorder that shrugs off
       # SIGTERM gets SIGKILL after a grace, and stop still returns
       # instead of hanging the turn on waitForExit forever.

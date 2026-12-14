@@ -21,6 +21,7 @@
 ## log and a crash report.
 
 import std/os
+import std/strtabs
 import std/strutils
 import std/times
 import std/unittest
@@ -165,7 +166,8 @@ suite "phase 7d1 external engines":
     var seenArgv: seq[string] = @[]
     var seenStdin = "untouched"
     let run: RunCommandFn =
-      proc(argv: seq[string], stdin: string): (int, string) {.closure.} =
+      proc(argv: seq[string], stdin: string,
+        env: StringTableRef): (int, string) {.closure.} =
         seenArgv = argv
         seenStdin = stdin
         return (0, "  what is on today \n")
@@ -176,7 +178,8 @@ suite "phase 7d1 external engines":
 
   test "a failing engine raises naming the command and its stderr":
     let run: RunCommandFn =
-      proc(argv: seq[string], stdin: string): (int, string) {.closure.} =
+      proc(argv: seq[string], stdin: string,
+        env: StringTableRef): (int, string) {.closure.} =
         return (1, "whisper-cli: cannot open model.bin")
     try:
       discard externalStt(run, "whisper-cli -m model.bin", "/tmp/a.wav")
@@ -189,7 +192,8 @@ suite "phase 7d1 external engines":
     var seenArgv: seq[string] = @[]
     var seenStdin = ""
     let run: RunCommandFn =
-      proc(argv: seq[string], stdin: string): (int, string) {.closure.} =
+      proc(argv: seq[string], stdin: string,
+        env: StringTableRef): (int, string) {.closure.} =
         seenArgv = argv
         seenStdin = stdin
         return (0, "")
@@ -197,14 +201,16 @@ suite "phase 7d1 external engines":
     check seenArgv == @["say", "-v", "Daniel"]
     check seenStdin == "Here is your day."
     let broken: RunCommandFn =
-      proc(argv: seq[string], stdin: string): (int, string) {.closure.} =
+      proc(argv: seq[string], stdin: string,
+        env: StringTableRef): (int, string) {.closure.} =
         return (1, "espeak: no such voice")
     check not externalTts(broken, "say -v Daniel", "hi")
 
   test "an unwired engine says so instead of pretending":
     for command in ["", "   "]:
       let run: RunCommandFn =
-        proc(argv: seq[string], stdin: string): (int, string) {.closure.} =
+        proc(argv: seq[string], stdin: string,
+        env: StringTableRef): (int, string) {.closure.} =
           return (0, "never")
       try:
         discard externalStt(run, command, "/tmp/a.wav")
@@ -219,7 +225,7 @@ suite "phase 7d1 external engines":
     except CatchableError as exc:
       check "WAKU_MIC_COMMAND" in exc.msg
     let declining: MicStarter =
-      proc(argv: seq[string]): MicProcess {.closure.} = nil
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} = nil
     try:
       discard externalMic(declining, "arecord -q")
       assert false, "must raise"
@@ -246,7 +252,8 @@ suite "phase 7d2 engine failure":
   test "the raising path redacts too, whatever the engine said":
     let secret = "fake-api-key-4c8d02"
     let run: RunCommandFn =
-      proc(argv: seq[string], stdin: string): (int, string) {.closure.} =
+      proc(argv: seq[string], stdin: string,
+        env: StringTableRef): (int, string) {.closure.} =
         return (1, "tts-cli: unauthorized: " & secret & "\n")
     try:
       discard externalStt(run, "COHERE_API_KEY=" & secret & " tts-cli",
@@ -286,7 +293,7 @@ suite "phase 7d1 external mic":
   test "the recorder argv ends with the spool path, and the file is ours":
     var seenArgv: seq[string] = @[]
     let starter: MicStarter =
-      proc(argv: seq[string]): MicProcess {.closure.} =
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
         seenArgv = argv
         return MicProcess(
           alive: proc(): bool {.closure.} = true,
@@ -302,7 +309,7 @@ suite "phase 7d1 external mic":
     defer: removeFile(path)
     writeRaw(path, seq[int16](@[1000i16, 2000i16, 3000i16, 4000i16, 5000i16, 6000i16]))
     let mic = externalMic(
-      proc(argv: seq[string]): MicProcess {.closure.} =
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
         MicProcess(alive: proc(): bool {.closure.} = true,
           stop: proc() {.closure.} = discard), "cat", path)
     check micPending(mic) == 6
@@ -320,7 +327,7 @@ suite "phase 7d1 external mic":
     defer: removeFile(path)
     writeRaw(path, seq[int16](@[1000i16, 2000i16, 3000i16]))
     let mic = externalMic(
-      proc(argv: seq[string]): MicProcess {.closure.} =
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
         MicProcess(alive: proc(): bool {.closure.} = true,
           stop: proc() {.closure.} = discard), "cat", path)
     let dropped = micDrain(mic)
@@ -337,7 +344,7 @@ suite "phase 7d1 external mic":
     defer: removeFile(path)
     writeFile(path, "")
     let mic = externalMic(
-      proc(argv: seq[string]): MicProcess {.closure.} =
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
         MicProcess(alive: proc(): bool {.closure.} = true,
           stop: proc() {.closure.} = discard), "cat", path)
     try:
@@ -352,7 +359,7 @@ suite "phase 7d1 external mic":
     defer: removeFile(path)
     writeFile(path, "")
     let mic = externalMic(
-      proc(argv: seq[string]): MicProcess {.closure.} =
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
         MicProcess(alive: proc(): bool {.closure.} = false,
           stop: proc() {.closure.} = discard), "arecord", path)
     try:
@@ -366,7 +373,7 @@ suite "phase 7d1 external mic":
     writeRaw(path, seq[int16](@[1000i16, 2000i16]))
     var stops = 0
     let mic = externalMic(
-      proc(argv: seq[string]): MicProcess {.closure.} =
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
         MicProcess(alive: proc(): bool {.closure.} = true,
           stop: proc() {.closure.} = inc stops), "cat", path)
     discard micRead(mic, 2)
@@ -383,7 +390,7 @@ suite "phase 7d1 external mic":
     let path = spool()
     defer: removeFile(path)
     let mic = externalMic(
-      proc(argv: seq[string]): MicProcess {.closure.} =
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
         MicProcess(alive: proc(): bool {.closure.} = true,
           stop: proc() {.closure.} = discard), "cat", path)
     check not needsMicRecycle(mic, 1024)
@@ -391,6 +398,14 @@ suite "phase 7d1 external mic":
     check needsMicRecycle(mic, 4)
     check not needsMicRecycle(mic, 8)
     discard micDrain(mic)
+    # The cap is on the FILE, not the unread backlog (slice 9): draining
+    # moves the read offset, it does not shrink the spool, so the
+    # recycle is still due after a drain — the old pin said the opposite
+    # and so certified the unbounded-growth bug.
+    check needsMicRecycle(mic, 4)
+    # It stops being due only when the file itself is small again (a
+    # recycled recorder starts a fresh spool).
+    writeFile(path, "ab")
     check not needsMicRecycle(mic, 4)
 
   test "a take is block-aligned: every pending sample, zero-padded":
@@ -398,7 +413,7 @@ suite "phase 7d1 external mic":
     defer: removeFile(path)
     writeRaw(path, seq[int16](@[1000'i16, -1000'i16, 2000'i16]))  # 3 samples
     let mic = externalMic(
-      proc(argv: seq[string]): MicProcess {.closure.} =
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
         MicProcess(alive: proc(): bool {.closure.} = true,
           stop: proc() {.closure.} = discard), "cat", path)
     let take = micReadAll(mic)
@@ -417,7 +432,7 @@ suite "phase 7d1 external mic":
       whole[i] = int16(i mod 3000)
     writeRaw(path, whole)
     let mic = externalMic(
-      proc(argv: seq[string]): MicProcess {.closure.} =
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
         MicProcess(alive: proc(): bool {.closure.} = true,
           stop: proc() {.closure.} = discard), "cat", path)
     let take = micReadAll(mic)
@@ -430,10 +445,219 @@ suite "phase 7d1 external mic":
     writeRaw(path, seq[int16](@[1000'i16, 2000'i16]))
     check fileExists(path)
     let mic = externalMic(
-      proc(argv: seq[string]): MicProcess {.closure.} =
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
         MicProcess(alive: proc(): bool {.closure.} = true,
           stop: proc() {.closure.} = discard), "cat", path)
     discard micRead(mic, 2)
     micClose(mic)
     check not fileExists(path)
     micClose(mic)   # idempotent: the second call must not raise
+
+suite "slice 9 spool contract":
+  test "splitCommand strips only the LEADING NAME=value run":
+    # The documented form `HF_TOKEN=... whisper-cli` (slice 9): the
+    # leading assignments are the child's env, not argv — left in argv
+    # they became argv[0] and the program never ran. Assignment-looking
+    # tokens AFTER the program are arguments and stay.
+    check splitCommand("HF_TOKEN=fake A=1 whisper-cli -m MODEL=base.bin") ==
+      @["whisper-cli", "-m", "MODEL=base.bin"]
+    check splitCommand("whisper-cli FOO=bar --opt=x") ==
+      @["whisper-cli", "FOO=bar", "--opt=x"]
+    check splitCommand("A=1").len == 0
+    check splitCommand("arecord -q") == @["arecord", "-q"]
+
+  test "drain keeps pos on a sample boundary":
+    # A recorder caught mid-sample leaves an odd tail byte; drain must
+    # park pos BEFORE it, so the next sample pairs the orphan byte with
+    # the byte that follows instead of reading every sample shifted.
+    let path = spool()
+    defer: removeFile(path)
+    writeRaw(path, @[1000i16])
+    writeFile(path, readFile(path) & "\xff")  # 1 sample + stray byte
+    let mic = externalMic(
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
+        MicProcess(alive: proc(): bool {.closure.} = true,
+          stop: proc() {.closure.} = discard), "cat", path)
+    check micDrain(mic) == 1
+    check mic.pos == 2
+    writeFile(path, readFile(path) & "\x00")  # completes sample 0x00FF
+    check micPending(mic) == 1
+    let got = micRead(mic, 1)
+    check got.len == 1
+    check got[0] == 255.0f32 / 32768.0f32
+
+  test "close removes the spool even when stopping the recorder fails":
+    let path = spool()
+    writeFile(path, "abcd")
+    var stops = 0
+    let mic = externalMic(
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
+        MicProcess(alive: proc(): bool {.closure.} = true,
+          stop: proc() {.closure.} =
+            inc stops
+            raise newException(IOError, "recorder stuck")), "cat", path)
+    var raised = false
+    try:
+      micClose(mic)
+    except CatchableError:
+      raised = true
+    check not raised
+    check stops == 1
+    check not fileExists(path)
+    micClose(mic)   # still idempotent after the failure
+    check stops == 1
+
+  test "a missing recorder binary is a nil starter result, not a raw OS error":
+    check startRecorderLive(@["/no/such/waku-recorder-slice9"], nil).isNil
+
+  test "the default spool is minted privately before the recorder starts":
+    # Slice 9: the predictable waku-voice-<pid>.s16 in the shared temp
+    # dir could be preplanted as a symlink for the recorder to follow.
+    # The default spool must exist (exclusive, 0600) AT STARTER TIME,
+    # under an unpredictable name.
+    var seenPath = ""
+    var existedAtStart = false
+    var permsOk = false
+    let starter: MicStarter =
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
+        seenPath = argv[^1]
+        existedAtStart = fileExists(seenPath)
+        when defined(posix):
+          if existedAtStart:
+            let perms = getFilePermissions(seenPath)
+            permsOk = fpUserRead in perms and fpUserWrite in perms and
+              fpGroupRead notin perms and fpOthersRead notin perms and
+              fpGroupWrite notin perms and fpOthersWrite notin perms and
+              fpUserExec notin perms
+        return MicProcess(alive: proc(): bool {.closure.} = true,
+          stop: proc() {.closure.} = discard)
+    let mic = externalMic(starter, "arecord -q")
+    defer: micClose(mic)
+    check mic.path == seenPath
+    check seenPath != getTempDir() / ("waku-voice-" &
+      $getCurrentProcessId() & ".s16")
+    check existedAtStart
+    when defined(posix):
+      check permsOk
+    check not symlinkExists(seenPath)
+
+  test "a nil mic answers every proc instead of crashing":
+    let noMic: ExternalMic = nil
+    micClose(noMic)
+    check micPending(noMic) == 0
+    check micDrain(noMic) == 0
+    check not needsMicRecycle(noMic)
+    check micReadAll(noMic).len == 0
+
+  test "parseCommand lifts the leading run into the env, once per name":
+    let parsed = splitCommandWithEnv("HF_TOKEN=fake A=1 A=2 whisper-cli -m M=1")
+    check parsed.argv == @["whisper-cli", "-m", "M=1"]
+    check parsed.env.len == 2
+    check parsed.env["HF_TOKEN"] == "fake"
+    check parsed.env["A"] == "2"
+    check splitCommandWithEnv("say -v Daniel").env.len == 0
+
+  test "the ears get stripped argv and the assignments as env":
+    var seenArgv: seq[string] = @[]
+    var seenEnv: StringTableRef = nil
+    let run: RunCommandFn =
+      proc(argv: seq[string], stdin: string,
+          env: StringTableRef): (int, string) {.closure.} =
+        seenArgv = argv
+        seenEnv = env
+        return (0, "heard")
+    check externalStt(run, "HF_TOKEN=fake whisper-cli -m model.bin",
+      "/tmp/a.wav") == "heard"
+    check seenArgv == @["whisper-cli", "-m", "model.bin", "/tmp/a.wav"]
+    check seenEnv["HF_TOKEN"] == "fake"
+    check seenEnv.len == 1
+    # A command that is ONLY assignments is an unwired engine.
+    try:
+      discard externalStt(run, "HF_TOKEN=fake", "/tmp/a.wav")
+      assert false, "must raise"
+    except CatchableError as exc:
+      check "WAKU_STT_COMMAND" in exc.msg
+
+  test "the mouth and the recorder get the same strip+apply":
+    var ttsArgv: seq[string] = @[]
+    var ttsEnv: StringTableRef = nil
+    let run: RunCommandFn =
+      proc(argv: seq[string], stdin: string,
+          env: StringTableRef): (int, string) {.closure.} =
+        ttsArgv = argv
+        ttsEnv = env
+        return (0, "")
+    check externalTts(run, "ESPEAK_DATA=x say -v Daniel", "hi")
+    check ttsArgv == @["say", "-v", "Daniel"]
+    check ttsEnv["ESPEAK_DATA"] == "x"
+    check not externalTts(run, "ESPEAK_DATA=x", "hi")
+    var micArgv: seq[string] = @[]
+    var micEnv: StringTableRef = nil
+    let mic = externalMic(
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
+        micArgv = argv
+        micEnv = env
+        return MicProcess(alive: proc(): bool {.closure.} = true,
+          stop: proc() {.closure.} = discard),
+      "RECORDER_FLAG=1 arecord -q", "/tmp/waku-slice9-mic.s16")
+    check micArgv == @["arecord", "-q", "/tmp/waku-slice9-mic.s16"]
+    check micEnv["RECORDER_FLAG"] == "1"
+    check mic.engine == "arecord"
+
+  test "redaction still covers a stripped assignment the engine echoes":
+    let secret = "fake-token-9f3a71"
+    let run: RunCommandFn =
+      proc(argv: seq[string], stdin: string,
+          env: StringTableRef): (int, string) {.closure.} =
+        return (1, "whisper-cli: 401 token " & env["HF_TOKEN"])
+    try:
+      discard externalStt(run, "HF_TOKEN=" & secret & " whisper-cli",
+        "/tmp/a.wav")
+      assert false, "must raise"
+    except CatchableError as exc:
+      check secret notin exc.msg
+      check "***" in exc.msg
+      check "voice engine whisper-cli failed (exit 1)" in exc.msg
+
+  test "a short spool read advances pos by samples read, not asked":
+    # The readBuffer-count pin: the spool holds 3 samples but 4 were
+    # asked for (a truncation between the pending check and the read
+    # in `micRead`). Pos must land at EOF (6), not one block past it
+    # (8) — the old discard-the-count code skipped future audio.
+    let path = spool()
+    defer: removeFile(path)
+    writeRaw(path, @[1000i16, 2000i16, 3000i16])
+    let mic = externalMic(
+      proc(argv: seq[string], env: StringTableRef): MicProcess {.closure.} =
+        MicProcess(alive: proc(): bool {.closure.} = true,
+          stop: proc() {.closure.} = discard), "cat", path)
+    let got = micReadOnce(mic, 4)
+    check got.len == 3
+    check got[2] == 3000.0f32 / 32768.0f32
+    check mic.pos == 6
+    # And a torn final byte stays unconsumed for the next read.
+    writeFile(path, readFile(path) & "\x2a")
+    let one = micReadOnce(mic, 1)
+    check one.len == 0
+    check mic.pos == 6
+
+  test "a live engine child gets assignments + session vars, not secrets":
+    let envBin = findExe("env")
+    if envBin.len == 0:
+      echo "SKIP: no `env` binary to report what a child was given"
+      skip()
+    else:
+      let noSecret = "WAKU_SLICE9_PLANTED_SECRET"
+      let saved = getEnv(noSecret)
+      let wasSet = existsEnv(noSecret)
+      putEnv(noSecret, "hunter2")
+      defer:
+        if wasSet: putEnv(noSecret, saved)
+        else: delEnv(noSecret)
+      let assignments = newStringTable()
+      assignments["HF_TOKEN"] = "fake-live-token"
+      let (code, output) = runCommandLive(@[envBin], "", assignments)
+      check code == 0
+      check "HF_TOKEN=fake-live-token" in output
+      check "PATH=" in output
+      check "WAKU_SLICE9_PLANTED_SECRET=hunter2" notin output
