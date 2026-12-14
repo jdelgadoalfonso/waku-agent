@@ -15,7 +15,9 @@ switch("os", "linux")
 switch("define", "lto")
 
 switch("passC", "-flto=auto")
-switch("passC", "-march=native")
+# No native-arch flag (OCR BUILD): it bakes the build host's CPU into
+# every binary and nimcache entry — a binary built on one machine
+# can SIGILL on another, and a shared cache mixes architectures.
 switch("passC", "-Wno-incompatible-pointer-types")
 switch("passL", "-Wno-stringop-overflow")
 switch("passL", "-Wno-stringop-overread")

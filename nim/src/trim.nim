@@ -18,6 +18,7 @@
 
 import std/json
 import std/strutils
+import std/unicode
 
 import ./wire
 
@@ -58,8 +59,22 @@ proc noteFor*(total: int): string =
   ## The full note for a result of `total` characters.
   "\n\n" & NOTE_TAIL.replace("{total}", commas(total))
 
+proc firstRunes(text: string, maxRunes: int): string =
+  ## The first `maxRunes` RUNES of `text`, cut on a rune boundary
+  ## (OCR PARITY): byte slicing split multi-byte characters
+  ## mid-sequence and shipped invalid UTF-8 into the next request.
+  var n = 0
+  for r in text.runes:
+    if n >= maxRunes:
+      break
+    result.add($r)
+    inc n
+
 proc shrinkSeen*(messages: var seq[JsonNode]) =
   ## Cut each long tool result the model has already read, in place.
+  ## Lengths are RUNE counts (OCR PARITY — the note says
+  ## "characters", and Python counts code points): a 1001-emoji
+  ## result is 1,001 characters however many bytes it rides in.
   if messages.len == 0:
     return
   for i in 0 ..< messages.len - 1:
@@ -76,8 +91,9 @@ proc shrinkSeen*(messages: var seq[JsonNode]) =
       if text.kind != JString:
         continue
       let s = text.getStr()
-      if s.len > LONG_CHARS:
-        blk["content"] = %(s[0 ..< KEEP_CHARS] & noteFor(s.len))
+      let charCount = s.runeLen
+      if charCount > LONG_CHARS:
+        blk["content"] = %(firstRunes(s, KEEP_CHARS) & noteFor(charCount))
 
 proc chainTrim*(steps: varargs[Trim]): Trim =
   ## One `trim` that runs `steps` in order.

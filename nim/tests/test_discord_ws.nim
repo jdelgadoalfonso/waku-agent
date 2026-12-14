@@ -252,8 +252,11 @@ suite "phase 7d2 discord payload ops":
     let node = parseJson(discordIdentify("tok123"))
     check node["op"].getInt == gatewayIdentify
     check node["d"]["token"].getStr == "tok123"
-    check node["d"]["intents"].getInt == discordMessageContentIntent
+    check node["d"]["intents"].getInt == discordDefaultIntents
     check discordMessageContentIntent == 32768   # 1 shl 15, message content
+    # OCR slice 10: guilds | guild messages | DMs | message content —
+    # content alone never gets MESSAGE_CREATE dispatched.
+    check discordDefaultIntents == 1 + 512 + 4096 + 32768
     check node["d"]["properties"].hasKey("os")
     check node["d"]["properties"].hasKey("browser")
     check node["d"]["properties"].hasKey("device")

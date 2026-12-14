@@ -115,7 +115,9 @@ suite "plugin host functions (step 3)":
 
   test "the base table carries the ABI version and all six functions":
     let script = Script(items: @[textResp("x")])
-    let table = hostFns(newHostScope(scriptedClient(script), ToolRegistry()))
+    let scope = newHostScope(scriptedClient(script), ToolRegistry())
+    installHostScope(scope)
+    let table = hostFns(scope)
     assert table.abiVersion == pluginAbiVersion
     assert not table.llmComplete.isNil
     assert not table.toolCall.isNil
@@ -127,7 +129,9 @@ suite "plugin host functions (step 3)":
   test "llmComplete answers the whole response and meters the call":
     let script = Script(items: @[textResp("hola")])
     let rec = Recorder()
-    let table = hostFns(newHostScope(scriptedClient(script), ToolRegistry()))
+    let scope = newHostScope(scriptedClient(script), ToolRegistry())
+    installHostScope(scope)
+    let table = hostFns(scope)
     beginHostCall(11, %*{"message": "hi"}, @["llm"], record(rec))
     let env = answerOf(table.stringFree, table.llmComplete(11,
       """{"model": "script-model", "messages": []}""".cstring))
@@ -149,8 +153,10 @@ suite "plugin host functions (step 3)":
 
   test "llmComplete without a model uses the agent's default":
     let script = Script(items: @[textResp("hola")])
-    let table = hostFns(newHostScope(scriptedClient(script),
-      ToolRegistry(), "agent-model"))
+    let scope = newHostScope(scriptedClient(script),
+      ToolRegistry(), "agent-model")
+    installHostScope(scope)
+    let table = hostFns(scope)
     beginHostCall(14, %*{"message": "hi"}, @["llm"])
     let env = answerOf(table.stringFree, table.llmComplete(14,
       """{"messages": []}""".cstring))
@@ -161,7 +167,9 @@ suite "plugin host functions (step 3)":
 
   test "needs narrows the table to nulls and refuses an undeclared call":
     let script = Script(items: @[textResp("x")])
-    let table = hostFns(newHostScope(scriptedClient(script), ToolRegistry()))
+    let scope = newHostScope(scriptedClient(script), ToolRegistry())
+    installHostScope(scope)
+    let table = hostFns(scope)
     let narrowed = hostFnsFor(table, @["llm"])
     assert not narrowed.llmComplete.isNil
     assert narrowed.toolCall.isNil      # not asked for -> not enabled
@@ -186,7 +194,9 @@ suite "plugin host functions (step 3)":
     var tools = ToolRegistry()
     tools.register(echoTool("echo"))
     tools.register(boomTool())
-    let table = hostFns(newHostScope(scriptedClient(Script()), tools))
+    let scope = newHostScope(scriptedClient(Script()), tools)
+    installHostScope(scope)
+    let table = hostFns(scope)
     beginHostCall(13, newJObject(), @["tool"])
     let ok = answerOf(table.stringFree, table.toolCall(13, "echo".cstring,
       """{"text": "hi"}""".cstring))
@@ -205,7 +215,9 @@ suite "plugin host functions (step 3)":
     endHostCall(13)
 
   test "stateKeys reads the live input per handle and hides `_` keys":
-    let table = hostFns(newHostScope(scriptedClient(Script()), ToolRegistry()))
+    let scope = newHostScope(scriptedClient(Script()), ToolRegistry())
+    installHostScope(scope)
+    let table = hostFns(scope)
     beginHostCall(21, %*{"message": "hola", "_notify": "host-private"},
                   @[])
     let value = envelopeValue(answerOf(table.stringFree, table.stateKeys(21,
@@ -224,7 +236,9 @@ suite "plugin host functions (step 3)":
     endHostCall(22)
 
   test "fetch answers envelopes, never raising":
-    let table = hostFns(newHostScope(scriptedClient(Script()), ToolRegistry()))
+    let scope = newHostScope(scriptedClient(Script()), ToolRegistry())
+    installHostScope(scope)
+    let table = hostFns(scope)
     beginHostCall(31, newJObject(), @["fetch"])
     assert "url" in errorOf(answerOf(table.stringFree,
       table.fetch(31, """{"method": "GET"}""".cstring)))
@@ -243,7 +257,9 @@ suite "plugin host functions (step 3)":
     endHostCall(32)
 
   test "log and stringFree are plumbing: nil-safe, never raise":
-    let table = hostFns(newHostScope(scriptedClient(Script()), ToolRegistry()))
+    let scope = newHostScope(scriptedClient(Script()), ToolRegistry())
+    installHostScope(scope)
+    let table = hostFns(scope)
     table.log(41, 2, "hello from a plugin".cstring)
     table.log(41, 2, nil)
     table.stringFree(nil)

@@ -391,8 +391,14 @@ proc serveWhatsappRequest*(req: WhatsappRequest, verifyToken, appSecret,
     let send: SendFn =
       proc(text: string) {.closure.} =
         try:
-          discard sendWhatsappText(http, token, phoneNumberId, msg.sender,
-            text)
+          # OCR PARITY: a non-2xx status is a delivery failure, not
+          # a quiet `false` — log it below and raise it into the
+          # runner accounting, exactly like a transport failure, or
+          # the dashboard reads healthy while replies never land.
+          if not sendWhatsappText(http, token, phoneNumberId, msg.sender,
+              text):
+            raise newException(IOError,
+              "whatsapp send rejected (non-2xx Graph API status)")
         except CatchableError as exc:
           # Python's `_send_message` prints this line and moves on; the
           # port prints it AND lets the failure reach the runner

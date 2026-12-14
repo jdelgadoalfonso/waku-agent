@@ -7,9 +7,11 @@
 ## it by construction — it contains no tool that holds a db or a
 ## store, only tools whose effects, if any, are reads:
 ##
-## - `search_web` and `fetch_url`, unconditionally (fetch_url is
-##   experimental-gated in the full registry; a worker's subset is
-##   already the narrower surface, so the gate is not repeated);
+## - `search_web`, unconditionally; `fetch_url` only when the
+##   supplied `settings` has `experimental` set — the same gate the
+##   full registry applies (OCR GATE: a worker subset being narrower
+##   never justified registering an ungated network read, least of
+##   all on turns steered by untrusted content);
 ## - `gmail_search` and `gmail_read`, only when the caller says
 ##   Gmail is enabled (`settings.gmail` at every live call site).
 ##   They read `home/gmail-token.json`, and an access-token refresh
@@ -123,12 +125,15 @@ proc buildWorkerTools*(home: string, gmailEnabled: bool,
   ## spawn (`engramSearchTools`, scrubbed env), or pass an
   ## explicit `@[]` where no connection exists.
   result.register(makeSearchTool(searchFetch))
-  result.register(makeFetchTool(searchFetch))
+  if settings.experimental:
+    result.register(makeFetchTool(searchFetch))
   if gmailEnabled:
     for t in makeGmailTools(home, gmailFetch, false, gmailNow):
-      # The read pair only: gmail_send (draft or send) is a write
-      # tool and stays out whatever the send switch says.
-      if t.name != "gmail_send":
+      # The read pair only, by allowlist (the S19 pattern below):
+      # gmail_send is a write tool and stays out whatever the send
+      # switch says — and so would any future write tool the factory
+      # grew under a new name.
+      if t.name in ["gmail_search", "gmail_read"]:
         result.register(t)
   if ghEnabled:
     result.register(makeGithubTool(ghRun, ghRepo))

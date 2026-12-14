@@ -147,13 +147,41 @@ proc sendTelegramText*(http: TelegramHttpFn, token: string, chatId: int64,
     $buildSendBody(chatId, text)))
   resp.jget("ok").getBool(false)
 
+proc rawMaxUpdateId*(body: string): int64 =
+  ## The highest `update_id` in a raw `getUpdates` envelope, FILTERED
+  ## OR NOT (OCR PARITY). `parseUpdates` drops commands, non-text and
+  ## malformed entries before the offset is derived, so a batch ending
+  ## in a sticker/photo/`/start` never acknowledged its tail — Telegram
+  ## redelivered it immediately, busy-spinning the poll loop. -1 when
+  ## the envelope carries no readable id at all.
+  result = -1
+  var doc: JsonNode
+  try:
+    doc = parseJson(body)
+  except JsonParsingError:
+    return -1
+  if doc.jget("result").kind != JArray:
+    return -1
+  for entry in doc["result"]:
+    let id = entry.jget("update_id")
+    if id.kind == JInt and id.getBiggestInt() > result:
+      result = id.getBiggestInt()
+
+proc fetchTelegramUpdatesWithMax*(http: TelegramHttpFn, token: string,
+    offset: int64, timeoutSecs = 30): tuple[updates: seq[TelegramUpdate],
+    rawMax: int64] =
+  ## One `getUpdates` long-poll plus the envelope's raw maximum id:
+  ## the filtered seq for handling, the raw max for acknowledgement.
+  let body = http(apiUrl(token, "getUpdates") & "?offset=" & $offset &
+    "&timeout=" & $timeoutSecs, "")
+  (parseUpdates(body), rawMaxUpdateId(body))
+
 proc fetchTelegramUpdates*(http: TelegramHttpFn, token: string,
     offset: int64, timeoutSecs = 30): seq[TelegramUpdate] =
   ## One `getUpdates` long-poll: entries at/after `offset`, waiting up to
   ## `timeoutSecs` server-side (your laptop calls Telegram — no public
   ## URL, no webhook, which is why this gateway needs no inbound port).
-  http(apiUrl(token, "getUpdates") & "?offset=" & $offset & "&timeout=" &
-    $timeoutSecs, "").parseUpdates()
+  fetchTelegramUpdatesWithMax(http, token, offset, timeoutSecs).updates
 
 proc nextTelegramOffset*(updates: seq[TelegramUpdate],
     current: int64): int64 =
@@ -280,8 +308,10 @@ proc telegramPoll*(live: TelegramLive, http: TelegramHttpFn,
   defer:
     live.polling = false
   var updates: seq[TelegramUpdate]
+  var rawMax: int64 = -1
   try:
-    updates = fetchTelegramUpdates(http, token, live.offset, timeoutSecs)
+    (updates, rawMax) = fetchTelegramUpdatesWithMax(http, token,
+      live.offset, timeoutSecs)
   except CatchableError as exc:
     let detail = safeException($exc.name, exc.msg, env)
     case telegramFault(exc.msg)
@@ -323,7 +353,11 @@ proc telegramPoll*(live: TelegramLive, http: TelegramHttpFn,
       inc result
     of taSkip:
       discard
+  # Acknowledge the whole envelope, filtered entries included (OCR
+  # PARITY): the offset is past the highest raw id, never rewind.
   live.offset = nextTelegramOffset(updates, live.offset)
+  if rawMax >= live.offset:
+    live.offset = rawMax + 1
   if live.stop:
     # a stop that arrived while this poll was in flight: the turns of
     # THIS poll still ran (Python lets an in-flight handler finish), the

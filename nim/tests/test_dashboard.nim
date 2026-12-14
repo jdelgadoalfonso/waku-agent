@@ -3752,6 +3752,7 @@ suite "cold dashboard plugin registration":
     let dummy = LlmClient(create: proc(req: JsonNode): JsonNode =
       newJObject())
     let scope = newHostScope(dummy, reg, "sentinel-model")
+    installHostScope(scope)
     let table = hostFns(scope)
     beginHostCall(4242, %*{"message": "hola"}, @["tool"])
     var settings = defaultSettings()

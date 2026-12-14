@@ -55,7 +55,9 @@ suite "T3 hostfns tool instrumentation":
     let notify: Observer = proc(kind: string, ev: JsonNode) {.closure.} =
       kinds.add(kind)
       events.add(ev)
-    let table = hostFns(newHostScope(deadClient(), stubRegistry(), "m"))
+    let scope = newHostScope(deadClient(), stubRegistry(), "m")
+    installHostScope(scope)
+    let table = hostFns(scope)
     let handle = nextHostHandle()
     beginHostCall(handle, %*{"message": "x"}, @["tool", "fetch"], notify)
     let ans = callTool(table, handle, "search_web", """{"query":"nim"}""")
@@ -80,7 +82,9 @@ suite "T3 hostfns tool instrumentation":
     let notify: Observer = proc(kind: string, ev: JsonNode) {.closure.} =
       if kind == "tool":
         events.add(ev)
-    let table = hostFns(newHostScope(deadClient(), stubRegistry(), "m"))
+    let scope = newHostScope(deadClient(), stubRegistry(), "m")
+    installHostScope(scope)
+    let table = hostFns(scope)
     let handle = nextHostHandle()
     beginHostCall(handle, %*{"message": "x"}, @["tool"], notify)
     let boom = callTool(table, handle, "boom_tool", """{}""")
@@ -109,7 +113,9 @@ suite "T3 hostfns tool instrumentation":
     let notify: Observer = proc(kind: string, ev: JsonNode) {.closure.} =
       if kind == "tool":
         events.add(ev)
-    let table = hostFns(newHostScope(deadClient(), stubRegistry(), "m"))
+    let scope = newHostScope(deadClient(), stubRegistry(), "m")
+    installHostScope(scope)
+    let table = hostFns(scope)
     let handle = nextHostHandle()
     beginHostCall(handle, %*{"message": "x"}, @["tool"], notify)
     let ans = callTool(table, handle, "big_tool", """{}""")
@@ -127,7 +133,9 @@ suite "T3 hostfns tool instrumentation":
     var events: seq[JsonNode] = @[]
     let notify: Observer = proc(kind: string, ev: JsonNode) {.closure.} =
       events.add(ev)
-    let table = hostFns(newHostScope(deadClient(), stubRegistry(), "m"))
+    let scope = newHostScope(deadClient(), stubRegistry(), "m")
+    installHostScope(scope)
+    let table = hostFns(scope)
     let handle = nextHostHandle()
     beginHostCall(handle, %*{"message": "x"}, @["llm"], notify)
     let ans = callTool(table, handle, "search_web", """{}""")
@@ -141,7 +149,9 @@ suite "T3 hostfns tool instrumentation":
     let notify: Observer = proc(kind: string, ev: JsonNode) {.closure.} =
       if kind == "tool":
         events.add(ev)
-    let table = hostFns(newHostScope(deadClient(), stubRegistry(), "m"))
+    let scope = newHostScope(deadClient(), stubRegistry(), "m")
+    installHostScope(scope)
+    let table = hostFns(scope)
     let handle = nextHostHandle()
     beginHostCall(handle, %*{"message": "x"}, @["fetch"], notify)
     # Loopback port 1 refuses instantly and offline: the transport
@@ -220,7 +230,9 @@ suite "B4 hostfns fetch excerpt":
     let notify: Observer = proc(kind: string, ev: JsonNode) {.closure.} =
       if kind == "tool":
         events.add(ev)
-    let table = hostFns(newHostScope(deadClient(), stubRegistry(), "m"))
+    let scope = newHostScope(deadClient(), stubRegistry(), "m")
+    installHostScope(scope)
+    let table = hostFns(scope)
     let handle = nextHostHandle()
     beginHostCall(handle, %*{"message": "x"}, @["fetch"], notify)
     let ans = callFetch(table, handle,

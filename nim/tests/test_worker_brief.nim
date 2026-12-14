@@ -229,9 +229,11 @@ suite "T3 brief live subset":
     assert ev["ok"].getBool() == true
     assert not ev.hasKey("args")
     assert "StubTitle" in ev["output"].getStr()
-    # The bound subset, sourced from this app's settings (gmail off).
+    # The bound subset, sourced from this app's settings (gmail off;
+    # fetch_url off too — OCR slice 10 gates it on experimental,
+    # which this settings snapshot does not set).
     assert w.tools.hasTool("search_web")
-    assert w.tools.hasTool("fetch_url")
+    assert not w.tools.hasTool("fetch_url")
     assert not w.tools.hasTool("gmail_search")
     assert not w.tools.hasTool("create_event")
     removeDir(home)

@@ -292,11 +292,12 @@ proc search*(c: Mem0Client, query: string, topK = -1): Mem0Result =
         "top_k": (if topK > 0: topK else: c.topK)}
   trySend(c, "POST", "/v3/memories/search/", $payload)
 
-proc getAllRows*(c: Mem0Client, limit = 200): Mem0Result =
+proc getAllRows*(c: Mem0Client, limit = 200, page = 1): Mem0Result =
   ## `POST /v3/memories/` — POST, not GET, in v3, and paginated. The page
-  ## size carries the caller's limit so one round trip is one answer.
+  ## size carries the caller's limit so one round trip is one answer;
+  ## `page` walks further pages for the read-back below.
   let payload = %*{"filters": %*{"user_id": c.userId},
-        "page": 1, "page_size": limit}
+        "page": page, "page_size": limit}
   trySend(c, "POST", "/v3/memories/", $payload)
 
 proc update*(c: Mem0Client, id: string, text: string): Mem0Result =
@@ -432,15 +433,37 @@ proc mem0FactStore*(c: Mem0Client): FactStore =
     var useSubject = subject
     if useSubject.len == 0:
       # Read the subject back rather than dropping it: that is the whole
-      # reason the contract's `update` is one method and not two.
-      let known = c.getAllRows(500)
-      if not known.ok:
-        return false
-      for row in rows(known.body):
-        let fact = factOf(row)
-        if fact.id == id:
-          useSubject = fact.subject
+      # reason the contract's `update` is one method and not two. The
+      # read-back PAGINATES (OCR EXTSTORE): page one alone missed any
+      # fact past it, and the fall-through then PUT `: content`,
+      # permanently erasing the subject. An explicit found flag keeps
+      # "found, subject legitimately empty" apart from "not found" —
+      # the latter refuses without issuing the PUT. The walk stops on
+      # an empty page, on a page repeating the previous page's first
+      # id (a server ignoring `page`), or at a hard page bound.
+      var found = false
+      var prevFirstId = ""
+      for page in 1 .. 100:
+        let known = c.getAllRows(100, page)
+        if not known.ok:
+          return false
+        let pageRows = rows(known.body)
+        if pageRows.len == 0:
           break
+        let firstId = rowId(pageRows[0])
+        if page > 1 and firstId.len > 0 and firstId == prevFirstId:
+          break
+        prevFirstId = firstId
+        for row in pageRows:
+          let fact = factOf(row)
+          if fact.id == id:
+            useSubject = fact.subject
+            found = true
+            break
+        if found:
+          break
+      if not found:
+        return false
     c.update(id, packFact(useSubject, content)).ok
 
   result.delete = proc(id: FactId): bool =

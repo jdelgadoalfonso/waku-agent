@@ -15,9 +15,11 @@
 ## - Routes validated against manifest nodes; END allowed.
 ## - Graph must be a DAG reachable from the first node.
 ## - Data flow: every {{key}} in a prompt is a declared inKey, and every
-##   inKey is written by an earlier node or is input state (S9). Structure
-##   alone is not enough — a mistyped key must fail here, not interpolate
-##   an empty string at runtime.
+##   inKey is written on EVERY path from the first node or is input state
+##   (S9, must-write — a key only one converging branch writes is not
+##   guaranteed to exist when the join runs). Structure alone is not
+##   enough — a mistyped key must fail here, not interpolate an empty
+##   string at runtime.
 ## - Answerability: the run must produce `reply`, the key
 ##   `pluginRunHeadless` answers with (S18). A graph that can never answer
 ##   would compile, install and then fall back to text on every turn; it is
@@ -61,7 +63,9 @@ const
     "github_read", "gitlab_read", "browse_navigate"]
   ## S9+S16+S19: the read-only worker subset catalog — exactly the
   ## tool names `buildWorkerTools` (`workertools.nim`) can bind in
-  ## a worker scope: web search/fetch, `self_inventory` and
+  ## a worker scope: web search always, `fetch_url` only when the
+  ## settings snapshot sets `experimental` (OCR slice 10 — the same
+  ## gate the full registry applies), `self_inventory` and
   ## `list_events` always (S20, the ICS home variant),
   ## the gmail read pair when Gmail is enabled, and S19's
   ## `engram_mem_search` when a filtered search connection is
@@ -310,33 +314,67 @@ proc argPlaceholders(node: JsonNode): seq[string] =
           result.add(key)
 
 proc checkDataFlow(nodes: seq[SkillNode]) =
-  ## S9: keys must actually flow. Every declared inKey needs a writer —
-  ## an earlier node under the same edge model as checkDag, or input
-  ## state — and every prompt placeholder must be declared. Reading a key
-  ## from a sibling branch is rejected: that branch may never run, so the
-  ## value is not guaranteed to exist when this node runs.
+  ## S9: keys must actually flow. Every declared inKey needs a writer
+  ## that runs on EVERY path from the first node to this one (must-
+  ## write), or input state — and every prompt placeholder must be
+  ## declared. Reading a key from a sibling branch is rejected: that
+  ## branch may never run, so the value is not guaranteed to exist
+  ## when this node runs. The old may-write union (a producer
+  ## upstream on ANY path) accepted exactly that at a join; the
+  ## intersection over predecessors is the fix.
   let adj = buildAdjacency(nodes)
 
-  # `earlier[name]` = keys a strictly upstream node writes (non-empty outKey).
-  var earlier: Table[string, seq[string]]
+  var preds: Table[string, seq[string]]
+  var byName: Table[string, SkillNode]
   for n in nodes:
-    earlier[n.name] = @[]
-  for producer in nodes:
-    if producer.outKey.len == 0:
-      continue
-    var seen: Table[string, bool]
-    var stack: seq[string] = @[]
-    for dst in adj[producer.name]:
-      stack.add(dst)
-    while stack.len > 0:
-      let cur = stack.pop()
-      if cur in seen:
-        continue
-      seen[cur] = true
-      if producer.outKey notin earlier[cur]:
-        earlier[cur].add(producer.outKey)
-      for dst in adj[cur]:
-        stack.add(dst)
+    preds[n.name] = @[]
+    byName[n.name] = n
+  for n in nodes:
+    for dst in adj[n.name]:
+      preds[dst].add(n.name)
+
+  # Topological order (sources first) via post-order DFS reversed.
+  # checkDag runs before this and rejects cycles/unreachable nodes,
+  # so every node is visited from the first.
+  var order: seq[string] = @[]
+  var mark: Table[string, int]
+  proc visit(name: string) =
+    if mark.getOrDefault(name, 0) != 0:
+      return
+    mark[name] = 1
+    for dst in adj[name]:
+      visit(dst)
+    mark[name] = 2
+    order.add(name)
+  visit(nodes[0].name)
+  for i in 0 ..< order.len div 2:
+    swap(order[i], order[order.high - i])
+
+  # `available[name]` = keys a strictly upstream node writes on every
+  # path to `name`; `written[name]` adds the node's own outKey.
+  var available: Table[string, seq[string]]
+  var written: Table[string, seq[string]]
+  for name in order:
+    var avail: seq[string]
+    if name == nodes[0].name:
+      avail = inputStateKeys
+    else:
+      var firstPred = true
+      for p in preds[name]:
+        if firstPred:
+          avail = written[p]
+          firstPred = false
+        else:
+          var both: seq[string] = @[]
+          for k in avail:
+            if k in written[p] and k notin both:
+              both.add(k)
+          avail = both
+    available[name] = avail
+    written[name] = avail
+    let outKey = byName[name].outKey
+    if outKey.len > 0 and outKey notin written[name]:
+      written[name].add(outKey)
 
   for n in nodes:
     if n.kind == "llm":
@@ -352,11 +390,12 @@ proc checkDataFlow(nodes: seq[SkillNode]) =
             "skill graph node '" & n.name & "': args placeholder '{{" &
             key & "}}' is not one of its inKeys")
     for key in n.inKeys:
-      if key in inputStateKeys or key in earlier[n.name]:
+      if key in available[n.name]:
         continue
       raise newException(SkillGraphError,
         "skill graph node '" & n.name & "': inKey '" & key &
-        "' is neither produced by an earlier node nor an input state key")
+        "' is neither produced by an earlier node on every path nor " &
+        "an input state key")
 
 proc checkCanAnswer(nodes: seq[SkillNode]) =
   ## S18: the run must have a way to answer. `pluginRunHeadless` answers

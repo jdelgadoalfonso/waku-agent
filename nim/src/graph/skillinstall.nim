@@ -12,9 +12,15 @@
 ## copy itself goes through a sibling temporary that is renamed into place
 ## — so even a reader that takes no lock sees a whole file. The lock is a
 ## lock FILE, not an in-process mutex: two turns can be two processes.
+## The lock carries a per-acquire owner token (OCR INST): a stale
+## takeover re-verifies the token it judged stale immediately before
+## unlinking, and release removes the file only on a token match, so
+## a taken-over holder can never delete its successor's live lock.
 
 import std/json
 import std/os
+import std/strutils
+import std/sysrand
 import std/times
 
 when defined(posix):
@@ -50,14 +56,23 @@ proc installLockPath(pluginsDir, name: string): string =
   ## `<plugins>/<name>.lock`, beside the target it guards.
   pluginsDir / (name & ".lock")
 
-proc createLockFile(path: string): bool =
-  ## Exclusively create the lock: true only for the creator, so two
-  ## installers can never both believe they own it. `open` with
-  ## O_CREAT|O_EXCL is the atomic primitive; mkdir is its portable twin.
+proc newLockToken(): string =
+  ## One acquire's owner token: OS-random hex, written into the lock
+  ## file by its creator and checked on every delete after that.
+  for b in urandom(16):
+    result.add(toHex(int(b), 2).toLowerAscii())
+
+proc createLockFile(path, token: string): bool =
+  ## Exclusively create the lock carrying `token`: true only for the
+  ## creator, so two installers can never both believe they own it.
+  ## `open` with O_CREAT|O_EXCL is the atomic primitive; mkdir is its
+  ## portable twin.
   when defined(posix):
     while true:
       let fd = posix.open(path.cstring, O_CREAT or O_EXCL or O_WRONLY, 0o644)
       if fd >= 0:
+        if token.len > 0:
+          discard posix.write(fd, cast[pointer](token.cstring), token.len)
         discard posix.close(fd)
         return true
       if osLastError() == OSErrorCode(EINTR):
@@ -65,10 +80,30 @@ proc createLockFile(path: string): bool =
       return false
   else:
     result = createDir(path)
+    if result:
+      try:
+        writeFile(path / "owner", token)
+      except IOError, OSError:
+        discard
 
-proc dropLockFile(path: string) =
-  ## Release the lock. A missing lock is not an error: the stale escape
-  ## may have taken ours over already.
+proc readLockToken(path: string): string =
+  ## The token currently recorded in the lock, "" when unreadable. A
+  ## lock in its create-to-write window reads "", which can never be
+  ## stale (age ~0) and matches no releaser's token.
+  try:
+    when defined(posix):
+      result = readFile(path).strip()
+    else:
+      result = readFile(path / "owner").strip()
+  except IOError, OSError:
+    result = ""
+
+proc dropLockFile*(path, token: string) =
+  ## Release the lock ONLY when it still carries `token`: a holder
+  ## whose lock was stale-taken-over must not delete its successor's.
+  ## A missing lock is not an error.
+  if token.len == 0 or readLockToken(path) != token:
+    return
   try:
     when defined(posix):
       removeFile(path)
@@ -81,36 +116,53 @@ proc lockAgeMs(path: string): int64 =
   ## How long ago the lock was created, in milliseconds.
   (getTime() - getLastModificationTime(path)).inMilliseconds
 
-proc isStaleLock(path: string, staleMs: int): bool =
-  ## True when a lock exists and is older than the bound, so its owner is
-  ## gone. A lock that disappears mid-check is not stale: the next create
-  ## attempt simply wins it.
+proc takeStaleLock(path: string, staleMs: int): bool =
+  ## Remove a lock older than the bound — but only the exact lock
+  ## judged stale: the token is read, the age checked, and the token
+  ## re-read immediately before the unlink, so a successor created
+  ## in between (different token) is never deleted by mistake. A
+  ## lock that disappears mid-check is simply gone for the next try.
   if not (fileExists(path) or dirExists(path)):
     return false
+  let seen = readLockToken(path)
   try:
-    result = lockAgeMs(path) > staleMs
+    if lockAgeMs(path) <= staleMs:
+      return false
   except OSError:
-    result = false
+    return false
+  if readLockToken(path) != seen:
+    return false
+  try:
+    when defined(posix):
+      removeFile(path)
+    else:
+      removeDir(path)
+  except OSError:
+    return false
+  result = not (fileExists(path) or dirExists(path))
 
-proc acquireInstallLock(pluginsDir, name: string,
-                        lockWaitMs, lockStaleMs: int):
-    tuple[ok: bool, path: string, error: string] =
+proc acquireInstallLock*(pluginsDir, name: string,
+                         lockWaitMs, lockStaleMs: int):
+    tuple[ok: bool, path: string, token: string, error: string] =
   ## Poll for the lock until `lockWaitMs` runs out. A lock older than
-  ## `lockStaleMs` is abandoned, so it is removed and the wait continues
-  ## instead of deadlocking every later install behind a crashed process.
-  result = (ok: false, path: installLockPath(pluginsDir, name), error: "")
-  let deadline = getTime() + initDuration(milliseconds = lockWaitMs)
+  ## `lockStaleMs` is abandoned, so it is taken over (token-verified)
+  ## and the wait continues instead of deadlocking every later
+  ## install behind a crashed process. The wait is counted in polls,
+  ## not wall-clock deadlines, so a clock jump cannot expire it.
+  result = (ok: false, path: installLockPath(pluginsDir, name),
+    token: newLockToken(), error: "")
+  var waitsLeft = max(0, lockWaitMs div installLockPollMs)
   while true:
-    if createLockFile(result.path):
+    if createLockFile(result.path, result.token):
       result.ok = true
       return
-    if isStaleLock(result.path, lockStaleMs):
-      dropLockFile(result.path)
+    if takeStaleLock(result.path, lockStaleMs):
       continue
-    if getTime() >= deadline:
+    if waitsLeft <= 0:
       result.error = "cannot install skill plugin: another process holds " &
         result.path & " (gave up after " & $lockWaitMs & "ms)"
       return
+    dec waitsLeft
     sleep(installLockPollMs)
 
 proc targetFromSkillCache*(target, home, name: string): bool =
@@ -137,18 +189,45 @@ proc targetFromSkillCache*(target, home, name: string): bool =
   except OSError:
     false
 
+proc contentHashHex(bytes: string): string =
+  ## FNV-1a 64 of the installed bytes, hex. Provenance binding, not a
+  ## security boundary (anyone who can write the marker can recompute
+  ## it): what it proves is that the bytes AT the target are the bytes
+  ## our install published, which a leftover or empty marker cannot.
+  const offsetBasis = 0xcbf29ce484222325'u64
+  const prime = 0x100000001b3'u64
+  var h = offsetBasis
+  for c in bytes:
+    h = h xor uint64(uint8(c))
+    h = h * prime
+  result = h.toHex(16)
+
 proc installMarkerPath*(pluginsDir, name: string): string =
   ## `<plugins>/<name>.so.skill`: written by our installs under the lock,
   ## so provenance survives pruneSkillCache evictions (the HIGH OCR finding:
   ## the cache entry proving an install was ours is exactly what S24 evicts).
+  ## Its content is the hash of the installed `.so` bytes (OCR INST):
+  ## existence alone proved nothing once a marker outlived the library
+  ## it was written for.
   pluginsDir / (name & ".so.skill")
 
 proc installedBySkill*(target, home, pluginsDir, name: string): bool =
   ## True when the installed `<name>.so` came from a skill install: the
-  ## marker beside the target says so, or — for installs predating markers —
-  ## the target matches a cached build. A hand-written plugin matches neither.
-  if fileExists(installMarkerPath(pluginsDir, name)):
-    return true
+  ## marker beside the target hashes to exactly the target's current
+  ## bytes, or — for installs predating markers (their markers hold a
+  ## manifest hash, which cannot match content) — the target matches
+  ## a cached build. A hand-written plugin matches neither, even with
+  ## a leftover marker beside it. A marker mismatch falls through to
+  ## the cache check rather than trusting the marker: the safe side
+  ## for a legit legacy install whose cache entry survives, and a
+  ## refusal (safe) when it does not.
+  let marker = installMarkerPath(pluginsDir, name)
+  if fileExists(marker):
+    try:
+      if readFile(marker).strip() == contentHashHex(readFile(target)):
+        return true
+    except IOError, OSError:
+      discard
   targetFromSkillCache(target, home, name)
 
 proc holdsSameContent(target, source: string): bool =
@@ -176,6 +255,7 @@ proc installCompiledSkill*(manifest: JsonNode, home, workDir: string,
   let target = pluginsDir / (graph.name & ".so")
   var locked = false
   var lockPath = ""
+  var lockToken = ""
   try:
     createDir(pluginsDir)
     # A hit that is already installed is not a write: no lock, no copy.
@@ -195,6 +275,7 @@ proc installCompiledSkill*(manifest: JsonNode, home, workDir: string,
     let lock = acquireInstallLock(pluginsDir, graph.name,
       installLockWaitMs, installLockStaleMs)
     lockPath = lock.path
+    lockToken = lock.token
     if not lock.ok:
       return SkillInstallResult(error: lock.error)
     locked = true
@@ -213,14 +294,16 @@ proc installCompiledSkill*(manifest: JsonNode, home, workDir: string,
         " (manual plugin with the same name)")
     let replaced = fileExists(target)
     publishArtifact(compiled.soPath, target)
-    # Record provenance beside the target, under the same lock: the marker
-    # is what future upgrades check first, so pruning the cache entry can
-    # never turn a self-upgrade into a refusal. Best-effort: the copy above
-    # already succeeded, so a marker failure degrades to the cache fallback
-    # instead of failing the install.
+    # Record provenance beside the target, under the same lock: the
+    # marker hashes the bytes just published, so a future upgrade
+    # checks the target against its own marker and pruning the cache
+    # entry can never turn a self-upgrade into a refusal — while a
+    # library the user later replaces by hand no longer matches it.
+    # Best-effort: the copy above already succeeded, so a marker
+    # failure degrades to the cache fallback instead of failing.
     try:
       writeFile(installMarkerPath(pluginsDir, graph.name),
-        skillCacheHash(manifest))
+        contentHashHex(readFile(target)))
     except IOError, OSError:
       discard
     return SkillInstallResult(ok: true, soPath: target,
@@ -230,4 +313,4 @@ proc installCompiledSkill*(manifest: JsonNode, home, workDir: string,
       error: "cannot install skill plugin: " & getCurrentExceptionMsg())
   finally:
     if locked:
-      dropLockFile(lockPath)
+      dropLockFile(lockPath, lockToken)

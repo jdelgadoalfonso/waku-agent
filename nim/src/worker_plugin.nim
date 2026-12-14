@@ -132,7 +132,7 @@ proc runPluginWorker*(agent: string, task: JsonNode,
   result.add(makeChildLine("done", traceId, turnId, agent, 0,
     %*{"reply": reply, "draft_path": draft}))
 
-proc pluginRunHeadless*(home, pluginName, message, model,
+proc pluginRunHeadlessInner(home, pluginName, message, model,
     memoryText: string, client: LlmClient,
     gmailEnabled: bool = false,
     searchFetch: SearchFetchFn = liveSearchFetch,
@@ -255,6 +255,41 @@ proc pluginRunHeadless*(home, pluginName, message, model,
     result["tool_events"] = %toolEvents
   if logs.len > 0:
     result["logs"] = %logs
+
+proc pluginRunHeadless*(home, pluginName, message, model,
+    memoryText: string, client: LlmClient,
+    gmailEnabled: bool = false,
+    searchFetch: SearchFetchFn = liveSearchFetch,
+    gmailFetch: GmailHttpFn = liveGmailFetch,
+    gmailNow: GmailClockFn = liveGmailNow,
+    settings: Settings = Settings(),
+    mcpTools: seq[Tool] = @[],
+    bundled: seq[string] = bundledSkillDirs(),
+    googleFetch: GoogleHttpFn = liveGoogleFetch,
+    googleNow: GoogleClockFn = nil,
+    ghEnabled: bool = false,
+    ghRun: GhRunner = liveGhRun,
+    ghRepo: string = "",
+    gitlabGet: GitlabGetFn = liveGitlabGet,
+    browseFetch: BrowseFetchFn = liveBrowseFetch): JsonNode =
+  ## `pluginRunHeadlessInner`, wrapped in a scope save/restore (OCR
+  ## GLOBALSCOPE): the inner run installs its worker scope as the
+  ## process-global one, so the incumbent scope — the full-registry
+  ## scope startup installed for in-process turns — is saved here
+  ## and restored in a `finally` covering every exit, load failure
+  ## and ineligibility included. Without it, the first in-process
+  ## skill turn permanently redirected every later plugin call to
+  ## this run's read-only worker subset. In the one-run worker
+  ## subprocess the incumbent is nil and the restore is a no-op in
+  ## effect.
+  let incumbent = activeHostScope()
+  try:
+    result = pluginRunHeadlessInner(home, pluginName, message, model,
+      memoryText, client, gmailEnabled, searchFetch, gmailFetch,
+      gmailNow, settings, mcpTools, bundled, googleFetch, googleNow,
+      ghEnabled, ghRun, ghRepo, gitlabGet, browseFetch)
+  finally:
+    installHostScope(incumbent)
 
 proc pluginTaskRunner*(home, pluginName, taskLine, model,
     memoryText: string, client: LlmClient,

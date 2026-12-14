@@ -153,13 +153,33 @@ proc taskContextCurated*(task: JsonNode): JsonNode =
   if c.kind == JObject: c else: %*{}
 
 proc taskCapabilities*(task: JsonNode): JsonNode =
+  ## The parcel's capability block, rebuilt deny-by-default (OCR
+  ## GATE): a missing or mistyped block reads as no capabilities at
+  ## all, and each list keeps only its string entries — a malformed
+  ## `{can_read: "...", can_write: 123}` can never widen what a
+  ## graph-builder turn may do by passing through verbatim. A
+  ## well-formed block survives unchanged.
+  result = %*{"can_read": [], "can_write": []}
   let c = task.jget("capabilities")
-  if c.kind == JObject: c
-  else: %*{"can_read": [], "can_write": []}
+  if c.kind != JObject:
+    return
+  for key in ["can_read", "can_write"]:
+    let entries = c.jget(key)
+    if entries.kind != JArray:
+      continue
+    var kept = newJArray()
+    for entry in entries:
+      if entry.kind == JString:
+        kept.add(entry)
+    result[key] = kept
 
 proc taskNoCompile*(task: JsonNode): bool =
+  ## Fail closed (OCR GATE): only an explicit JSON `false` permits
+  ## compilation. Missing, null or mistyped `no_compile` reads as
+  ## true — compiling stays behind the human gate unless the parcel
+  ## itself, in so many words, says otherwise.
   let n = task.jget("no_compile")
-  if n.kind == JBool: n.getBool() else: false
+  if n.kind == JBool: n.getBool() else: true
 
 proc makeGraphBuilderPayload*(reply: string, graphJson, validationReport,
     factsToKeep, toolIntents, traceEvents, usage, logs: JsonNode): JsonNode =

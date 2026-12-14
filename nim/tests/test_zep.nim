@@ -221,16 +221,21 @@ suite "failures answer, they never raise":
       assert call.path != "/graph", "ingested a correction for unknown id"
 
   test "delete tries the node, then the edge":
-    var calls = 0
+    # The node delete 404s once (an edge id); every other call lands.
+    # Keyed on the path, not a call counter: building the store now
+    # ensures the user first (OCR slice 10), which is a call too.
+    var nodeFailed = false
     let c = newZepClient("zep-test-key", "waku",
       send = proc(verb, path, body: string): ZepResult =
         seen.add((verb, path, body))
-        inc calls
-        if calls == 1:
+        if path == "/graph/node/e-9" and not nodeFailed:
+          nodeFailed = true
           return ZepResult(ok: false, status: 404, body: "{}", detail: "no")
         return ZepResult(ok: true, status: 200, body: "{}", detail: ""),
       nowMs = fastClock, sleepMs = fastSleep)
     seen = @[]
     assert zepFactStore(c).delete("e-9") == true
-    assert seen[0][1] == "/graph/node/e-9"
-    assert seen[1][1] == "/graph/edge/e-9"
+    # Building the store ensured the user first (OCR slice 10).
+    assert seen[0][1] == "/users"
+    assert seen[1][1] == "/graph/node/e-9"
+    assert seen[2][1] == "/graph/edge/e-9"

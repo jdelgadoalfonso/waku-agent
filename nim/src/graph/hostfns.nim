@@ -122,7 +122,8 @@ type
 
 var activeScope: HostScope
   ## The table's backing store. One per process, like the loaded libraries:
-  ## installed by `hostFns`/`installHostScope`, read by every host function.
+  ## installed explicitly (`installHostScope`/`newHostTable`), read by every
+  ## host function.
 
 var handles: uint64
   ## Monotonic handle source for graph runs (`nextHostHandle`). Never
@@ -534,13 +535,25 @@ proc newHostScope*(client: LlmClient, tools: ToolRegistry,
 proc installHostScope*(scope: HostScope) =
   ## Point the six functions at `scope`. The ABI gives them no argument to
   ## find it with, so the process holds one — which is also the number of
-  ## host tables a process can own (a library loads once).
+  ## host tables a process can own (a library loads once). Installing is
+  ## an explicit act by the seam that owns the run (startup, or a
+  ## save/restore around a headless run): building a table never does
+  ## it as a side effect (OCR GLOBALSCOPE), so a warm-up table cannot
+  ## silently redirect every already-loaded library.
   activeScope = scope
+
+proc activeHostScope*(): HostScope =
+  ## The currently installed scope, nil when none is. The save side of
+  ## a save/restore pair (`installHostScope` is the restore): a scoped
+  ## run reads the incumbent, installs its own, and puts this back in
+  ## a `finally` covering every exit.
+  activeScope
 
 proc hostFns*(scope: HostScope): HostFns =
   ## The base table: ABI version plus all six real functions. The contract's
   ## nulls are a narrowing of THIS (`hostFnsFor`), not a second table.
-  installHostScope(scope)
+  ## Building the table does NOT install `scope` (see installHostScope);
+  ## `newHostTable` is the startup seam that installs.
   HostFns(abiVersion: pluginAbiVersion,
           llmComplete: hostLlmComplete,
           toolCall: hostToolCall,
@@ -568,7 +581,9 @@ proc newHostTable*(client: LlmClient, tools: ToolRegistry,
   ## table is kept alive here as well as by its owner — ownership by the
   ## `Waku` is what makes it reachable, this list is what makes it safe.
   new(result)
-  result[] = hostFns(newHostScope(client, tools, defaultModel))
+  let scope = newHostScope(client, tools, defaultModel)
+  installHostScope(scope)
+  result[] = hostFns(scope)
   keptTables.add(result)
 
 proc hostFnsFor*(base: HostFns, needs: seq[string]): HostFns =

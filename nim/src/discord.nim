@@ -245,6 +245,21 @@ const
     ## MESSAGE CONTENT alone (1 shl 15): the one intent `discord.py`
     ## turns on (`intents.message_content = True`), and without it every
     ## message arrives with an empty body.
+  discordGuildIntent* = 1
+    ## GUILDS (1 shl 0): without it the gateway dispatches no guild
+    ## events at all — no READY-bearing guild state, no guild messages.
+  discordGuildMessageIntent* = 512
+    ## GUILD_MESSAGES (1 shl 9): MESSAGE_CREATE in guild channels.
+  discordDmIntent* = 4096
+    ## DIRECT_MESSAGES (1 shl 12): MESSAGE_CREATE in DMs.
+  discordDefaultIntents* = discordGuildIntent or discordGuildMessageIntent or
+    discordDmIntent or discordMessageContentIntent
+    ## The IDENTIFY set (OCR PARITY): GUILDS | GUILD_MESSAGES |
+    ## DIRECT_MESSAGES | MESSAGE_CONTENT — the bits `Intents.default()`
+    ## parity needs for the events this gateway acts on. IDENTIFY with
+    ## MESSAGE_CONTENT alone (the old default) asks for content of
+    ## events the gateway never dispatches. The payload is pinned
+    ## offline; live delivery stays a live-gateway question.
   discordTlsMissingLine* = "(discord) no TLS in this build: the gateway " &
     "is wss://" & discordGatewayHost & ". Nim ships its TLS separately " &
     "(the `ssl` package) and this port takes no new dependency, so the " &
@@ -444,7 +459,7 @@ const
   gatewayHeartbeatAck* = 11   ## op 11: our beat arrived
 
 proc discordIdentify*(token: string,
-    intents = discordMessageContentIntent): string =
+    intents = discordDefaultIntents): string =
   ## op 2, sent once the `HELLO` interval is known. The properties
   ## triple is the identity every Discord client declares (OS, browser,
   ## device); the token authorizes the session. `compress` is left out
@@ -554,7 +569,7 @@ proc newDiscordLive*(source = "discord", cap = 30): DiscordLive =
   DiscordLive(runner: newRunnerState(source), budget: newDiscordBudget(cap),
     seq: 0, botId: "", sessionId: "", heartbeatMs: 0, lastHeartbeat: 0.0,
     acked: false, ready: false, running: false,
-    stop: false, intents: discordMessageContentIntent)
+    stop: false, intents: discordDefaultIntents)
 
 proc discordHeartbeatDue*(live: DiscordLive, now: float): bool =
   ## Whether the interval `HELLO` handed over has elapsed since the last

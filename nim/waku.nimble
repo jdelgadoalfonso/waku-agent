@@ -72,8 +72,16 @@ requires "https://github.com/jdelgadoalfonso/mimalloc_nim.git#main"
 # and both phases do too, so the pins see the same tree they see when a
 # human types the command.
 import std/algorithm # `sort` below.
-import std/strutils # `join`, `parseInt` and `splitLines` below.
+import std/strutils # `join`, `parseInt`, `replace` and `splitLines` below.
 # Top level: a task body cannot import.
+
+proc shellQuote(s: string): string =
+  ## One POSIX single-quoted shell word (OCR BUILD): suite names and
+  ## temp paths reach `exec`/shell strings in the test task, and a
+  ## name carrying spaces or shell metacharacters must arrive as one
+  ## literal argument, never as syntax. Single quotes are escaped
+  ## the POSIX way (`'\''`).
+  "'" & s.replace("'", "'\\''") & "'"
 
 task test, "Compiles and runs every tests/test_*.nim suite (offline, no key)":
   var suites: seq[string] = @[]
@@ -83,6 +91,14 @@ task test, "Compiles and runs every tests/test_*.nim suite (offline, no key)":
   suites.sort()
   if suites.len == 0:
     quit("no suites in tests/ — name them tests/test_*.nim")
+
+  # Delete every suite's stale binary BEFORE phase 1 (OCR BUILD): a
+  # compile failure recorded nowhere must never let phase 2 execute
+  # last run's binary and report a false green.
+  for suite in suites:
+    let binPath = suite[0 ..< suite.len - 4]
+    if fileExists(binPath):
+      rmFile(binPath)
 
   # Phase 1: compile everything, in parallel batches, each compile's
   # output captured in its own temp file instead of interleaving on the
@@ -104,34 +120,54 @@ task test, "Compiles and runs every tests/test_*.nim suite (offline, no key)":
       discard
   echo "Phase 1: compiling ", suites.len, " suites in parallel (jobs=",
     jobs, ") ..."
-  let tmpDir = getEnv("TMPDIR", "/tmp")
-  let tmpBase = if tmpDir.endsWith("/"): tmpDir else: tmpDir & "/"
-  let failFile = tmpBase & "waku-test-failed.txt"
-  if fileExists(failFile):
-    rmFile(failFile)
+  # A private per-run temp dir (OCR BUILD): fixed names under the
+  # shared TMPDIR let concurrent runs — or another local user via a
+  # planted symlink — truncate/forge the failure record. `mktemp -d`
+  # creates a 0700 directory only this run can write.
+  let runDir = gorge("mktemp -d").strip()
+  if runDir.len == 0:
+    quit("mktemp -d failed: cannot create a private per-run test dir")
+  let failFile = runDir & "/failures.txt"
   var logs: seq[string] = @[]
   for i in 0 ..< suites.len:
-    logs.add(tmpBase & "waku-test-compile-" & $i & ".log")
+    logs.add(runDir & "/compile-" & $i & ".log")
   var idx = 0
   while idx < suites.len:
     let batchEnd = min(idx + jobs, suites.len)
     var cmd = ""
     for s in idx ..< batchEnd:
-      cmd &= "nim c --hints:off " & suites[s] & " >\"" & logs[s] &
-        "\" 2>&1 & p" & $(s - idx) & "=$!; "
+      cmd &= "nim c --hints:off " & shellQuote(suites[s]) & " >" &
+        shellQuote(logs[s]) & " 2>&1 & p" & $(s - idx) & "=$!; "
     for s in idx ..< batchEnd:
       let progress = "(" & $(s + 1) & "/" & $suites.len & ")"
-      cmd &= "if wait $p" & $(s - idx) & "; then echo \"Compiled " &
-        suites[s] & " " & progress & "\"; rm -f \"" & logs[s] &
-        "\"; else echo \"Compile failed, will retry: " & suites[s] &
-        " " & progress & "\"; echo \"" & suites[s] & "\" >> \"" &
-        failFile & "\"; fi; "
+      cmd &= "if wait $p" & $(s - idx) & "; then echo " &
+        shellQuote("Compiled " & suites[s] & " " & progress) &
+        "; rm -f " & shellQuote(logs[s]) &
+        "; else echo " &
+        shellQuote("Compile failed, will retry: " & suites[s] & " " &
+          progress) &
+        "; echo " & shellQuote(suites[s]) & " >> " &
+        shellQuote(failFile) & "; fi; "
     exec cmd
     idx = batchEnd
+  # Read the failure record with `readFile`, not `gorge cat` (OCR
+  # BUILD): gorge discards the exit status, so a lost record read as
+  # "nothing failed". A record that cannot be read aborts the run,
+  # and names matching no suite abort it too — the record is data
+  # to validate, never shell input.
   var failed: seq[string] = @[]
   if fileExists(failFile):
-    for line in gorge("cat \"" & failFile & "\"").splitLines():
+    var record = ""
+    try:
+      record = readFile(failFile)
+    except Exception:
+      quit("cannot read phase-1 failure record: refusing a " &
+        "possibly false-green run")
+    for line in record.splitLines():
       if line.len > 0:
+        if line notin suites:
+          quit("phase-1 failure record names an unknown suite '" &
+            line & "': refusing to run it")
         failed.add(line)
     rmFile(failFile)
 
@@ -142,14 +178,27 @@ task test, "Compiles and runs every tests/test_*.nim suite (offline, no key)":
   for suite in failed:
     echo "Retrying sequentially: ", suite
     try:
-      exec "nim c --hints:off " & suite
+      exec "nim c --hints:off " & shellQuote(suite)
     except OSError:
       stillFailed.add(suite)
   for log in logs:
     if fileExists(log):
       rmFile(log)
   if stillFailed.len > 0:
+    try:
+      rmDir(runDir)
+    except Exception:
+      discard
     quit("compilation failed for: " & stillFailed.join(", "))
+
+  # Every suite's binary must exist before phase 2 runs any of them
+  # (OCR BUILD): produced by THIS run's phase 1 — the stale ones
+  # were deleted above — or the run stops here, named.
+  for suite in suites:
+    let binPath = suite[0 ..< suite.len - 4]
+    if not fileExists(binPath):
+      quit("phase 1 produced no binary for " & suite &
+        ": refusing to run")
 
   # Phase 2: run, sequentially in sorted order, stopping at the first
   # failure, as the old `nim c -r` loop did (`exec` raises on a nonzero
@@ -157,7 +206,11 @@ task test, "Compiles and runs every tests/test_*.nim suite (offline, no key)":
   # `nim c tests/test_x.nim` writes `tests/test_x`.
   for suite in suites:
     echo "Running ", suite
-    exec "./" & suite[0 ..< suite.len - 4]
+    exec shellQuote("./" & suite[0 ..< suite.len - 4])
+  try:
+    rmDir(runDir)
+  except Exception:
+    discard
 
 # The live-TLS build, and the ONE place its switches are typed.
 #

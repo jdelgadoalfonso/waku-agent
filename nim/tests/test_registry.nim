@@ -223,21 +223,26 @@ suite "buildRegistry":
     assert "1. T" in text
     removeDir(home)
 
-  test "worker subset is exactly search+fetch+self_inventory, gmail off":
+  test "worker subset is exactly search+self_inventory, gmail off":
     # worker-live-tools T3: one shared builder for the brief and
-    # plugin worker scopes. fetch_url rides unconditionally here,
-    # unlike buildRegistry where experimental gates it. S16:
-    # self_inventory (read-only, db-free) joins the subset.
+    # plugin worker scopes. OCR slice 10: fetch_url rides only
+    # under settings.experimental, exactly like buildRegistry —
+    # the narrower subset never justified an ungated network read.
+    # S16: self_inventory (read-only, db-free) joins the subset.
     let home = freshHome("waku-reg-worker-off")
     let reg = buildWorkerTools(home, false, stubFetch)
-    assert toolNames(reg) == @["search_web", "fetch_url", "self_inventory",
+    assert toolNames(reg) == @["search_web", "self_inventory",
       "list_events"]
+    let fetched = buildWorkerTools(home, false, stubFetch,
+      settings = Settings(experimental: true, home: home))
+    assert toolNames(fetched) == @["search_web", "fetch_url",
+      "browse_navigate", "self_inventory", "list_events"]
     removeDir(home)
 
   test "worker subset adds the gmail read pair, never gmail_send":
     let home = freshHome("waku-reg-worker-on")
     let reg = buildWorkerTools(home, true, stubFetch)
-    assert toolNames(reg) == @["search_web", "fetch_url", "gmail_search",
+    assert toolNames(reg) == @["search_web", "gmail_search",
       "gmail_read", "self_inventory", "list_events"]
     removeDir(home)
 
@@ -285,7 +290,7 @@ suite "buildRegistry":
       fn: proc(args: JsonNode): string {.closure.} = "nope")
     let reg = buildWorkerTools(home, false, stubFetch,
       mcpTools = @[brain, save, other, nearMiss], bundled = @[])
-    assert toolNames(reg) == @["search_web", "fetch_url",
+    assert toolNames(reg) == @["search_web",
       "self_inventory", "list_events", "engram_mem_search"]
     assert reg.execute("engram_mem_search", %*{"query": "nim"}) ==
       "hits:nim"

@@ -401,7 +401,9 @@ suite "FAILOPEN hostfns C boundary":
       discard defectIndex()
       newJObject())
     var reg: ToolRegistry
-    let table = hostFns(newHostScope(client, reg, "m"))
+    let scope = newHostScope(client, reg, "m")
+    installHostScope(scope)
+    let table = hostFns(scope)
     let handle = nextHostHandle()
     beginHostCall(handle, %*{"message": "x"}, @["llm"])
     let ans = parseJson($table.llmComplete(handle, """{"model":"m"}"""))
@@ -417,7 +419,9 @@ suite "FAILOPEN hostfns C boundary":
         "never"))
     let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
       newJObject())
-    let table = hostFns(newHostScope(client, reg, "m"))
+    let scope = newHostScope(client, reg, "m")
+    installHostScope(scope)
+    let table = hostFns(scope)
     let handle = nextHostHandle()
     beginHostCall(handle, %*{"message": "x"}, @["tool"])
     let ans = parseJson($table.toolCall(handle, "defecttool", "{}"))
@@ -429,7 +433,9 @@ suite "FAILOPEN hostfns C boundary":
     let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
       newJObject())
     var reg: ToolRegistry
-    let table = hostFns(newHostScope(client, reg, "m"))
+    let scope = newHostScope(client, reg, "m")
+    installHostScope(scope)
+    let table = hostFns(scope)
     let handle = nextHostHandle()
     var noState: JsonNode
     beginHostCall(handle, noState, @[])

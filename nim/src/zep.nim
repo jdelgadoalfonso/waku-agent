@@ -387,6 +387,15 @@ proc zepFactStore*(c: ZepClient): FactStore =
   ## `update` with an empty subject reads the subject back first — the graph
   ## stores one ingested blob per fact, so a content-only edit has to rewrite
   ## all of it, which is what Python's `update` does when `subject is None`.
+  ##
+  ## Building the store ensures the user exists (OCR EXTSTORE): Zep's
+  ## `graph.add` fails for an unknown `user_id`, and `ensureUser` had
+  ## no production caller, so a fresh ZEP_USER_ID silently stored
+  ## nothing for the backend's whole lifetime. The store is the one
+  ## construction every production path goes through (`app.nim`);
+  ## the answer is discarded — already-exists is the success case
+  ## and `trySend` never raises.
+  discard c.ensureUser()
   result.add = proc(subject, content, source: string) =
     discard c.add(subject, content, source)
 
@@ -424,17 +433,45 @@ proc zepFactStore*(c: ZepClient): FactStore =
     # A graph has no in-place edit: verify the id exists, then re-ingest the
     # correction and let validity dates supersede the older edge. Deleting
     # first would throw away the history Zep exists to keep.
+    #
+    # Subject recovery (OCR EXTSTORE): search results are mostly
+    # EDGES, but the old recovery scanned only the first node page —
+    # an edge id, a node past the page, or a node whose text carries
+    # no `: ` fell through with an empty subject and ingested
+    # `: content` as a subjectless blob that superseded nothing,
+    # while reporting success. Fetch the id itself first (node,
+    # then edge), fall back to the node scan, and fail closed when
+    # no subject can be recovered.
     if not c.exists(id):
       return false
     var useSubject = subject
     if useSubject.len == 0:
-      let known = c.listNodes(500)
-      if known.ok:
-        for row in nodeRows(known.body):
-          let fact = factOf(row)
-          if fact.id == id:
-            useSubject = fact.subject
-            break
+      proc subjectOf(body: string): string =
+        var parsed: JsonNode
+        try:
+          parsed = parseJson(body)
+        except JsonParsingError:
+          return ""
+        let row = if parsed.kind == JArray and parsed.len > 0:
+          parsed[0] else: parsed
+        factOf(row).subject
+      let nodeAnswer = c.nodeGet(id)
+      if nodeAnswer.ok:
+        useSubject = subjectOf(nodeAnswer.body)
+      if useSubject.len == 0:
+        let edgeAnswer = c.edgeGet(id)
+        if edgeAnswer.ok:
+          useSubject = subjectOf(edgeAnswer.body)
+      if useSubject.len == 0:
+        let known = c.listNodes(500)
+        if known.ok:
+          for row in nodeRows(known.body):
+            let fact = factOf(row)
+            if fact.id == id:
+              useSubject = fact.subject
+              break
+      if useSubject.len == 0:
+        return false
     c.add(useSubject, content, "correction").ok
 
   result.delete = proc(id: FactId): bool =

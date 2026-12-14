@@ -182,18 +182,31 @@ proc delegateReply*(childLines: seq[JsonNode]): string =
       if reply.strip().len > 0:
         result = reply
 
-proc delegateDonePayload*(childLines: seq[JsonNode]): JsonNode =
-  ## The last `done` payload that carried a reply — the very payload
-  ## `delegateReply` answered from, so the write-back gate never reads a
-  ## different one than the reply came from. `{}` when none did.
-  result = %*{}
+proc delegateDoneLine*(childLines: seq[JsonNode]): JsonNode =
+  ## The exact child line `delegateDonePayload` answers from: the last
+  ## `done` carrying a non-empty reply in an object payload. Null when
+  ## none did. One selection, shared by the payload reader and the
+  ## graph-builder identity check (OCR GATE): the line whose agent
+  ## and turn ids are vetted is the line whose payload is accepted,
+  ## never a different done that happens to share the agent name.
+  result = newJNull()
   for child in childLines:
     if child.kind != JObject or child.jget("type").getStr() != "done":
       continue
     let payload = child.jget("payload")
     if payload.kind == JObject and
         payload.jget("reply").getStr().strip().len > 0:
-      result = payload
+      result = child
+
+proc delegateDonePayload*(childLines: seq[JsonNode]): JsonNode =
+  ## The last `done` payload that carried a reply — the very payload
+  ## `delegateReply` answered from, so the write-back gate never reads a
+  ## different one than the reply came from. `{}` when none did.
+  let line = delegateDoneLine(childLines)
+  if line.kind == JObject:
+    result = line.jget("payload")
+  else:
+    result = %*{}
 
 proc delegateLoopResult*(childLines: seq[JsonNode]): LoopResult =
   ## One headless worker turn as a `LoopResult`: no tool calls, one
@@ -511,13 +524,6 @@ proc graphBuilderWriteBack*(parcel, payload: JsonNode): GraphBuilderWriteBack =
   result.traceEvents = accepted
   result.ok = true
 
-proc hasCostLine(childLines: seq[JsonNode]): bool =
-  ## True when the worker already booked its own spend: the cost child
-  ## line owns the charge, so the payload's usage must not book a second.
-  for child in childLines:
-    if child.kind == JObject and child.jget("type").getStr() == "cost":
-      return true
-
 proc graphBuilderAnswer(agent, traceId, turnId, route, reason: string,
     parcel: JsonNode, outcome: WorkerOutcome, notify: Observer): JsonNode =
   ## One graph-builder turn through the gate: the reply plus the accepted
@@ -529,25 +535,37 @@ proc graphBuilderAnswer(agent, traceId, turnId, route, reason: string,
   ## cost line that names one. Anything else fails open before the
   ## write-back runs, so a swapped parcel or a mispriced charge never
   ## reaches it.
+  ##
+  ## OCR GATE: the vetted done is the SELECTED done — the very line
+  ## `delegateDonePayload` accepts (`delegateDoneLine`) — and it fails
+  ## closed on agent, trace id and turn id alike. Checking the last
+  ## done overall meant a foreign reply-bearing done ahead of an
+  ## empty matching one passed unstamped, and an agentless done
+  ## passed on the length guard.
+  proc failWith(error: string): JsonNode =
+    if not notify.isNil:
+      notify("delegation_error",
+        %*{"agent": agent, "route": route, "reason": reason,
+           "error": error, "trace_id": traceId, "turn_id": turnId})
+    %*{"fail_open": true}
   let slugGap = routeSlugError(parcel, route)
   if slugGap.len > 0:
-    if not notify.isNil:
-      notify("delegation_error",
-        %*{"agent": agent, "route": route, "reason": reason,
-           "error": slugGap, "trace_id": traceId, "turn_id": turnId})
-    return %*{"fail_open": true}
-  var doneAgent = ""
-  for child in outcome.childLines:
-    if child.kind == JObject and child.jget("type").getStr() == "done":
-      doneAgent = child.jget("agent").getStr()
-  if doneAgent.len > 0 and doneAgent != route:
-    if not notify.isNil:
-      notify("delegation_error",
-        %*{"agent": agent, "route": route, "reason": reason,
-           "error": "graph-builder done agent '" & doneAgent &
-             "' does not match route '" & route & "'",
-           "trace_id": traceId, "turn_id": turnId})
-    return %*{"fail_open": true}
+    return failWith(slugGap)
+  let doneLine = delegateDoneLine(outcome.childLines)
+  if doneLine.kind != JObject:
+    return failWith("graph-builder done line missing or carries no reply")
+  let doneAgent = doneLine.jget("agent").getStr()
+  if doneAgent != route:
+    return failWith("graph-builder done agent '" & doneAgent &
+      "' does not match route '" & route & "'")
+  if doneLine.jget("trace_id").getStr() != traceId:
+    return failWith("graph-builder done trace_id '" &
+      doneLine.jget("trace_id").getStr() &
+      "' does not match this turn '" & traceId & "'")
+  if doneLine.jget("turn_id").getStr() != turnId:
+    return failWith("graph-builder done turn_id '" &
+      doneLine.jget("turn_id").getStr() &
+      "' does not match this turn '" & turnId & "'")
   let askedModel = taskGraphBuilderModel(parcel)
   if askedModel.len > 0:
     for child in outcome.childLines:
@@ -575,10 +593,19 @@ proc graphBuilderAnswer(agent, traceId, turnId, route, reason: string,
     for ev in wb.traceEvents:
       proposals.add(makeChildLine(ev.jget("type").getStr(), traceId,
         turnId, agent, outcome.pid, ev.jget("payload")))
-    if wb.usage.kind == JObject and wb.usage.len > 0 and
-        not hasCostLine(outcome.childLines):
-      # The same `cost` pair the worker's own line produces (slice 10):
-      # one mapping, one ledger row, never two for one call.
+    # Exactly one cost, emitted only now that the gate has passed
+    # (OCR GATE check-then-notify): the worker's own vetted cost line
+    # when it sent one, else the payload usage as a cost line — one
+    # mapping, one ledger row, never two for one call, never zero
+    # when the turn spent.
+    var ownCost: JsonNode
+    for child in outcome.childLines:
+      if child.kind == JObject and child.jget("type").getStr() == "cost":
+        ownCost = child
+        break
+    if not ownCost.isNil:
+      proposals.add(ownCost)
+    elif wb.usage.kind == JObject and wb.usage.len > 0:
       proposals.add(makeChildLine("cost", traceId, turnId, agent,
         outcome.pid, wb.usage))
     if proposals.len > 0:
@@ -715,9 +742,18 @@ proc makeDelegateFn*(agent, binary, traceId, turnId: string,
     if graphBuilder:
       wire = a2aSendParcel(makeA2aMessageSend(turnId, parcel))
     let outcome = runWorker(delegateArgv(binary, agent), wire, secs, runner)
-    for pair in delegateTracePairs(outcome.childLines):
-      if not notify.isNil:
-        notify(pair.kind, pair.ev)
+    # OCR GATE check-then-notify: a graph-builder turn's raw child
+    # lines stay unemitted until the gate below has passed — the
+    # tracer books a raw `cost` the moment it lands, so fanning out
+    # first charged refused, canceled and mispriced turns alike.
+    # On failure only `delegation_error` speaks; on success
+    # `graphBuilderAnswer` emits the vetted proposals (and exactly
+    # one cost). Every other route keeps the raw fan-out byte for
+    # byte, before its own fail-open checks.
+    if not graphBuilder:
+      for pair in delegateTracePairs(outcome.childLines):
+        if not notify.isNil:
+          notify(pair.kind, pair.ev)
     if graphBuilder:
       let a2aTask = a2aTaskFromOutcome(turnId, outcome)
       let taskState = a2aTask["status"]["state"].getStr()
