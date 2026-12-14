@@ -103,6 +103,41 @@ suite "skill graph validator":
     expect SkillGraphError:
       discard validateSkillGraph(graph)
 
+  test "rejects a graph name that is not one safe slug component":
+    # GRAPH (OCR slice 1): the graph name becomes a file stem
+    # (`<name>.so`, `<name>.nim`, lock and marker files), so a name
+    # carrying a separator, a dot run or a control character is a
+    # path/code injection, not a name. The accepted charset is the
+    # repo's slug rule (`memory_admin` slugPattern, plus `_` and a
+    # single-character name, both attested in these tests): lowercase
+    # letters, digits, `-`/`_` after a leading letter or digit.
+    for bad in ["../evil", "a/b", "a\\b", "..", "a..b", "evil\nname",
+                "evil\rname", "has space", "Upper", "-leading", "_leading",
+                "semi;colon", "quo\"te"]:
+      let graph = validGraph()
+      graph["name"] = %bad
+      var msg = ""
+      try:
+        discard validateSkillGraph(graph)
+      except SkillGraphError as e:
+        msg = e.msg
+      assert msg.contains("slug"), "accepted graph name " & $(%bad) & ": " & msg
+
+  test "rejects a node name that is not one safe slug component":
+    # Node names land in generated Nim literals and route edges; the
+    # same charset rule as the graph name, pinned here so a rename
+    # cannot smuggle a separator or newline past the boundary.
+    for bad in ["../evil", "a/b", "bad\nname", "bad\rname", "has space",
+                "quo\"te"]:
+      let graph = validGraph()
+      graph["nodes"][0]["name"] = %bad
+      var msg = ""
+      try:
+        discard validateSkillGraph(graph)
+      except SkillGraphError as e:
+        msg = e.msg
+      assert msg.contains("slug"), "accepted node name " & $(%bad) & ": " & msg
+
   test "rejects wrong abi":
     let graph = validGraph()
     graph["abi"] = %2

@@ -90,12 +90,14 @@ proc genLlmNode(n: SkillNode, isLast: bool): string =
   ## answers with, so a skill without it would run headless and say nothing.
   result = "  of " & escapeNimString(n.name) & ":\n"
   result.add("    if h.llmComplete.isNil:\n")
-  result.add("      return errEnvelope(\"" & n.name & " needs llm: declare needs: [\\\"llm\\\"]\")\n")
+  result.add("      return errEnvelope(" &
+    escapeNimString(n.name & " needs llm: declare needs: [\"llm\"]") & ")\n")
   # Build prompt interpolation
   result.add("    var prompt = " & escapeNimString(n.prompt) & "\n")
   # Replace {{key}} with state values
   for key in n.inKeys:
-    result.add("    prompt = prompt.replace(\"{{" & key & "}}\", state{" &
+    result.add("    prompt = prompt.replace(" &
+      escapeNimString("{{" & key & "}}") & ", state{" &
       escapeNimString(key) & "}.getStr(\"\"))\n")
   # Bounded reasoning in every generated llm call (S15, obs 850):
   # reasoning is allowed but capped at skillLlmReasoningMaxTokens
@@ -120,7 +122,8 @@ proc genLlmNode(n: SkillNode, isLast: bool): string =
   result.add("      if part{\"text\"}.kind == JString:\n")
   result.add("        text.add(part{\"text\"}.getStr(\"\"))\n")
   result.add("    if text.strip().len == 0:\n")
-  result.add("      return errEnvelope(\"" & n.name & " got no text from the model\")\n")
+  result.add("      return errEnvelope(" &
+    escapeNimString(n.name & " got no text from the model") & ")\n")
   if n.outKey.len > 0:
     if isLast and n.outKey != "reply":
       result.add("    return okPatch(%*{" & escapeNimString(n.outKey) &
@@ -140,10 +143,13 @@ proc genToolNode(n: SkillNode, isLast: bool): string =
   let argsText = if n.args.kind == JObject: $n.args else: "{}"
   result = "  of " & escapeNimString(n.name) & ":\n"
   result.add("    if h.toolCall.isNil:\n")
-  result.add("      return errEnvelope(\"" & n.name & " needs tool: declare needs: [\\\"tool\\\"]\")\n")
+  result.add("      return errEnvelope(" &
+    escapeNimString(n.name & " needs tool: declare needs: [\"tool\"]") & ")\n")
   result.add("    var argsText = " & escapeNimString(argsText) & "\n")
   for key in n.inKeys:
-    result.add("    argsText = argsText.replace(\"{{" & key & "}}\", escapeJsonUnquoted(state{" &
+    result.add("    argsText = argsText.replace(" &
+      escapeNimString("{{" & key & "}}") &
+      ", escapeJsonUnquoted(state{" &
       escapeNimString(key) & "}.getStr(\"\")))\n")
   result.add("    let answer = readEnvelope(h.toolCall(handle, " &
     escapeNimString(n.tool) & ".cstring, argsText.cstring))\n")
@@ -151,7 +157,8 @@ proc genToolNode(n: SkillNode, isLast: bool): string =
   result.add("      return errEnvelope(answer{\"error\"}.getStr(\"toolCall failed\"))\n")
   result.add("    let text = answer{\"value\"}.getStr(\"\")\n")
   result.add("    if text.strip().len == 0 or text.startsWith(\"Error:\"):\n")
-  result.add("      return errEnvelope(\"" & n.name & " tool call failed\")\n")
+  result.add("      return errEnvelope(" &
+    escapeNimString(n.name & " tool call failed") & ")\n")
   if n.outKey.len > 0:
     if isLast and n.outKey != "reply":
       result.add("    return okPatch(%*{" & escapeNimString(n.outKey) &
@@ -198,14 +205,16 @@ proc genRouterNode(n: SkillNode): string =
     escapeNimString(n.name) & "])\n")
   # LLM fallback: ask the model to answer exactly one declared label.
   result.add("    if h.llmComplete.isNil:\n")
-  result.add("      return errEnvelope(\"" & n.name &
-    " needs llm for its fallback route decision\")\n")
+  result.add("      return errEnvelope(" &
+    escapeNimString(n.name & " needs llm for its fallback route decision") &
+    ")\n")
   var labelList = ""
   for i, r in n.routes:
     if i > 0: labelList.add(", ")
     labelList.add(r.label)
-  result.add("    var choosePrompt = \"You are a routing step. Answer with exactly one of these labels and nothing else: " &
-    labelList & ".\\nState:\\n\"\n")
+  result.add("    var choosePrompt = " &
+    escapeNimString("You are a routing step. Answer with exactly one of " &
+      "these labels and nothing else: " & labelList & ".\nState:\n") & "\n")
   for key in n.inKeys:
     result.add("    choosePrompt.add(" & escapeNimString(key & ": ") & " & state{" &
       escapeNimString(key) & "}.getStr(\"\") & \"\\n\")\n")
@@ -227,10 +236,11 @@ proc genRouterNode(n: SkillNode): string =
       escapeNimString(r.label) & ")\n")
     result.add(routeEnvelope(r.label))
   result.add("    else:\n")
-  result.add("      return errEnvelope(\"" & n.name &
-    " fallback returned unknown route label '\" & label & \"'\")\n")
+  result.add("      return errEnvelope(" &
+    escapeNimString(n.name & " fallback returned unknown route label '") &
+    " & label & \"'\")\n")
 
-const skillTemplateVersion* = 3
+const skillTemplateVersion* = 4
   ## Bump whenever the generated Nim template changes. The value lives
   ## beside the template it versions and is folded into the compile
   ## cache key (`skillCacheHash` in skillcache.nim), so a template
@@ -242,8 +252,8 @@ proc generateSkillNim*(graph: SkillGraph): string =
   let manifest = buildManifestJson(graph)
 
   result = """## Auto-generated skill plugin — DO NOT EDIT.
-## Generated from skill graph: """ & graph.name & """
-## Compile: nim c --app:lib --panics:off -o:""" & graph.name & """.so this_file.nim
+## Generated from a skill graph.
+## Compile: nim c --app:lib --panics:off -o:<skill>.so this_file.nim
 
 import std/json
 import std/strutils

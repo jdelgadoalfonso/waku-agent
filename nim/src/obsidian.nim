@@ -25,9 +25,11 @@
 ##
 ## Summaries and dates become filename parts, so both are sanitized to
 ## `[a-z0-9-]` runs before they touch the disk, and `delete` resolves every
-## id inside the episodes dir (`absolutePath` + prefix, the same discipline
-## as the SKILL writes). `../../SOUL.md` as a summary writes a note literally
-## named `so-ul-md` — the traversal dies in the slug.
+## id inside the episodes dir by canonicalising root and target
+## (`expandFilename`, i.e. realpath) before the prefix check — a lexical
+## prefix alone lets a symlinked dir or file inside the root delete the
+## outside target it points at. `../../SOUL.md` as a summary writes a note
+## literally named `so-ul-md` — the traversal dies in the slug.
 
 import std/os
 import std/algorithm
@@ -183,17 +185,22 @@ proc addNote*(store: ObsidianStore, summary, happenedAt: string): string =
 proc deleteNote*(store: ObsidianStore, id: string): bool =
   ## Remove one note by its vault-relative id. Anything that does not
   ## resolve to a file strictly inside the root is `false`: missing, empty,
-  ## absolute, or climbing out with `..`.
+  ## absolute, climbing out with `..`, or reaching outside through a
+  ## symlink planted inside the root. Both paths are canonicalised
+  ## with `expandFilename` (realpath: symlinks resolved, raises on a
+  ## missing path) before the prefix check, so a symlinked root stays
+  ## usable while a symlinked escape does not; an id naming a real
+  ## subpath inside the root keeps working.
   if id.len == 0:
     return false
   let target = store.root / id
   var absRoot, absTarget: string
   try:
-    absRoot = absolutePath(store.root)
-    absTarget = absolutePath(target)
+    absRoot = expandFilename(store.root)
+    absTarget = expandFilename(target)
   except CatchableError:
     return false
-  if absTarget != absRoot and
+  if absTarget == absRoot or
      not absTarget.startsWith(absRoot & DirSep):
     return false
   if not fileExists(absTarget):

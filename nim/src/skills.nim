@@ -76,6 +76,25 @@ proc frontmatterOf*(text: string): string =
     return ""
   return text[4 ..< close]
 
+proc validSkillSlug(name: string): bool =
+  ## One safe folder component: a leading lowercase letter or digit,
+  ## then lowercase letters, digits, `-` or `_`. The repo's slug rule
+  ## (the charset `createSkill` authors and every bundled skill
+  ## name carries), widened with `_` where hand-written skills
+  ## already live. Separators, dots, quotes, spaces and CR/LF never
+  ## pass — the raw frontmatter name becomes a folder here and at
+  ## export, where `--force` removes the destination first (GRAPH,
+  ## OCR slice 1). The duplicate of skillgraph's rule is deliberate:
+  ## the two modules meet only at the loader, not here.
+  if name.len == 0:
+    return false
+  if name[0] notin {'a'..'z', '0'..'9'}:
+    return false
+  for c in name:
+    if c notin {'a'..'z', '0'..'9', '-', '_'}:
+      return false
+  true
+
 proc frontmatterValue*(front, key: string): string =
   ## One frontmatter field, whitespace and quotes stripped (Python's
   ## `k.strip(): v.strip().strip("'\"")` parsing).
@@ -110,6 +129,12 @@ proc installSkill*(home, url: string, fetch: FetchFn): string =
       "Invalid skill: SKILL.md needs YAML frontmatter with `name` and `description`. " &
       "See skills/TEMPLATE.md in the repo.")
   let name = frontmatterValue(front, "name").strip().toLower().replace(" ", "-")
+  if not validSkillSlug(name):
+    removeFile(tmp)
+    raise newException(CatchableError,
+      "Invalid skill: SKILL.md `name` must be a slug like 'weekly-review': " &
+      "lowercase letters, digits, '-' or '_', starting with a letter or " &
+      "digit. See skills/TEMPLATE.md in the repo.")
   let dest = home / "skills" / name / "SKILL.md"
   createDir(parentDir(dest))
   moveFile(tmp, dest)
@@ -154,8 +179,12 @@ proc listDistribSkills*(home: string, bundled: seq[string]): seq[SkillInfo] =
       if not validSkillText(text):
         continue
       let name = frontmatterValue(frontmatterOf(text), "name")
-      if name.len == 0:
-        continue  # cannot copy into `<root>/skills/` itself
+      if name.len == 0 or not validSkillSlug(name):
+        continue  # cannot copy into `<root>/skills/` itself, and a
+        # name that is not one safe folder component would make the
+        # export destination (and its `--force` removal) a path the
+        # skill author chose, not the skills root — skipped like an
+        # invalid SKILL.md above.
       let info = SkillInfo(name: name, path: absolutePath(f))
       let idx = names.find(name)
       if idx >= 0:

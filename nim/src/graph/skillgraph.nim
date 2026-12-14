@@ -128,6 +128,26 @@ type
       ## "no tags": the card is always listed, never filtered out.
     nodes*: seq[SkillNode]
 
+proc validSlugComponent(name: string): bool =
+  ## One component that is safe as a filesystem stem (`<name>.so`,
+  ## `<name>.nim`, plugin lock/marker files) and as generated-code
+  ## text: a leading lowercase letter or digit, then lowercase
+  ## letters, digits, `-` or `_`. This is the repo's skill-slug rule
+  ## (`memory_admin`'s slugPattern for authored skills) widened only
+  ## where existing graphs already live: `_` (node names like
+  ## `b1_first`) and a single-character name (`x` in the cache
+  ## tests). It rejects separators, dots (so `..` and `a/../b`),
+  ## quotes, spaces and CR/LF by construction — the GRAPH cluster
+  ## (OCR slice 1) flowed raw names into paths and generated Nim.
+  if name.len == 0:
+    return false
+  if name[0] notin {'a'..'z', '0'..'9'}:
+    return false
+  for c in name:
+    if c notin {'a'..'z', '0'..'9', '-', '_'}:
+      return false
+  true
+
 proc strSeq(node: JsonNode, key: string): seq[string] =
   ## A string array, or @[] when absent. Non-string entries fail.
   let arr = node.jget(key)
@@ -428,6 +448,10 @@ proc parseCheckedGraph(manifest: JsonNode): SkillGraph =
   let name = manifest.jget("name")
   if name.kind != JString or name.getStr().len == 0:
     raise newException(SkillGraphError, "skill graph needs a non-empty name")
+  if not validSlugComponent(name.getStr()):
+    raise newException(SkillGraphError,
+      "skill graph name must be a slug like 'weekly-review': lowercase " &
+      "letters, digits, '-' or '_', starting with a letter or digit")
 
   let abi = manifest.jget("abi")
   if abi.kind != JInt or abi.getInt() != skillAbiVersion:
@@ -448,6 +472,10 @@ proc parseCheckedGraph(manifest: JsonNode): SkillGraph =
     let n = def.jget("name")
     if n.kind != JString or n.getStr().len == 0:
       raise newException(SkillGraphError, "skill graph node needs a non-empty name")
+    if not validSlugComponent(n.getStr()):
+      raise newException(SkillGraphError,
+        "skill graph node name must be a slug like 'summarize': lowercase " &
+        "letters, digits, '-' or '_', starting with a letter or digit")
     if n.getStr() in nodeNames:
       raise newException(SkillGraphError,
         "skill graph has duplicate node name '" & n.getStr() & "'")

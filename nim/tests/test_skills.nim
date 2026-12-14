@@ -74,6 +74,26 @@ suite "phase 5a installSkill":
     assert not dirExists(home / "skills" / "Weekly Review")
     removeDir(home)
 
+  test "a frontmatter name that slugifies to a path is refused, nothing escapes":
+    # GRAPH (OCR slice 1): the slugified frontmatter name is the
+    # install folder; `../evil` would land the SKILL.md outside
+    # `<home>/skills/`. Refused like any invalid skill, staging
+    # cleaned, and nothing written at the escaped location.
+    for bad in ["../evil", "a/b", "a\\b", ".."]:
+      let home = freshDir("waku-skill-install-trav")
+      let md = "---\nname: " & bad &
+        "\ndescription: trav\n---\n\nbody\n"
+      var msg = ""
+      try:
+        discard installSkill(home, "https://example.com/SKILL.md",
+                             proc(url: string): string = md)
+      except CatchableError as exc:
+        msg = exc.msg
+      assert msg.contains("Invalid skill"), "accepted name " & bad & ": " & msg
+      assert not fileExists(home / "evil" / "SKILL.md")
+      assert not fileExists(home / "skills" / "_incoming" / "SKILL.md")
+      removeDir(home)
+
   test "invalid skill raises the python message and cleans the staging file":
     let home = freshDir("waku-skill-install-bad")
     try:
@@ -113,6 +133,27 @@ suite "phase 5a listDistribSkills":
     assert skills[0].name == "alpha"
     assert skills[0].path == absolutePath(home / "skills" / "alpha" / "SKILL.md")
     assert skills[1].name == "beta"
+    removeDir(root)
+
+  test "a skill whose frontmatter name is a path is skipped, never exported":
+    # GRAPH (OCR slice 1): export copies to `<root>/<name>/` and
+    # `--force` removeDir's it first, so a raw frontmatter name like
+    # `../evil` is a deletion path. Such a skill is skipped here,
+    # exactly like an invalid SKILL.md, instead of reaching a dest.
+    let root = freshDir("waku-skill-list-trav")
+    let home = root / "home"
+    createDir(home / "skills" / "travfolder")
+    writeFile(home / "skills" / "travfolder" / "SKILL.md",
+      "---\nname: ../evil\ndescription: trav\n---\n\ntrav\n")
+    createDir(home / "skills" / "slashfolder")
+    writeFile(home / "skills" / "slashfolder" / "SKILL.md",
+      "---\nname: a/b\ndescription: trav\n---\n\ntrav\n")
+    createDir(home / "skills" / "goodfolder")
+    writeFile(home / "skills" / "goodfolder" / "SKILL.md",
+      "---\nname: good-skill\ndescription: trav\n---\n\ntrav\n")
+    let skills = listDistribSkills(home, @[])
+    assert skills.len == 1 and skills[0].name == "good-skill",
+      "path names reached distribution: " & $skills
     removeDir(root)
 
 suite "phase 5a exportSkills":

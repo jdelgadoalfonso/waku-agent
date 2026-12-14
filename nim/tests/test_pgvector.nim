@@ -59,6 +59,23 @@ suite "conninfo":
     let kw = "host=/var/run/postgresql dbname=waku user=waku"
     assert conninfoOf(kw) == kw
 
+  test "the live open carries the whole conninfo in the one position libpq parses":
+    # PGVECTOR (OCR slice 1): `db_postgres.open(connection, user,
+    # password, database)` has exactly one form in this toolchain,
+    # and its own docs show the keyword conninfo riding in the
+    # database slot (`open("", "", "", "host=... dbname=...")`) —
+    # libpq parses a dbName containing '=' as a conninfo string, so
+    # host/port/user/password/query params are never re-split by
+    # hand. `pgOpenArgs` is the seam `liveQuery` opens through;
+    # this pins the argument positions offline. The live round-trip
+    # remains behind the opt-in gate below.
+    let fromUrl = conninfoOf("postgres://u:p@db.example.com:5433/app?sslmode=require")
+    let a = pgOpenArgs(fromUrl)
+    assert a.connection == "" and a.user == "" and a.password == ""
+    assert a.database == fromUrl
+    let kw = "host=/var/run/postgresql dbname=waku user=waku"
+    assert pgOpenArgs(kw).database == kw
+
 suite "what the client sends":
   test "add embeds subject: content and upserts on chunk_id":
     let c = testClient()

@@ -158,13 +158,31 @@ proc freshChunkId*(): string =
   for _ in 0 ..< 12:
     result.add(hex[rand(15)])
 
+proc pgOpenArgs*(conninfo: string): tuple[connection, user, password,
+                                         database: string] =
+  ## The four `db_postgres.open` arguments for a conninfo string,
+  ## pinned offline (OCR slice 1): this toolchain's driver has the
+  ## one signature `open(connection, user, password, database)`
+  ## and its own docs show the keyword conninfo riding in the
+  ## database slot — `open("", "", "", "host=... dbname=...")` —
+  ## because libpq parses a dbName containing `=` as a conninfo
+  ## string (verified against the installed driver source and by
+  ## probing the system libpq: a conninfo with a bogus socket dir
+  ## in that slot fails naming that dir). Re-splitting the conninfo
+  ## into host/user/password here would drop forwarded params
+  ## (`sslmode`, `connect_timeout`) and reimplement libpq. The same
+  ## open form stands in `langmem.nim`.
+  (connection: "", user: "", password: "", database: conninfo)
+
 proc liveQuery(conninfo, sql: string, args: seq[string],
                expectRows: bool): PgAnswer =
   ## The one real round trip: open, run, close. Anything — refused socket,
   ## missing table, missing extension — is `ok: false` with a short reason.
   var db: DbConn = nil
   try:
-    db = db_postgres.open("", "", "", conninfo)
+    let opened = pgOpenArgs(conninfo)
+    db = db_postgres.open(opened.connection, opened.user,
+                          opened.password, opened.database)
   except CatchableError as exc:
     return PgAnswer(ok: false, detail: bounded(exc.msg))
   try:

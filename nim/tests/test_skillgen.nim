@@ -724,6 +724,56 @@ suite "S13a generated next edges":
     assert state["reply"].getStr() == "branch A step2"
     removeDir(dir)
 
+suite "GRAPH generated literals cannot break out (OCR slice 1)":
+
+  test "a graph name with a newline cannot escape the header comment":
+    # The header is a comment above generated code: a raw newline
+    # in the name ends the comment and the rest compiles as code.
+    # Built directly, bypassing the validator, because the fix is
+    # the generator's fixed header, not only validation.
+    let graph = SkillGraph(name: "evil\nPWNED_HEADER", nodes: @[
+      SkillNode(name: "only", kind: "llm", inKeys: @["message"],
+                outKey: "reply", needs: @["llm"],
+                prompt: "Do: {{message}}")])
+    let source = generateSkillNim(graph)
+    assert "\nPWNED_HEADER" notin source,
+      "raw newline payload reached generated source as its own line"
+    assert "Generated from skill graph: evil" notin source,
+      "the raw graph name is still interpolated into the header"
+
+  test "every generated literal escapes node names, keys and labels":
+    # errEnvelope messages, {{key}} replacements and the router
+    # label list interpolated raw names/keys/labels into string
+    # literals; a quote or newline there broke out of the literal
+    # into generated code. Direct graph again: escaping must hold
+    # even where validation was bypassed.
+    let graph = SkillGraph(name: "direct", nodes: @[
+      SkillNode(name: "n\"PWNED_NODE", kind: "llm",
+                inKeys: @["k\"PWNED_KEY"], outKey: "reply",
+                needs: @["llm"], prompt: "Do {{k\"PWNED_KEY}}"),
+      SkillNode(name: "t\"PWNED_TOOL", kind: "tool", tool: "search_web",
+                inKeys: @["k\"PWNED_KEY"], outKey: "summary",
+                needs: @["tool"], args: %*{"q": "{{k\"PWNED_KEY}}"}),
+      SkillNode(name: "r\"PWNED_ROUTER", kind: "router",
+                inKeys: @["message"], needs: @["llm"], routes: @[
+                  SkillRoute(label: "l\"PWNED_LABEL", dst: "END"),
+                  SkillRoute(label: "x\nPWNED_LABELNL", dst: "END")])])
+    let source = generateSkillNim(graph)
+    # llm + tool + router error envelopes carry the node name escaped.
+    assert "n\\\"PWNED_NODE needs llm" in source
+    assert "t\\\"PWNED_TOOL needs tool" in source
+    assert "r\\\"PWNED_ROUTER needs llm" in source
+    assert "\"n\"PWNED_NODE needs" notin source
+    assert "\"t\"PWNED_TOOL needs" notin source
+    assert "\"r\"PWNED_ROUTER needs llm" notin source
+    # {{key}} replacements are escaped in llm and tool branches.
+    assert "{{k\\\"PWNED_KEY}}" in source
+    assert "{{k\"PWNED_KEY}}" notin source
+    # The router label list is one escaped literal.
+    assert "l\\\"PWNED_LABEL" in source
+    assert "\"l\"PWNED_LABEL" notin source
+    assert "\nPWNED_LABELNL" notin source
+
 suite "S15 bounded reasoning in generated llm calls":
 
   proc occurrences(haystack, needle: string): int =

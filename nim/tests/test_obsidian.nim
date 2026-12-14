@@ -103,6 +103,35 @@ suite "deletion stays inside":
     assert store.scanNotes().len == 1, "a refused delete must not touch rows"
     removeDir(dir)
 
+  test "a symlinked dir or file inside the root pointing out is refused":
+    # The accepted residual (S5): `..` traversal dies at the prefix
+    # check, but a symlink planted inside the episodes dir resolves
+    # outside it while its lexical path stays inside. Canonicalising
+    # root and target (realpath) before the prefix check refuses
+    # both shapes, and the outside file survives untouched.
+    let (store, dir) = freshVault("symlink")
+    let outside = getTempDir() / ("waku-obsidian-outside-" & $getCurrentProcessId())
+    if dirExists(outside):
+      removeDir(outside)
+    createDir(outside)
+    writeFile(outside / "victim.md", "not yours to delete\n")
+    createDir(store.root)
+    createSymlink(outside, store.root / "linkdir")
+    createSymlink(outside / "victim.md", store.root / "linkfile.md")
+    try:
+      assert store.deleteNote("linkdir/victim.md") == false
+      assert store.deleteNote("linkfile.md") == false
+      assert fileExists(outside / "victim.md"),
+        "a refused delete through a symlink still removed the target"
+    finally:
+      # Unlink the symlinks first: removeDir must never walk through
+      # them into the outside dir.
+      removeFile(store.root / "linkdir")
+      removeFile(store.root / "linkfile.md")
+      removeDir(outside)
+      if dirExists(dir):
+        removeDir(dir)
+
   test "a real id deletes exactly its note":
     let (store, dir) = freshVault("deleteral")
     let id = store.addNote("sailed", "2026-09-01 10:00")
