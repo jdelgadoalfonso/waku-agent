@@ -93,15 +93,36 @@ proc newTracer*(home, provider, model: string,
          servers: mcpServerNames(home),
          otel: newSpanExporter(otelEndpoint))
 
+proc appendLine(path, line: string) =
+  ## Append one line, fail-open: observability must never crash the host.
+  ## A failed `open` used to leave `f` nil and the unchecked
+  ## `f.writeLine` segfaulted the process (OCR slice 5 finding, pinned
+  ## by test_trace's fail-open suite). Raising instead is not an option:
+  ## only the app receipt caller catches a tracer raise, while
+  ## `turn`/`endTurn` and the loop's composed notify do not — so a
+  ## line that cannot land is dropped and the turn carries on.
+  try:
+    createDir(parentDir(path))
+    var f: File
+    if open(f, path, fmAppend):
+      try:
+        f.writeLine(line)
+      finally:
+        close(f)
+  except CatchableError:
+    discard
+  except Defect:
+    discard
+
 proc writeLine(t: Tracer, line: string) =
-  createDir(parentDir(t.path))
-  var f: File
-  discard open(f, t.path, fmAppend)
-  f.writeLine(line)
-  close(f)
+  if t.isNil:
+    return
+  appendLine(t.path, line)
 
 proc writeRecord(t: Tracer, kind: string, ev: JsonNode) =
   ## `{"type": kind, **ev, "ts": now}` — `ts` lands last, like `_write`.
+  if t.isNil:
+    return
   var rec = %*{"type": kind}
   if ev.kind == JObject:
     for key, value in pairs(ev):
@@ -132,6 +153,8 @@ proc recordUsage(t: Tracer, ev: JsonNode) =
   ## model, and the delegated `cost` line a worker emits for a call
   ## whose silent tracer could not book it (slice 10). Each row carries
   ## the turn's `turn_id`.
+  if t.isNil:
+    return
   let usage = usageOf(ev)
   let kindNode = ev.jget("kind")
   let modelNode = ev.jget("model")
@@ -145,11 +168,7 @@ proc recordUsage(t: Tracer, ev: JsonNode) =
                "turn_id": t.turnId,
                "in": usageInt(usage, "in"),
                "out": usageInt(usage, "out")}
-  createDir(t.home)
-  var f: File
-  discard open(f, t.home / "usage.jsonl", fmAppend)
-  f.writeLine(jsonDumps(rec))
-  close(f)
+  appendLine(t.home / "usage.jsonl", jsonDumps(rec))
 
 proc stampedEvent(ev: JsonNode, base: JsonNode): JsonNode =
   ## The event's own fields laid over a small base (provider/model), so
@@ -164,7 +183,7 @@ proc event*(t: Tracer, kind: string, ev: JsonNode) =
   ## The Observer: every loop step lands in the trace (and the ledger).
   ## A silent tracer returns first, before the ledger write and the
   ## span, so one writer per turn stays one writer.
-  if t.silent:
+  if t.isNil or t.silent:
     return
   if kind == "text":
     return
@@ -220,7 +239,7 @@ proc turn*(t: Tracer, userMessage: string, sessionId = "",
   ## absent when the list is empty. `decision` (S18) rides the same
   ## snapshot way: the resolved `{route, skill, retrieve, source}`
   ## record, absent (nil) on unwired agents.
-  if t.silent:
+  if t.isNil or t.silent:
     return
   t.turnId = mintTurnId()
   var rec = %*{"turn_id": t.turnId, "user_message": userMessage}
@@ -238,6 +257,8 @@ proc endTurn*(t: Tracer, reply: string, iterations: int) =
   ## ... and closes with `turn_end` (flushed per turn, so the trace
   ## survives even a killed process). The id resets, like Python. A
   ## silent tracer returns first and books nothing.
+  if t.isNil:
+    return
   if t.silent:
     t.turnId = ""
     return

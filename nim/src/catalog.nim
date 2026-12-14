@@ -11,10 +11,12 @@
 ##   Wiring to a live client comes with a later phase; callers pass a stub
 ##   (tests) or a real client that returns the body or raises
 ##   `CatchableError` carrying the human-readable reason.
-## - Region matching is unavailable: the Nim `Provider` parser skips
-##   `[[array]]` tables, so there are no regional endpoints to pair a base
-##   URL with. `catalogFor` falls back to the row `catalogUrl`, where Python
-##   would first try the region-paired catalog.
+## - Region matching mirrors Python's `catalog_for`: the endpoint whose
+##   `base_url` (trailing slashes aside) equals the active base URL pairs
+##   its `catalogUrl` with that region. One deliberate divergence: an
+##   endpoint that sets no `catalog_url` (empty) keeps today's row
+##   derivation, where Python's `None` would fall through to the
+##   base-URL derivations instead of the row's `catalogUrl`.
 ## - "" means missing everywhere (provider fields, settings fields, keys),
 ##   like the Python `""`/`None` defaults read through `or`.
 ## - Sort order mirrors Python exactly: free models first, then
@@ -77,17 +79,28 @@ proc configuredBaseUrl(p: Provider): string =
                  else: ""
   if override.len > 0: override else: p.baseUrl
 
-proc catalogFor(p: Provider): string =
-  ## The row's explicit catalog URL. Python additionally matches regional
-  ## `endpoints` against the active base URL; the Nim registry skips
-  ## `[[array]]` tables, so that match has nothing to work with.
-  p.catalogUrl
-
 proc withoutTrailingSlash(s: string): string =
   var i = s.len
   while i > 0 and s[i - 1] == '/':
     dec i
   s[0 ..< i]
+
+proc catalogFor(p: Provider, baseUrl: string): string =
+  ## The catalog paired with *baseUrl*'s region, like Python's
+  ## `catalog_for`: a regional endpoint whose `baseUrl` matches the
+  ## active base URL (trailing slashes aside) and that sets a
+  ## `catalogUrl` wins — kimi chats on the anthropic base URL of one
+  ## region but lists models on that region's OpenAI-compatible host,
+  ## so the catalog URL cannot be derived from the base URL. An
+  ## endpoint without one, and no match at all, keep the row's own
+  ## `catalogUrl` (today's derivation, byte-identical).
+  let normalized = withoutTrailingSlash(baseUrl)
+  if normalized.len > 0:
+    for endpoint in p.endpoints:
+      if endpoint.catalogUrl.len > 0 and
+          withoutTrailingSlash(endpoint.baseUrl) == normalized:
+        return endpoint.catalogUrl
+  p.catalogUrl
 
 proc knownDefaultIds(found: bool, p: Provider, model, smallModel: string,
                      isActive: bool): JsonNode =
@@ -220,8 +233,8 @@ proc listModels*(s: CatalogSettings, providers: seq[Provider], fetch: FetchFn,
   outp["endpoint"] = %(if base.len > 0: base else: name)
   let isActive = name == s.provider
   var url = ""
-  if found and catalogFor(prov).len > 0:
-    url = catalogFor(prov)
+  if found and catalogFor(prov, base).len > 0:
+    url = catalogFor(prov, base)
   elif found and prov.kind == "openai" and base.len > 0:
     url = withoutTrailingSlash(base) & "/models"
   elif found and prov.catalogFromBaseUrl and base.len > 0:

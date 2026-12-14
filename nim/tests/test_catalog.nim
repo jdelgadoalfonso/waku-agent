@@ -49,9 +49,46 @@ model_env = "WAKU_TEST_SCOPED_MODEL"
 small_model_env = "WAKU_TEST_SCOPED_SMALL"
 """
 
+const regionalFixture = """
+[regi]
+kind = "anthropic"
+key_env = "WAKU_TEST_REGI_KEY"
+base_url = "https://api.global.example/anthropic"
+model = "regi-model"
+small_model = "regi-small"
+catalog_url = "https://api.global.example/v1/models"
+base_url_env = "WAKU_TEST_REGI_URL"
+
+[[regi.endpoints]]
+label = "Global"
+base_url = "https://api.global.example/anthropic"
+catalog_url = "https://api.global.example/v1/models"
+
+[[regi.endpoints]]
+label = "China"
+base_url = "https://api.cn.example/anthropic/"
+catalog_url = "https://api.cn.example/v1/models"
+
+[[regi.endpoints]]
+label = "Bare"
+base_url = "https://api.bare.example/anthropic"
+
+[plainregi]
+kind = "openai"
+key_env = "WAKU_TEST_PLAIN_KEY"
+base_url = "https://api.plain.example/v1"
+model = "plain-model"
+small_model = "plain-small"
+
+[[plainregi.endpoints]]
+label = "Only"
+base_url = "https://api.plain.example/v1"
+"""
+
 const catalogEnvKeys = ["WAKU_MODEL", "WAKU_SMALL_MODEL", "WAKU_TEST_OR_KEY",
   "WAKU_TEST_NC_KEY", "WAKU_TEST_CAT_KEY", "WAKU_TEST_SCOPED_KEY",
-  "WAKU_TEST_SCOPED_URL", "WAKU_TEST_SCOPED_MODEL", "WAKU_TEST_SCOPED_SMALL"]
+  "WAKU_TEST_SCOPED_URL", "WAKU_TEST_SCOPED_MODEL", "WAKU_TEST_SCOPED_SMALL",
+  "WAKU_TEST_REGI_KEY", "WAKU_TEST_REGI_URL", "WAKU_TEST_PLAIN_KEY"]
 
 proc saveEnv(keys: openArray[string]): seq[(string, bool, string)] =
   for name in keys:
@@ -211,6 +248,83 @@ suite "phase 5c catalog listing":
     let other = listModels(s2, rows, f, "orouter")
     assert gotUrl == "https://openrouter.ai/api/v1/models"
     assert other["endpoint"].getStr() == "https://openrouter.ai/api/v1"
+
+suite "regional catalog selection (OCR follow-ups S2b)":
+  # `catalog.nim:80` could not select a regional catalog because the
+  # providers parser dropped per-endpoint `catalog_url`. The endpoint
+  # paired with the active base URL wins; everything else keeps
+  # today's derivation byte-identically (pinned on both sides below).
+  setup:
+    let savedEnv = saveEnv(catalogEnvKeys)
+    clearModelsCache()
+    clearPriceCache()
+  teardown:
+    restoreEnv(savedEnv)
+    clearModelsCache()
+    clearPriceCache()
+
+  proc fetchInto(gotUrl: ref string): FetchFn =
+    result = proc(url, key: string): string {.closure.} =
+      gotUrl[] = url
+      return """{"data": [{"id": "regi-a"}]}"""
+
+  test "the endpoint paired with the active base URL selects its catalog":
+    putEnv("WAKU_TEST_REGI_KEY", "sk-regi")
+    let rows = parseProviders(regionalFixture)
+    var gotUrl = new string
+    var s = settingsFor("regi")
+    s.baseUrl = "https://api.cn.example/anthropic"
+    let res = listModels(s, rows, fetchInto(gotUrl))
+    assert res["listed"].getBool()
+    assert gotUrl[] == "https://api.cn.example/v1/models"
+    assert res["endpoint"].getStr() == "https://api.cn.example/anthropic"
+    assert modelIds(res) == @["regi-a"]
+
+  test "a trailing slash on either side still pairs base and catalog":
+    putEnv("WAKU_TEST_REGI_KEY", "sk-regi")
+    let rows = parseProviders(regionalFixture)
+    var gotUrl = new string
+    var s = settingsFor("regi")
+    s.baseUrl = "https://api.global.example/anthropic/"
+    discard listModels(s, rows, fetchInto(gotUrl))
+    assert gotUrl[] == "https://api.global.example/v1/models"
+
+  test "the provider-scoped base_url_env endpoint selects its catalog too":
+    putEnv("WAKU_TEST_REGI_KEY", "sk-regi")
+    putEnv("WAKU_TEST_REGI_URL", "https://api.cn.example/anthropic")
+    let rows = parseProviders(regionalFixture)
+    var gotUrl = new string
+    let res = listModels(settingsFor("regi"), rows, fetchInto(gotUrl))
+    assert gotUrl[] == "https://api.cn.example/v1/models"
+    assert res["endpoint"].getStr() == "https://api.cn.example/anthropic"
+
+  test "no matching endpoint keeps the row catalog_url (today)":
+    putEnv("WAKU_TEST_REGI_KEY", "sk-regi")
+    let rows = parseProviders(regionalFixture)
+    var gotUrl = new string
+    var s = settingsFor("regi")
+    s.baseUrl = "https://custom.example/anthropic"
+    discard listModels(s, rows, fetchInto(gotUrl))
+    assert gotUrl[] == "https://api.global.example/v1/models"
+
+  test "a matching endpoint without catalog_url keeps the row catalog_url":
+    # Empty endpoint `catalog_url` is today's derivation, unchanged:
+    # the row's own catalog URL is still the listing source.
+    putEnv("WAKU_TEST_REGI_KEY", "sk-regi")
+    let rows = parseProviders(regionalFixture)
+    var gotUrl = new string
+    var s = settingsFor("regi")
+    s.baseUrl = "https://api.bare.example/anthropic"
+    discard listModels(s, rows, fetchInto(gotUrl))
+    assert gotUrl[] == "https://api.global.example/v1/models"
+
+  test "catalog-less openai endpoint keeps the {base}/models derivation":
+    putEnv("WAKU_TEST_PLAIN_KEY", "sk-plain")
+    let rows = parseProviders(regionalFixture)
+    var gotUrl = new string
+    let res = listModels(settingsFor("plainregi"), rows, fetchInto(gotUrl))
+    assert res["listed"].getBool()
+    assert gotUrl[] == "https://api.plain.example/v1/models"
 
 suite "phase 5c catalog caching":
   setup:

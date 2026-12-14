@@ -176,6 +176,41 @@ base_url = "https://api.minimax.io/anthropic"
     assert probed[0].endpoints[1].label == "Global"
     assert probed[0].endpoints[1].baseUrl == "https://api.minimax.io/anthropic"
 
+  test "endpoint tables retain catalog_url; absent stays empty":
+    # OCR follow-ups S2b (`catalog:80`): a regional endpoint's listing
+    # URL differs from its anthropic base URL (kimi chats on
+    # moonshot.ai/anthropic, lists on moonshot.ai/v1/models), so the
+    # parser must carry it instead of dropping it.
+    let probed = parseProviders("""
+[kimi]
+kind = "anthropic"
+key_env = "MOONSHOT_API_KEY"
+base_url = "https://api.moonshot.ai/anthropic"
+catalog_url = "https://api.moonshot.ai/v1/models"
+
+[[kimi.endpoints]]
+label = "Global"
+base_url = "https://api.moonshot.ai/anthropic"
+catalog_url = "https://api.moonshot.ai/v1/models"
+
+[[kimi.endpoints]]
+label = "China"
+base_url = "https://api.moonshot.cn/anthropic"
+catalog_url = "https://api.moonshot.cn/v1/models"
+
+[[kimi.endpoints]]
+label = "Bare"
+base_url = "https://api.bare.example/anthropic"
+""")
+    assert probed.len == 1
+    assert probed[0].endpoints.len == 3
+    assert probed[0].endpoints[0].catalogUrl ==
+      "https://api.moonshot.ai/v1/models"
+    assert probed[0].endpoints[1].catalogUrl ==
+      "https://api.moonshot.cn/v1/models"
+    assert probed[0].endpoints[2].catalogUrl == "",
+      "an endpoint without catalog_url keeps the empty default"
+
   test "a row without endpoints carries none, and a later table starts clean":
     let probed = parseProviders("""
 [anthropic]

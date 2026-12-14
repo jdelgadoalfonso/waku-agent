@@ -1203,8 +1203,10 @@ suite "phase nim-first t8 the provider row's base url choice":
     let row = Provider(name: "minimax", keyEnv: "MINIMAX_API_KEY",
       baseUrl: "https://api.minimaxi.com/anthropic",
       baseUrlEnv: "MINIMAX_BASE_URL",
-      endpoints: @[(label: "China", baseUrl: "https://api.minimaxi.com/anthropic"),
-                   (label: "Global", baseUrl: "https://api.minimax.io/anthropic")])
+      endpoints: @[(label: "China", baseUrl: "https://api.minimaxi.com/anthropic",
+                    catalogUrl: "https://api.minimaxi.com/anthropic/v1/models"),
+                   (label: "Global", baseUrl: "https://api.minimax.io/anthropic",
+                    catalogUrl: "https://api.minimax.io/anthropic/v1/models")])
     let view = integrationFromProvider(row)
     assert view.env.len == 2
     assert view.env[0].name == "MINIMAX_API_KEY"

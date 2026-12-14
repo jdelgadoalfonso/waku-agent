@@ -442,3 +442,54 @@ suite "spec 012 stamped lines":
     let row = readLines(t.path)[1]
     assert row["source"].getStr() == "mcp:engram"
     removeDir(home)
+
+suite "a tracer whose file cannot be opened (fail-open)":
+  # OCR follow-ups S2b: observability must never crash the host. Only
+  # the app receipt caller demonstrably handles a tracer raise (it
+  # catches CatchableError AND Defect); turn/endTurn and the loop's
+  # composed notify do not, so a failed open drops the line instead
+  # of raising or dereferencing the nil stream.
+  test "a trace path that cannot be opened drops every line, turn still closes":
+    let home = freshHome("waku-trace-unwritable")
+    var t = newTracer(home, "openrouter", "m")
+    createDir(t.path)  # the daily trace file is a directory: open fails
+    t.turn("hi")
+    assert t.turnId.startsWith("t_")
+    t.event("llm", %*{"usage": {"in": 3, "out": 1}})
+    t.event("tool", %*{"tool": "echo"})
+    t.endTurn("yo", 1)
+    assert t.turnId == ""
+    assert dirExists(t.path), "nothing was written over the directory"
+    removeDir(home)
+
+  test "a usage ledger that cannot be opened drops the row, trace still lands":
+    let home = freshHome("waku-trace-usageunwritable")
+    var t = newTracer(home, "openrouter", "m")
+    createDir(home / "usage.jsonl")  # the ledger path is a directory
+    t.turn("hi")
+    t.event("llm", %*{"usage": {"in": 3, "out": 1}})
+    t.endTurn("yo", 1)
+    let lines = readLines(t.path)
+    assert lines.len == 3
+    assert lines[1]["type"].getStr() == "llm"
+    assert dirExists(home / "usage.jsonl")
+    removeDir(home)
+
+  test "a home that is a regular file drops trace and ledger, turn still closes":
+    let home = freshHome("waku-trace-homefile")
+    removeDir(home)
+    writeFile(home, "not a directory")
+    var t = newTracer(home, "openrouter", "m")
+    t.turn("hi")
+    assert t.turnId.startsWith("t_")
+    t.event("llm", %*{"usage": {"in": 3, "out": 1}})
+    t.endTurn("yo", 1)
+    assert t.turnId == ""
+    removeFile(home)
+
+  test "a nil tracer drops every write":
+    var t: Tracer
+    t.turn("hi")
+    t.event("llm", %*{"usage": {"in": 3, "out": 1}})
+    t.endTurn("yo", 1)
+    assert t.isNil

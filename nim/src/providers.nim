@@ -13,11 +13,12 @@ import std/strutils
 import std/tables
 
 type
-  Endpoint* = tuple[label, baseUrl: string]
-    ## One `[[name.endpoints]]` table: a regional base URL and the label the
-    ## connections page offers for it. Python carries the same pair on its
-    ## `Endpoint` dataclass; the `.env.example` renderer turns the list into
-    ## one Base URL `CHOICE` field.
+  Endpoint* = tuple[label, baseUrl, catalogUrl: string]
+    ## One `[[name.endpoints]]` table: a regional base URL, the label the
+    ## connections page offers for it, and the catalog paired with that
+    ## region (`""` when the row sets none). Python carries the same triple
+    ## on its `ProviderEndpoint` dataclass; the `.env.example` renderer turns
+    ## the list into one Base URL `CHOICE` field.
 
   Provider* = object
     ## One row of `data/providers.toml`. Empty string means the row sets
@@ -150,7 +151,8 @@ proc parseProviders*(text: string): seq[Provider] =
         if endpointOwner < 0:
           result.add(defaultProvider(owner))
           endpointOwner = result.high
-        result[endpointOwner].endpoints.add((label: "", baseUrl: ""))
+        result[endpointOwner].endpoints.add(
+          (label: "", baseUrl: "", catalogUrl: ""))
       elif not line.startsWith("[[") and line.endsWith("]"):
         inArray = false
         result.add(defaultProvider(line[1 ..< ^1].strip()))
@@ -171,6 +173,8 @@ proc parseProviders*(text: string): seq[Provider] =
           result[endpointOwner].endpoints[^1].label = value
         elif key == "base_url":
           result[endpointOwner].endpoints[^1].baseUrl = value
+        elif key == "catalog_url":
+          result[endpointOwner].endpoints[^1].catalogUrl = value
       continue
     if ok:
       setStringField(result[^1], key, value)
