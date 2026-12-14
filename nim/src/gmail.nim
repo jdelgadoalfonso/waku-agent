@@ -228,12 +228,15 @@ proc draftPath*(home: string, to: string, nowUnix: int64): string =
     result = home / "outbox" / (draftStamp(nowUnix) & "-" &
       safeRecipient(to) & "-" & $n & ".txt")
 
-proc cleanHeaderField(s: string): string =
+proc cleanHeaderField*(s: string): string =
   ## One RFC 822 header value on a single line: CR/LF and other control
   ## characters become spaces, so a value copied from incoming mail can
   ## never terminate its header and inject another one (`Bcc:`, a second
   ## `To:`, a forged blank line) -- INJEXT, on both the draft and the
   ## live-send paths. Benign values are returned byte-identical.
+  ## Exported for `messages.sendMessage`'s outbox `To:` line, the same
+  ## one-line header shape (no import cycle: this module's deps never
+  ## import `messages`).
   for c in s:
     if ord(c) < 32 or ord(c) == 127:
       result.add ' '

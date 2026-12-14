@@ -48,10 +48,12 @@ proc icsEscapeText(s: string): string =
     .replace(",", "\\,").replace("\r\n", "\\n")
     .replace("\r", "\\n").replace("\n", "\\n")
 
-proc icsUnescapeText(s: string): string =
+proc icsUnescapeText*(s: string): string =
   ## The parser's half of `icsEscapeText`: `\n`/`\N` back to a line
   ## break, `\\`, `\,` and `\;` to the literal character. An unknown
   ## escape (a pre-fix file's literal backslash) is kept verbatim.
+  ## Exported for the other ICS reader (`triage.todaysEvents`), so every
+  ## reader unescapes what `writeIcs` escapes (INJEXT).
   var i = 0
   while i < s.len:
     if s[i] == '\\' and i + 1 < s.len:

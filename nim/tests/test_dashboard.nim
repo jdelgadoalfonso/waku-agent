@@ -2332,6 +2332,14 @@ suite "phase 8d judgment-arena wiring":
       """{"key": "clave-con-\u00e1"}""")[2])
     assert "ASCII" in bad["error"].getStr()
     assert not fileExists(root / ".env")
+    # CR/LF in the key: the endpoint refuses before the writer runs
+    # (and the writer gates again itself, pinned below), so neither the
+    # file nor the in-memory env ever carries the injected entry.
+    let crlf = parseJson(handlePost(d, "/api/judgment-arena/key",
+      $(%*{"key": "abc\nINJECTED_EVIL=1"}))[2])
+    assert "control" in crlf["error"].getStr(), $crlf
+    assert not fileExists(root / ".env")
+    assert d.env.getOrDefault("TYPESAFE_API_KEY", "") == ""
     let ok = parseJson(handlePost(d, "/api/judgment-arena/key",
       """{"key": "ts-live"}""")[2])
     assert ok["ok"].getBool()
@@ -2339,6 +2347,22 @@ suite "phase 8d judgment-arena wiring":
     assert ok["where"].getStr() == root / ".env"
     assert "TYPESAFE_API_KEY=ts-live" in readFile(root / ".env")
     assert d.env["TYPESAFE_API_KEY"] == "ts-live"
+    removeDir(root)
+
+  test "writeDotenvKey refuses a value that would inject entries":
+    let root = freshDir("waku-dash-dotenv-inject")
+    let path = root / ".env"
+    var raised = false
+    try:
+      writeDotenvKey(path, "WAKU_EXPERIMENTAL", "1\nINJECTED_EVIL=1")
+    except ValueError:
+      raised = true
+    assert raised
+    assert not fileExists(path)
+    # Benign values still write byte-identically (the settings caller's
+    # "1"/"" toggles and the judgment key's clean key both live here).
+    writeDotenvKey(path, "WAKU_EXPERIMENTAL", "1")
+    assert readFile(path) == "WAKU_EXPERIMENTAL=1\n"
     removeDir(root)
 
   test "judgment/stream validates the suite before any runner":

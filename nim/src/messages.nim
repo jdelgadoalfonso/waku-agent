@@ -15,6 +15,7 @@ import std/os
 import std/times
 import std/unicode
 
+import ./gmail
 import ./memory
 
 proc safeName*(to: string, maxLen = 40): string =
@@ -37,9 +38,12 @@ proc utcStamp*(): string =
 proc sendMessage*(home, to, body: string, stamp = ""): string =
   ## Draft `<stamp>-<safe-to>.txt` into the outbox and say so.
   ## `stamp` is injectable for deterministic tests; empty means "now".
+  ## The `To:` line rides gmail's header cleaner (INJEXT): a recipient
+  ## carrying CR/LF lands on that one line, never as forged headers.
   let s = if stamp.len > 0: stamp else: utcStamp()
   let fileName = s & "-" & safeName(to) & ".txt"
   createDir(home / "outbox")
-  writeFile(home / "outbox" / fileName, "To: " & to & "\n\n" & body & "\n")
+  writeFile(home / "outbox" / fileName,
+    "To: " & cleanHeaderField(to) & "\n\n" & body & "\n")
   return "Message to " & to & " placed in outbox (" & fileName &
     "). Nothing was sent — review it there."

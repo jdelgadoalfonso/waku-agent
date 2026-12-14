@@ -1013,11 +1013,14 @@ proc dotenvKeyOf(line: string): string =
     return ""
   s[0 ..< eq].strip()
 
-proc validDotenvEntry(name, value: string): bool =
+proc validDotenvEntry*(name, value: string): bool =
   ## One `NAME=value` line the verbatim writer can emit safely: a name
   ## with no `=`, whitespace or controls, and a value with no CR, LF or
   ## NUL. Anything else would let a user-supplied value (key, model,
   ## URL, custom key) inject extra dotenv entries on the next load.
+  ## Exported for the dashboard's second dotenv writer
+  ## (`dashboard/actions.writeDotenvKey`), so both writers share one
+  ## gate (INJEXT).
   if name.len == 0 or '=' in name:
     return false
   for c in name:

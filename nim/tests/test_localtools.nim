@@ -51,6 +51,19 @@ suite "phase 2c send_message":
     db.close()
     removeDir(home)
 
+  test "a recipient with CR/LF cannot inject outbox header lines":
+    let home = getTempDir() / "waku-msg-inject"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    let to = "Amy\nBcc: attacker@example.com"
+    discard sendMessage(home, to, "see you at noon", "20260714T090000")
+    let written = readFile(home / "outbox" /
+      "20260714T090000-" & safeName(to) & ".txt")
+    assert written == "To: Amy Bcc: attacker@example.com\n\n" &
+      "see you at noon\n", written
+    removeDir(home)
+
 suite "phase 2c manage_memory":
   test "fact search, update, delete with exact strings":
     let (home, db) = freshDb("waku-manage")

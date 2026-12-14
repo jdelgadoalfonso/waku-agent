@@ -18,6 +18,7 @@ import std/strutils
 import std/times
 
 import ./app
+import ./calendar
 import ./graph/agents
 import ./graph/engine
 import ./graph/nodes
@@ -205,7 +206,9 @@ proc todaysEvents*(home: string): string =
   var title = ""
   for line in lines(ics):
     if line.startsWith("SUMMARY:"):
-      title = line[len("SUMMARY:") .. ^1]
+      # `writeIcs` escapes TEXT (INJEXT): unescape here too, or escaped
+      # punctuation would show literally to every reader of this file.
+      title = icsUnescapeText(line[len("SUMMARY:") .. ^1])
     elif line.startsWith("DTSTART") and today in line and title.len > 0:
       lines.add(title)
   if lines.len == 0: "(nothing today)" else: lines.join("; ")

@@ -182,6 +182,16 @@ suite "phase 4d calendar":
       "BEGIN:VEVENT\nSUMMARY:Swim\nDTSTART:" & today & "T090000\n")
     assert todaysEvents(home) == "Swim"
 
+  test "an escaped SUMMARY displays unescaped (INJEXT writer symmetry)":
+    let home = freshHome("waku-tri-ics-esc")
+    let today = format(now(), "yyyyMMdd")
+    # Exactly what slice 2's ICS writer emits for the title
+    # "Meet, Inc; Q3\plan<LF>review" (RFC 5545 TEXT escapes):
+    writeFile(home / "calendar.ics",
+      "BEGIN:VEVENT\nSUMMARY:Meet\\, Inc\\; Q3\\\\plan\\nreview\n" &
+      "DTSTART:" & today & "T090000\n")
+    assert todaysEvents(home) == "Meet, Inc; Q3\\plan\nreview"
+
   test "a day with nothing reads (nothing today)":
     let home = freshHome("waku-tri-empty")
     writeFile(home / "calendar.ics",

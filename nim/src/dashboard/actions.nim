@@ -451,8 +451,18 @@ proc writeDotenvKey*(path, name, value: string) =
   ## missing, keep every other byte. Same shape as the 5d2 writer (plain
   ## `KEY=VALUE` lines, no quoting — toggle values are `"1"`/`""`).
   ## An empty path skips disk (tests + in-memory callers).
+  ## The integrations gate rides here too (INJEXT): CR/LF/NUL in the
+  ## name or value raises `ValueError` before the file is touched, so
+  ## no caller can inject extra dotenv entries through this writer.
+  ## Both call sites stay sane under the raise: `applySettings` only
+  ## ever passes `"1"`/`""`, the judgment-key endpoint pre-validates
+  ## with `checkJudgmentKey`, and `handlePost`'s catch-all answers any
+  ## raise as a 200 `{"error": ...}` before either caller touches its
+  ## in-memory env line.
   if path.len == 0:
     return
+  if not validDotenvEntry(name, value):
+    raise newException(ValueError, "invalid dotenv entry")
   var lines: seq[string] = @[]
   if fileExists(path):
     lines = readFile(path).split('\n')
