@@ -435,20 +435,47 @@ proc liveJevAsk*(state: string, ask: JsonNode, post: JevPostFn,
     tokens = safeJsonInt(usage.jget("input_tokens"))
   return (doc.jget("answers"), ms, tokens.float / 1000000.0 * jevCostPerM)
 
+proc liveJevPostAt*(endpoint, body, key: string): tuple[ok: bool,
+    text: string, ms: int64] =
+  ## The live System One POST to `endpoint` over `http.nim`'s
+  ## capped seam. Real socket — never in tests (they inject
+  ## `JevPostFn` recordings); the endpoint is a parameter only so
+  ## the bounded factory pins can aim it at a loopback stub,
+  ## exactly like the other live seams' URL parameters.
+  ## `liveJevPost` below is the production spelling, endpoint fixed
+  ## at `jevEndpoint`.
+  ##
+  ## NETBOUNDS (OCR follow-ups slice B/F2b): the scheme is
+  ## validated BEFORE the Bearer header is built; the body is read
+  ## capped-and-streaming (past `httpBodyCap` answers not-ok);
+  ## single-hop (`maxRedirects = 0` — a fixed API base, no benign
+  ## redirect to preserve); the client closes in `cappedFetch`'s
+  ## bare finally on every path (the old sync shape never closed
+  ## it at all). `postContent` semantics preserved: a 4xx/5xx
+  ## answers not-ok carrying the status line, as the raised
+  ## `HttpRequestError` used to, after the same 160-char bound.
+  let t0 = getMonoTime()
+  try:
+    requireHttpScheme(endpoint)
+    let headers = newHttpHeaders(
+      [("Authorization", "Bearer " & key),
+       ("Content-Type", "application/json")])
+    let r = cappedFetch(endpoint, "POST", body, headers,
+      timeoutMs = 30 * 1000, maxRedirects = 0)
+    if r.status in 400 .. 599:
+      raise newException(HttpRequestError, r.statusLine)
+    if r.truncated:
+      raise newException(ValueError,
+        "response body exceeds the " & $httpBodyCap & " byte cap")
+    return (true, r.text, int64((getMonoTime() - t0).inMilliseconds))
+  except CatchableError as exc:
+    return (false, exc.msg[0 ..< min(160, exc.msg.len)], 0)
+
 proc liveJevPost*(body, key: string): tuple[ok: bool, text: string,
     ms: int64] =
   ## The live System One POST over the TLS helper. Real socket — never
   ## in tests (they inject `JevPostFn` recordings).
-  var client = newTlsHttpClient(timeout = 30 * 1000)
-  let t0 = getMonoTime()
-  try:
-    client.headers = newHttpHeaders(
-      [("Authorization", "Bearer " & key),
-       ("Content-Type", "application/json")])
-    let text = client.postContent(jevEndpoint, body)
-    return (true, text, int64((getMonoTime() - t0).inMilliseconds))
-  except CatchableError as exc:
-    return (false, exc.msg[0 ..< min(160, exc.msg.len)], 0)
+  liveJevPostAt(jevEndpoint, body, key)
 
 proc promptFor*(questions: JsonNode): string =
   ## Port of `_prompt_for`: one line per question id.

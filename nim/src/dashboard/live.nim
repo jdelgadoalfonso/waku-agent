@@ -739,18 +739,33 @@ proc liveVoiceFn*(envOf: proc(): Table[string, string] {.closure.} = nil,
       discard tryRemoveFile(tmp)
 
 proc liveCatalogFetch*(url, key: string): string =
-  ## The catalog `FetchFn` with a live client: stdlib GET with a 15s
-  ## timeout. Non-2xx raises, like the transport — `listModels` turns it
-  ## into the listed=false shape, never a 500. The client comes from
-  ## `http.nim`'s one helper, so a catalog URL gets the TLS context in a
-  ## `-d:wakuTls` build.
-  var client = newTlsHttpClient(timeout = 15000)
-  try:
-    if key.len > 0:
-      client.headers = newHttpHeaders({"Authorization": "Bearer " & key})
-    return client.getContent(url)
-  finally:
-    client.close()
+  ## The catalog `FetchFn` with a live client: a GET with a 15s
+  ## timeout. 4xx/5xx raises carrying the status line, like the
+  ## transport (`getContent`) before it — `listModels` turns it
+  ## into the listed=false shape, never a 500. The client comes
+  ## from `http.nim`'s one helper, so a catalog URL gets the TLS
+  ## context in a `-d:wakuTls` build.
+  ##
+  ## NETBOUNDS (OCR follow-ups slice B/F2b): over
+  ## `cappedFetchFollow` — scheme validated before the Bearer
+  ## header is built and before every redirect hop; provider
+  ## models endpoints are followed (max 5, per-hop re-validated,
+  ## body capped per hop) exactly as the stdlib client followed
+  ## them, with `Authorization` stripped on a cross-origin hop.
+  ## The client closes in `cappedFetch`'s bare finally per hop.
+  requireHttpScheme(url)
+  let headers = if key.len > 0:
+      newHttpHeaders({"Authorization": "Bearer " & key})
+    else:
+      newHttpHeaders()
+  let r = cappedFetchFollow(url, "GET", "", headers,
+    timeoutMs = 15000, maxRedirects = 5)
+  if r.status in 400 .. 599:
+    raise newException(HttpRequestError, r.statusLine)
+  if r.truncated:
+    raise newException(ValueError,
+      "response body exceeds the " & $httpBodyCap & " byte cap")
+  result = r.text
 
 proc findStaticDir*(): string =
   ## Locate the dashboard frontend in a checkout, trying the caller's

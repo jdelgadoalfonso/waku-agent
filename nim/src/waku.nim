@@ -404,19 +404,33 @@ proc writeUsage*() =
   for cmd in cliCommands:
     echo "  " & cmd
 
-proc fetchHttp(url: string): string =
-  ## The real fetch for `skill install`: stdlib httpclient GET with a
-  ## 15s timeout (Python's `urlopen(raw, timeout=15)`). Non-2xx raises
-  ## `HttpRequestError`, like urllib's HTTPError; the dispatch turns any
-  ## fetch error into stderr + exit 1. The client comes from `http.nim`'s
-  ## one helper, so a skill from an `https` URL gets the TLS context in
-  ## a `-d:wakuTls` build and is refused before any byte goes out in the
-  ## default one.
-  let client = newTlsHttpClient(timeout = 15000)
-  try:
-    return client.getContent(url)
-  finally:
-    client.close()
+proc fetchHttp*(url: string): string =
+  ## The real fetch for `skill install`: a GET with a 15s timeout
+  ## (Python's `urlopen(raw, timeout=15)`). 4xx/5xx raises
+  ## `HttpRequestError` carrying the status line, like urllib's
+  ## HTTPError and `getContent` before it; the dispatch turns any
+  ## fetch error into stderr + exit 1. The client comes from
+  ## `http.nim`'s one helper, so a skill from an `https` URL gets the
+  ## TLS context in a `-d:wakuTls` build and is refused before any
+  ## byte goes out in the default one.
+  ##
+  ## NETBOUNDS (OCR follow-ups slice B/F2b): over `cappedFetchFollow`
+  ## — the scheme is validated before the first dial AND before
+  ## every redirect hop (a skill URL legitimately redirects: github
+  ## raw/archive links 302, and Python followed them, so this seam
+  ## follows too, max 5, each hop re-validated and body-capped;
+  ## a hop to `gopher://` is refused here instead of dialed as
+  ## plain HTTP as the stdlib client's following used to). No
+  ## credentials ride this fetch, so no single-hop restriction;
+  ## the client closes in `cappedFetch`'s bare finally per hop.
+  let r = cappedFetchFollow(url, "GET", "", newHttpHeaders(),
+    timeoutMs = 15000, maxRedirects = 5)
+  if r.status in 400 .. 599:
+    raise newException(HttpRequestError, r.statusLine)
+  if r.truncated:
+    raise newException(ValueError,
+      "response body exceeds the " & $httpBodyCap & " byte cap")
+  result = r.text
 
 proc runSkillInstall*(url: string): int =
   ## `skill install <url>`: fetch, validate, drop into WAKU_HOME/skills.

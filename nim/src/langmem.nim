@@ -220,21 +220,34 @@ proc livePgQuery(conninfo, sql: string, args: seq[string],
 
 proc liveEmbedTexts(c: LangMemClient, texts: seq[string]): EmbedBatch =
   ## `POST {base}/v1/embeddings` by hand, batched: one call per `add`, one
-  ## per `search`. No openai dependency, the same helper the other backends
-  ## use. A short or shapeless answer is a failed answer, not a partial one.
-  var client = newTlsHttpClient(timeout = 30 * 1000)
+  ## per `search`. No openai dependency, over `http.nim`'s capped seam
+  ## like the other backends. A short or shapeless answer is a failed
+  ## answer, not a partial one. (Slice 5's `Defect` boundaries live in
+  ## `tryQuery`/`tryEmbed` below and are untouched by this change.)
+  ##
+  ## NETBOUNDS (OCR follow-ups slice B/F2b): scheme validated BEFORE
+  ## the Bearer header is built; capped streaming body (past
+  ## `httpBodyCap` is `ok: false` naming the cap); single-hop
+  ## (`maxRedirects = 0` — a fixed API base, no benign redirect to
+  ## preserve); client closed in `cappedFetch`'s bare finally.
   try:
+    let url = c.openaiBase & "/v1/embeddings"
+    requireHttpScheme(url)
     var inputs = newJArray()
     for t in texts:
       inputs.add(%t)
-    let response = client.request(c.openaiBase & "/v1/embeddings", HttpPost,
-      $(%*{"model": c.embedModel, "input": inputs}),
-      newHttpHeaders([("Content-Type", "application/json"),
-                      ("Authorization", "Bearer " & c.openaiKey)]))
-    if not response.status.startsWith("2"):
+    let headers = newHttpHeaders([("Content-Type", "application/json"),
+                      ("Authorization", "Bearer " & c.openaiKey)])
+    let r = cappedFetch(url, "POST",
+      $(%*{"model": c.embedModel, "input": inputs}), headers,
+      timeoutMs = 30 * 1000, maxRedirects = 0)
+    if r.truncated:
+      raise newException(ValueError,
+        "response body exceeds the " & $httpBodyCap & " byte cap")
+    if r.status notin 200 .. 299:
       return EmbedBatch(ok: false,
-        detail: "HTTP " & response.status & ": " & bounded(response.body.strip()))
-    let parsed = parseJson(response.body)
+        detail: "HTTP " & r.statusLine & ": " & bounded(r.text.strip()))
+    let parsed = parseJson(r.text)
     let data = parsed.jget("data")
     if data.kind != JArray or data.len != texts.len:
       return EmbedBatch(ok: false, detail: "embeddings: shapeless answer")
@@ -250,8 +263,6 @@ proc liveEmbedTexts(c: LangMemClient, texts: seq[string]): EmbedBatch =
     EmbedBatch(ok: true, vecs: vecs)
   except CatchableError as exc:
     EmbedBatch(ok: false, detail: bounded(exc.msg))
-  finally:
-    client.close()
 
 proc newLangMemClient*(openaiKey: string, topK = 4,
                        embedModel = "openai:text-embedding-3-small",

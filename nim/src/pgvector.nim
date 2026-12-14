@@ -200,20 +200,32 @@ proc liveQuery(conninfo, sql: string, args: seq[string],
       db.close()
 
 proc liveEmbed(c: PgClient, text: string): EmbedAnswer =
-  ## `POST {base}/v1/embeddings` by hand: no openai dependency, the same
-  ## helper the mem0/zep clients use. The shape tolerance is deliberate — the
-  ## API has one shape today and the failure mode of pinning to it exactly is
-  ## a benchmark that breaks on a version bump.
-  var client = newTlsHttpClient(timeout = 30 * 1000)
+  ## `POST {base}/v1/embeddings` by hand: no openai dependency, over
+  ## `http.nim`'s capped seam like the mem0/zep clients. The shape
+  ## tolerance is deliberate — the API has one shape today and the
+  ## failure mode of pinning to it exactly is a benchmark that breaks
+  ## on a version bump.
+  ##
+  ## NETBOUNDS (OCR follow-ups slice B/F2b): scheme validated BEFORE
+  ## the Bearer header is built; capped streaming body (past
+  ## `httpBodyCap` is `ok: false` naming the cap); single-hop
+  ## (`maxRedirects = 0` — a fixed API base, no benign redirect to
+  ## preserve); client closed in `cappedFetch`'s bare finally.
   try:
-    let response = client.request(c.openaiBase & "/v1/embeddings", HttpPost,
-      $(%*{"model": c.embedModel, "input": text}),
-      newHttpHeaders([("Content-Type", "application/json"),
-                      ("Authorization", "Bearer " & c.openaiKey)]))
-    if not response.status.startsWith("2"):
+    let url = c.openaiBase & "/v1/embeddings"
+    requireHttpScheme(url)
+    let headers = newHttpHeaders([("Content-Type", "application/json"),
+                      ("Authorization", "Bearer " & c.openaiKey)])
+    let r = cappedFetch(url, "POST",
+      $(%*{"model": c.embedModel, "input": text}), headers,
+      timeoutMs = 30 * 1000, maxRedirects = 0)
+    if r.truncated:
+      raise newException(ValueError,
+        "response body exceeds the " & $httpBodyCap & " byte cap")
+    if r.status notin 200 .. 299:
       return EmbedAnswer(ok: false,
-        detail: "HTTP " & response.status & ": " & bounded(response.body.strip()))
-    let parsed = parseJson(response.body)
+        detail: "HTTP " & r.statusLine & ": " & bounded(r.text.strip()))
+    let parsed = parseJson(r.text)
     let embedding = parsed.jget("data")
     if embedding.kind == JArray and embedding.len > 0:
       let vec = embedding[0].jget("embedding")
@@ -225,8 +237,6 @@ proc liveEmbed(c: PgClient, text: string): EmbedAnswer =
     EmbedAnswer(ok: false, detail: "embeddings: no vector in answer")
   except CatchableError as exc:
     EmbedAnswer(ok: false, detail: bounded(exc.msg))
-  finally:
-    client.close()
 
 proc newPgClient*(databaseUrl, openaiKey: string, topK = 4,
                   embedModel = "text-embedding-3-small",

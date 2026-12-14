@@ -240,6 +240,118 @@ proc cappedFetch*(url, meth, body: string, headers: HttpHeaders,
       "timed out after " & $timeoutMs & "ms")
   result = fut.read()
 
+proc redirectLocation(r: HttpFetchResult): string =
+  ## The `Location` of a redirect answer, first one, stripped.
+  ## Header names are case-insensitive on the wire and on arrival
+  ## stdlib preserves the sender's casing, so the compare lowers.
+  for (k, v) in r.headers:
+    if k.toLowerAscii() == "location":
+      return v.strip()
+  return ""
+
+proc originKey(url: string): string =
+  ## `scheme://host[:port]`, lowercased — the same-origin triple the
+  ## redirect walk compares against, mirroring stdlib's own
+  ## `sameOrigin` (scheme, host and port must all match).
+  let se = url.find("://")
+  if se < 0:
+    return url.toLowerAscii()
+  var rest = url[se + 3 .. ^1]
+  for stop in ['/', '?', '#']:
+    let i = rest.find(stop)
+    if i >= 0:
+      rest = rest[0 ..< i]
+  result = url[0 ..< se].toLowerAscii() & "://" & rest.toLowerAscii()
+
+proc resolveRedirect(base, loc: string): string =
+  ## One `Location` resolved against the URL that produced it.
+  ## Absolute values ride verbatim — `cappedFetchFollow` validates
+  ## the scheme right after, so a `gopher://` target is refused
+  ## there, never dialed. Protocol-relative inherits the base
+  ## scheme; root-relative replaces the path; anything else joins
+  ## the base directory (one `../` pops one segment). Fragments
+  ## never leave the client.
+  var l = loc.strip()
+  let frag = l.find('#')
+  if frag >= 0:
+    l = l[0 ..< frag]
+  if validHttpScheme(l) or "://" in l:
+    return l
+  let se = base.find("://")
+  let scheme = base[0 ..< se]
+  if l.startsWith("//"):
+    return scheme & ":" & l
+  let pathStart = base.find('/', se + 3)
+  let origin = if pathStart >= 0: base[0 ..< pathStart] else: base
+  if l.startsWith("/"):
+    return origin & l
+  var dir = base
+  for stop in ['?', '#']:
+    let i = dir.find(stop)
+    if i >= 0:
+      dir = dir[0 ..< i]
+  let lastSlash = dir.rfind('/')
+  dir = if lastSlash >= se + 3: dir[0 ..< lastSlash + 1]
+        else: origin & "/"
+  while l.startsWith("../"):
+    let cut = dir[0 ..< max(dir.len - 1, 0)].rfind('/')
+    if cut > se + 2:
+      dir = dir[0 ..< cut + 1]
+    l = l[3 .. ^1]
+  while l.startsWith("./"):
+    l = l[2 .. ^1]
+  result = dir & l
+
+proc cappedFetchFollow*(url, meth, body: string, headers: HttpHeaders,
+    cap = httpBodyCap, timeoutMs = 20_000,
+    maxRedirects = 5): HttpFetchResult =
+  ## `cappedFetch` with a validated redirect walk: the seams whose
+  ## benign traffic legitimately redirects (skill-install fetch —
+  ## Python `urlopen` parity; the dashboard catalog fetch) adopt
+  ## this instead of the single-hop shape slice B's credential
+  ## POSTs took. Every hop re-runs `requireHttpScheme` BEFORE it
+  ## is dialed (a redirect to `gopher://` is refused, never
+  ## dialed — the stdlib client's own following does not check),
+  ## every hop's body is read capped-and-streaming by the single-
+  ## hop `cappedFetch` underneath, and crossing to a new origin
+  ## strips `Authorization`/`Cookie` (the stdlib rule, latched
+  ## against the FIRST url). Method follows stdlib: 301/302/303
+  ## rewrite anything but GET/HEAD to a bodiless GET; 307/308 ride
+  ## verbatim. An exhausted or location-less chain returns the
+  ## last 3xx answer, exactly as the stdlib client did.
+  requireHttpScheme(url)
+  var hdrs = newHttpHeaders()
+  if not headers.isNil:
+    for (k, v) in headers.pairs:
+      hdrs.add(k, v)
+  let firstOrigin = originKey(url)
+  var curUrl = url
+  var curMeth = meth
+  var curBody = body
+  var hops = 0
+  while true:
+    let r = cappedFetch(curUrl, curMeth, curBody, hdrs, cap = cap,
+      timeoutMs = timeoutMs, maxRedirects = 0)
+    if r.status notin [301, 302, 303, 307, 308] or hops >= maxRedirects:
+      return r
+    let loc = redirectLocation(r)
+    if loc.len == 0:
+      return r
+    let next = resolveRedirect(curUrl, loc)
+    requireHttpScheme(next)
+    if originKey(next) != firstOrigin:
+      hdrs.del("Authorization")
+      hdrs.del("Cookie")
+    if r.status in [301, 302, 303] and
+        curMeth.toUpperAscii() notin ["GET", "HEAD"]:
+      curMeth = "GET"
+      curBody = ""
+      hdrs.del("Content-Length")
+      hdrs.del("Content-Type")
+      hdrs.del("Transfer-Encoding")
+    curUrl = next
+    inc hops
+
 proc openAiHeaders(t: Transport): HttpHeaders =
   newHttpHeaders([("Content-Type", "application/json"),
                   ("Authorization", "Bearer " & t.apiKey)])

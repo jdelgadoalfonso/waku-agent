@@ -259,24 +259,39 @@ proc wantsFormBody*(url: string): bool =
 
 proc liveGoogleFetch*(url, meth, body, bearer: string): tuple[status: int,
     text: string] =
-  ## The live round trip over `http.nim`'s one TLS helper: `https://` gets
+  ## The live round trip over `http.nim`'s capped seam: `https://` gets
   ## the TLS context in a `-d:wakuTls` build and is refused before any byte
   ## goes out in the default one. Real socket — never in tests.
-  var client = newTlsHttpClient(timeout = 20 * 1000)
-  # The encoding follows the endpoint (`wantsFormBody`), not this function's
-  # habit: one header for every call was the bug that broke the refresh.
-  var headers = @[("Content-Type",
-    if wantsFormBody(url): "application/x-www-form-urlencoded"
-    else: "application/json")]
-  if bearer.len > 0:
-    headers.add(("Authorization", "Bearer " & bearer))
-  client.headers = newHttpHeaders(headers)
+  ##
+  ## NETBOUNDS (OCR follow-ups slice B/F2b): the scheme is validated
+  ## BEFORE the Authorization header is built — the refresh POST's
+  ## form body carries the client secret, so a `gopher://` endpoint
+  ## must never receive either. Capped streaming body (past
+  ## `httpBodyCap` answers status 0 naming the cap); single-hop
+  ## (`maxRedirects = 0` — Google's API/token endpoints do not
+  ## redirect, and a 307 hop would re-send the secret body to a new
+  ## host); the client closes in `cappedFetch`'s bare finally on
+  ## every path (the old sync shape never closed it at all). The
+  ## `(status, text)` channel is unchanged: transport failures
+  ## answer `(0, reason)`, non-2xx answers ride their status+body.
   try:
-    let resp = if meth == "POST":
-      client.request(url, HttpPost, body)
-    else:
-      client.request(url, HttpGet)
-    return (resp.code.int, resp.body)
+    requireHttpScheme(url)
+    # The encoding follows the endpoint (`wantsFormBody`), not this
+    # function's habit: one header for every call was the bug that
+    # broke the refresh.
+    var headers = @[("Content-Type",
+      if wantsFormBody(url): "application/x-www-form-urlencoded"
+      else: "application/json")]
+    if bearer.len > 0:
+      headers.add(("Authorization", "Bearer " & bearer))
+    let verb = if meth == "POST": "POST" else: "GET"
+    let reqBody = if meth == "POST": body else: ""
+    let r = cappedFetch(url, verb, reqBody, newHttpHeaders(headers),
+      timeoutMs = 20 * 1000, maxRedirects = 0)
+    if r.truncated:
+      raise newException(ValueError,
+        "response body exceeds the " & $httpBodyCap & " byte cap")
+    return (r.status, r.text)
   except CatchableError as exc:
     return (0, exc.msg)
 
