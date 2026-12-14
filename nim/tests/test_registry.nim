@@ -135,7 +135,11 @@ suite "buildRegistry":
     db.close()
     removeDir(home)
 
-  test "browse_navigate adapts a cookie-unaware fetch when nil":
+  test "browse_navigate refuses a nil fetch instead of adapting it":
+    # NETBOUNDS: the old adapter fabricated status=200 for the
+    # wrapped multi-hop fetch, hiding its redirects from the
+    # per-hop SSRF revalidation. The bridge now fails closed;
+    # production passes the live single-hop fetch explicitly.
     let home = freshHome("waku-reg-browse-adapt")
     let db = connectDb(home)
     var settings = baseSettings(home)
@@ -144,7 +148,7 @@ suite "buildRegistry":
       stubPi(), stubApple(), sqliteFactStore(db), sqliteEpisodeStore(db))
     let text = reg.execute("browse_navigate",
       %*{"url": "https://example.com/", "session_id": "adapt"})
-    assert "results" in text
+    assert "single-hop" in text
     db.close()
     removeDir(home)
 

@@ -203,29 +203,28 @@ proc sendWhatsappText*(http: WhatsappHttpFn, token, phoneNumberId, to,
     token) in 200 .. 299
 
 proc liveWhatsappPost*(url, payload, token: string): int =
-  ## The real Graph API call over `std/httpclient`. Real socket —
+  ## The real Graph API call over `http.nim`'s capped seam. Real socket —
   ## never called in tests (they inject `WhatsappHttpFn` fakes). The
   ## client comes from `http.nim`'s helper, so the Meta call carries the
   ## TLS context in a `-d:wakuTls` build and is refused before the token
   ## is written in the default one.
   ##
-  ## Transport failures PROPAGATE, and the bare `finally` is what does it:
-  ## a `try/except` nested in a `finally` running during exception
-  ## unwinding catches the in-flight exception, which used to turn the
-  ## no-TLS refusal into a returned 0. The caller that must stay total
-  ## is the webhook turn's `send` closure, which logs `sendFailedLine`
-  ## and re-raises so `runGatewayTurn` records `reply delivery`.
-  var client = newTlsHttpClient(timeout = 15000)
-  try:
-    client.headers = newHttpHeaders([("Content-Type", "application/json"),
-      ("Authorization", "Bearer " & token)])
-    let resp = client.post(url, payload)
-    try:
-      return parseInt(resp.status.split(' ')[0])
-    except ValueError:
-      return 0
-  finally:
-    client.close()
+  ## NETBOUNDS: the scheme is validated before the bearer header is
+  ## built, and `wantBody = false` — only the status is read, so a
+  ## body the old sync `post` buffered whole (bounded by nothing) is
+  ## never consumed at all; the client closes in `cappedFetch`'s
+  ## bare finally on every path.
+  ##
+  ## Transport failures PROPAGATE (the shape test_tls pins): the
+  ## caller that must stay total is the webhook turn's `send`
+  ## closure, which logs `sendFailedLine` and re-raises so
+  ## `runGatewayTurn` records `reply delivery`.
+  requireHttpScheme(url)
+  let headers = newHttpHeaders([("Content-Type", "application/json"),
+    ("Authorization", "Bearer " & token)])
+  let r = cappedFetch(url, "POST", payload, headers, timeoutMs = 15000,
+    maxRedirects = 0, wantBody = false)
+  result = r.status
 
 # ── the live webhook door (7d1) ───────────────────────────────────────
 
@@ -489,15 +488,48 @@ type
     ## one loop — Python gave the webhook its own thread, and a
     ## single-threaded port pays for that with a seam instead.
 
+const
+  whatsappMaxLine* = 8192
+    ## Request-line ceiling (NETBOUNDS): Meta's verify GET is short;
+    ## `recvLine` alone would buffer an endless line whole.
+  whatsappMaxHeaderLine* = 8192
+    ## Per-header-line ceiling, same reason.
+  whatsappMaxHeaders* = 64
+    ## Header-count ceiling: past this the request is refused.
+  whatsappMaxBody* = 1_000_000
+    ## Body ceiling (the HMAC covers the raw body, so it is kept
+    ## whole — but bounded): Meta webhook payloads are far below it.
+
+proc recvBoundedLine(client: Socket, maxLen: int): string =
+  ## One `\n`-terminated line of at most `maxLen` bytes (trailing
+  ## `\r` dropped, like `recvLine`); EOF before any byte answers "".
+  ## Past the cap raises `ValueError` — `serveWhatsapp`'s catch
+  ## closes the client, which is the connection-level refusal.
+  var line = ""
+  while true:
+    let ch = client.recv(1)
+    if ch.len == 0:
+      break
+    if ch == "\n":
+      break
+    line.add(ch)
+    if line.len > maxLen:
+      raise newException(ValueError, "whatsapp request line too large")
+  if line.endsWith("\r"):
+    line.setLen(line.len - 1)
+  result = line
+
 proc readWhatsappRequest*(client: Socket): WhatsappRequest =
   ## Read one HTTP request off the wire: the request line, the headers
   ## (`X-Hub-Signature-256` is the only one the handler reads) and a
-  ## `Content-Length` body. A request line that does not parse comes back
-  ## with an empty verb, which the door answers 404 — the same shape the
-  ## dashboard's `serveOne` uses for an unknown api path.
+  ## `Content-Length` body, each bounded (see the caps above); an
+  ## oversize line/header/body raises `ValueError` and the caller
+  ## closes the connection. A request line that does not parse comes
+  ## back with an empty verb, which the door answers 404 — the same
+  ## shape the dashboard's `serveOne` uses for an unknown api path.
   result = WhatsappRequest(verb: "", target: "", body: "",
     signature: "")
-  let line = client.recvLine().strip()
+  let line = recvBoundedLine(client, whatsappMaxLine).strip()
   if line.len == 0:
     return result
   let parts = line.split(' ')
@@ -506,10 +538,14 @@ proc readWhatsappRequest*(client: Socket): WhatsappRequest =
   result.verb = parts[0]
   result.target = parts[1]
   var length = 0
+  var headerCount = 0
   while true:
-    let header = client.recvLine()
+    let header = recvBoundedLine(client, whatsappMaxHeaderLine)
     if header.strip().len == 0:
       break
+    inc headerCount
+    if headerCount > whatsappMaxHeaders:
+      raise newException(ValueError, "whatsapp request has too many headers")
     let colon = header.find(':')
     if colon <= 0:
       continue
@@ -522,6 +558,8 @@ proc readWhatsappRequest*(client: Socket): WhatsappRequest =
         length = parseInt(value)
       except ValueError:
         length = 0
+  if length > whatsappMaxBody:
+    raise newException(ValueError, "whatsapp request body too large")
   if length <= 0:
     return result
   var remaining = length

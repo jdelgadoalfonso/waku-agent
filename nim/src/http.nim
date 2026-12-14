@@ -102,15 +102,143 @@ proc newTlsHttpClient*(timeout = -1, maxRedirects = 5): HttpClient =
   else:
     newHttpClient(timeout = timeout, maxRedirects = maxRedirects)
 
-proc newTlsAsyncHttpClient*(): AsyncHttpClient =
+proc newTlsAsyncHttpClient*(maxRedirects = 5): AsyncHttpClient =
   ## The streaming twin: same one-context rule, same default-build
   ## behaviour. Separate because the two constructors differ (this one
   ## has no timeout and returns a `FutureStream` body), and one helper
-  ## per shape is still one place to change.
+  ## per shape is still one place to change. `maxRedirects` rides
+  ## along since NETBOUNDS: the capped fetch must be able to ask for
+  ## a single hop and revalidate any redirect itself, hop by hop.
   when defined(wakuTls) and defined(ssl):
-    newAsyncHttpClient(sslContext = tlsContext())
+    newAsyncHttpClient(sslContext = tlsContext(),
+      maxRedirects = maxRedirects)
   else:
-    newAsyncHttpClient()
+    newAsyncHttpClient(maxRedirects = maxRedirects)
+
+# ── NETBOUNDS: scheme first, then clients, capped streaming reads ────
+#
+# The one factory seam every inventoried fetch path in this slice
+# adopts (Transport above, search/gitlab/whatsapp live adapters):
+# the scheme is validated BEFORE any credential header is built or
+# any client exists, the client is closed in a bare `finally` on
+# every path, and bodies are read chunk by chunk with an abort at
+# the cap — never materialised whole and truncated after the fact.
+
+const httpBodyCap* = 4_000_000
+  ## Ceiling for one non-streaming response body (LLM JSON, error
+  ## bodies). Streaming SSE is line-capped instead (see pumpLines):
+  ## a generation may run long, but one line may not.
+
+proc validHttpScheme*(url: string): bool =
+  ## True only for `http://` / `https://` (either case).
+  if url.len >= 7 and url[0 ..< 7].toLowerAscii() == "http://":
+    return true
+  if url.len >= 8 and url[0 ..< 8].toLowerAscii() == "https://":
+    return true
+  false
+
+proc requireHttpScheme*(url: string) =
+  ## Refuse before credentials or dials: NETBOUNDS found live paths
+  ## attaching an API key/token header and dialling whatever scheme
+  ## the URL named (a `gopher://` base received the bearer token).
+  ## The message names the rule, never the URL (it may carry
+  ## userinfo credentials of its own).
+  if not validHttpScheme(url):
+    raise newException(ValueError,
+      "refused: only http:// and https:// URLs are fetched")
+
+proc newBoundedHttpClient*(url: string, timeoutMs = -1,
+    maxRedirects = 5): HttpClient =
+  ## The sync factory seam: scheme validated first, then timeout and
+  ## redirect budget on the one TLS helper. Callers that need a
+  ## streaming capped read use `cappedFetch` below instead.
+  requireHttpScheme(url)
+  newTlsHttpClient(timeout = timeoutMs, maxRedirects = maxRedirects)
+
+proc readBodyCapped*(stream: FutureStream[string],
+    cap: int): Future[(string, bool)] {.async.} =
+  ## Read a response body stream chunk by chunk, aborting the moment
+  ## the cap is crossed: `(text, truncated)` with `text` at most
+  ## `cap` bytes. The caller closes the client, which is what stops
+  ## the sender; nothing past the cap is ever buffered.
+  var acc = ""
+  let limit = max(cap, 0)
+  while true:
+    let (ok, chunk) = await stream.read()
+    if not ok:
+      break
+    if acc.len + chunk.len > limit:
+      let keep = limit - acc.len
+      if keep > 0:
+        acc.add(chunk[0 ..< keep])
+      return (acc, true)
+    acc.add(chunk)
+  return (acc, false)
+
+type HttpFetchResult* = object
+  ## One capped round trip: status, status line, headers (wire order)
+  ## and at most `cap` body bytes, with `truncated` when the sender
+  ## had more. `text` is "" when `wantBody` was false.
+  status*: int
+  statusLine*: string
+  headers*: seq[tuple[name, value: string]]
+  text*: string
+  truncated*: bool
+
+proc methodOf(meth: string): HttpMethod =
+  case meth.toUpperAscii()
+  of "POST": HttpPost
+  of "PUT": HttpPut
+  of "DELETE": HttpDelete
+  of "HEAD": HttpHead
+  of "PATCH": HttpPatch
+  else: HttpGet
+
+proc cappedFetchAsync(url, meth, body: string, headers: HttpHeaders,
+    cap, maxRedirects: int, wantBody: bool): Future[HttpFetchResult] {.async.} =
+  requireHttpScheme(url)
+  var client = newTlsAsyncHttpClient(maxRedirects = maxRedirects)
+  try:
+    let resp = await client.request(url, methodOf(meth), body, headers)
+    result.statusLine = resp.status
+    try:
+      result.status = parseInt(resp.status.split(' ')[0])
+    except ValueError:
+      result.status = 0
+    for k, v in resp.headers.pairs:
+      result.headers.add((k, v))
+    if wantBody:
+      let (text, truncated) = await readBodyCapped(resp.bodyStream, cap)
+      result.text = text
+      result.truncated = truncated
+  finally:
+    client.close()
+
+proc cappedFetch*(url, meth, body: string, headers: HttpHeaders,
+    cap = httpBodyCap, timeoutMs = 20_000, maxRedirects = 0,
+    wantBody = true): HttpFetchResult =
+  ## One synchronous capped round trip over the async client (the
+  ## sync client buffers the whole body before any cap can run, so
+  ## it cannot be the streaming seam). Scheme first; `timeoutMs` is
+  ## raced against the whole exchange (connect, headers, body) and
+  ## raises `TimeoutError`; the client is closed in a bare `finally`
+  ## inside the async leg on success, error and truncation alike.
+  ## Transport failures propagate like `std/httpclient`'s — callers
+  ## that must return a status (whatsapp) keep that contract.
+  requireHttpScheme(url)
+  let fut = cappedFetchAsync(url, meth, body, headers, cap,
+    maxRedirects, wantBody)
+  if timeoutMs <= 0:
+    return waitFor(fut)
+  if fut.finished:
+    if fut.failed:
+      raise fut.error
+    return fut.read()
+  let done = waitFor(fut.withTimeout(timeoutMs))
+  if not done:
+    raise newException(TimeoutError,
+      "timed out after " & $timeoutMs & "ms")
+  result = fut.read()
 
 proc openAiHeaders(t: Transport): HttpHeaders =
   newHttpHeaders([("Content-Type", "application/json"),
@@ -159,6 +287,12 @@ proc pumpLines(fs: FutureStream[string],
     if not ok:
       break
     buf.add(chunk)
+    if buf.len > httpBodyCap:
+      # NETBOUNDS: an endless line is an endless buffer. SSE lines
+      # are small by construction; one past the cap is a hostile or
+      # broken peer, and the transport's caller closes the client.
+      raise newException(ValueError,
+        "response line exceeds the " & $httpBodyCap & " byte cap")
     var start = 0
     for i in 0 ..< buf.len:
       if buf[i] == '\n':
@@ -214,19 +348,39 @@ proc anthropicAssembled(resp: JsonNode): JsonNode =
   result["usage"] = usev
 
 proc postJson(t: Transport, path: string, payload: JsonNode): Future[(AsyncHttpClient, AsyncResponse)] {.async.} =
+  # NETBOUNDS order: scheme BEFORE the credential headers are built
+  # and before any client exists to dial with them. A failed request
+  # closes the client here, so the caller owns a client only once a
+  # response exists to close in its own finally.
+  requireHttpScheme(t.baseUrl)
   let client = newTlsAsyncHttpClient()
-  let headers = if t.wire == wkOpenAi: t.openAiHeaders()
-                else: t.anthropicHeaders()
-  let resp = await client.request(t.baseUrl & path, HttpPost, $payload, headers)
-  return (client, resp)
+  try:
+    let headers = if t.wire == wkOpenAi: t.openAiHeaders()
+                  else: t.anthropicHeaders()
+    let resp = await client.request(t.baseUrl & path, HttpPost, $payload, headers)
+    return (client, resp)
+  except CatchableError:
+    client.close()
+    raise
 
 proc fetch(t: Transport, path: string, payload: JsonNode): tuple[status, body: string] =
   ## One POST: status+body with the client CLOSED again (a fresh client
   ## per call keeps connections from leaking across a long-lived loop).
+  ## The bare finally closes on every path — a body read that raises
+  ## used to skip the close and leak the socket. The body is read
+  ## capped-and-streaming; past `httpBodyCap` is a refusal, not a
+  ## whole-body buffer.
   let (client, resp) = waitFor postJson(t, path, payload)
-  result.status = resp.status
-  result.body = waitFor resp.body
-  client.close()
+  try:
+    result.status = resp.status
+    let (body, truncated) = waitFor readBodyCapped(resp.bodyStream,
+      httpBodyCap)
+    if truncated:
+      raise newException(ValueError,
+        "response body exceeds the " & $httpBodyCap & " byte cap")
+    result.body = body
+  finally:
+    client.close()
 
 proc createRemote*(t: Transport, req: JsonNode): JsonNode =
   ## One non-streaming turn leg. OpenAI wire retries once with the legacy
@@ -266,8 +420,12 @@ proc streamRemote*(t: Transport, req: JsonNode, onText: TextFn): JsonNode =
     let (client, resp) = waitFor postJson(t, "/chat/completions",
                                         openAiPayload(req, true))
     if not resp.status.startsWith("2"):
-      let body = waitFor resp.body
-      client.close()
+      var body = ""
+      try:
+        body = (waitFor readBodyCapped(resp.bodyStream,
+          httpBodyCap))[0]
+      finally:
+        client.close()
       raiseRefused(t.wire, resp.status, body)
     try:
       waitFor pumpLines(resp.bodyStream, onLine)
@@ -284,8 +442,12 @@ proc streamRemote*(t: Transport, req: JsonNode, onText: TextFn): JsonNode =
     let (client, resp) = waitFor postJson(t, "/v1/messages",
                                         anthropicPayload(req, true))
     if not resp.status.startsWith("2"):
-      let body = waitFor resp.body
-      client.close()
+      var body = ""
+      try:
+        body = (waitFor readBodyCapped(resp.bodyStream,
+          httpBodyCap))[0]
+      finally:
+        client.close()
       raiseRefused(t.wire, resp.status, body)
     try:
       waitFor pumpLines(resp.bodyStream, onLine)

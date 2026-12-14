@@ -162,39 +162,55 @@ proc encodeWsFrame*(opcode: int, payload: string, maskKey = "", fin = true): str
   else:
     result.add payload
 
+const wsMaxPayload* = 1_048_576
+  ## The largest payload one frame may declare (NETBOUNDS): a peer
+  ## announcing more is refused at the header, before its bytes are
+  ## buffered or decoded. Every peer here (dashboard push, Discord
+  ## gateway) sends far less; 1 MiB is headroom, not a target.
+
 proc wsFrameSize*(raw: string): int =
   ## How many bytes the frame at the front of `raw` occupies, or `-1`
-  ## while its header (or mask key) is still incomplete. This is the
+  ## while its header (or mask key) is still incomplete, or `-2` when
+  ## the declared payload exceeds `wsMaxPayload` — the reader's cue
+  ## to refuse the frame instead of buffering it forever. This is the
   ## one number the reader needs: it says whether to keep waiting.
   if raw.len < 2:
     return -1
   let second = ord(raw[1])
   let masked = (second and 0x80) != 0
-  var length = second and 0x7F
+  var length = uint64(second and 0x7F)
   var offset = 2
   if length == 126:
     if raw.len < 4:
       return -1
-    length = (ord(raw[2]) shl 8) or ord(raw[3])
+    length = uint64((ord(raw[2]) shl 8) or ord(raw[3]))
     offset = 4
   elif length == 127:
     if raw.len < 10:
       return -1
+    # RFC 6455: the MSB of the 64-bit length MUST be 0. A set bit is
+    # a length past any cap (and past a signed int), so refuse here.
+    if ord(raw[2]) > 0x7F:
+      return -2
     length = 0
     for i in 0 ..< 8:
-      length = (length shl 8) or ord(raw[2 + i])
+      length = (length shl 8) or uint64(ord(raw[2 + i]))
     offset = 10
+  if length > uint64(wsMaxPayload):
+    return -2
   if masked:
     if raw.len < offset + 4:
       return -1
     offset += 4
-  result = offset + length
+  result = offset + int(length)
 
 proc decodeWsFrame*(raw: string): WsFrame =
   ## The frame at the front of `raw`, unasked. Raises `ValueError`
   ## on a truncated frame: a caller that wants partial input asks
   ## `wsFrameSize` first, exactly like the reader does.
   let size = wsFrameSize(raw)
+  if size == -2:
+    raise newException(ValueError, "websocket frame too large")
   if size < 0 or raw.len < size:
     raise newException(ValueError, "truncated websocket frame")
   let head = ord(raw[0])

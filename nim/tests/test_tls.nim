@@ -732,6 +732,17 @@ proc closeIt(client: Socket) =
     # share. The scan above says nothing catches inside a finally; this
     # says there is still a finally doing the closing.
     let closing = "finally:\n    client.close()"
-    for name in ["discord.nim", "whatsapp.nim", "mcp.nim", "telegram.nim"]:
+    for name in ["discord.nim", "mcp.nim", "telegram.nim"]:
       let text = readFile(repoRoot() / "nim" / "src" / name)
       assert closing in text, name & " no longer closes in a bare finally"
+    # NETBOUNDS (slice 8): whatsapp's seam moved onto http.nim's
+    # `cappedFetch`, which owns the client and closes it in its own
+    # bare finally. The pin follows the seam: whatsapp must route
+    # through cappedFetch, and http.nim must carry the closing shape
+    # (the fd-count pin in test_netbounds_confine proves it runs).
+    let wa = readFile(repoRoot() / "nim" / "src" / "whatsapp.nim")
+    assert "cappedFetch(" in wa,
+      "whatsapp no longer routes through cappedFetch"
+    let httpText = readFile(repoRoot() / "nim" / "src" / "http.nim")
+    assert closing in httpText,
+      "http.nim no longer closes in a bare finally"

@@ -49,8 +49,64 @@ proc runDelegateEnv*(): StringTableRef =
     if key notin denied:
       result[key] = value
 
-proc isSafePath*(arg: string): bool =
-  ## Relative paths only: no absolute, no parent escape, no home.
+proc canonPath*(path: string): string =
+  ## Canonical form for containment: absolute, with `.`/`..` folded
+  ## against the *resolved* prefix and symlinks followed component
+  ## by component (CONFINE). A lexical norm is not enough:
+  ## `link/../secret` where `link` points outside must resolve
+  ## through the link, not beside it. A missing tail stays lexical
+  ## below its deepest existing ancestor (it cannot be a symlink).
+  let absPath = if isAbsolute(path): path else: getCurrentDir() / path
+  var queue: seq[string] = @[]
+  for part in absPath.split(DirSep):
+    if part.len > 0:
+      queue.add(part)
+  var resolved: seq[string] = @[]
+  var links = 0
+  var i = 0
+  while i < queue.len:
+    let comp = queue[i]
+    inc i
+    if comp == ".":
+      continue
+    if comp == "..":
+      if resolved.len > 0:
+        resolved.setLen(resolved.len - 1)
+      continue
+    var candidate = "/" & (resolved & @[comp]).join($DirSep)
+    var isLink = false
+    try:
+      isLink = getFileInfo(candidate, followSymlink = false).kind in
+        {pcLinkToFile, pcLinkToDir}
+    except CatchableError:
+      isLink = false
+    if isLink and links <= 40:
+      inc links
+      var target = ""
+      try:
+        target = expandSymlink(candidate)
+      except CatchableError:
+        target = ""
+      if target.len > 0:
+        if isAbsolute(target):
+          resolved.setLen(0)
+        var spliced: seq[string] = @[]
+        for part in target.split(DirSep):
+          if part.len > 0:
+            spliced.add(part)
+        for j in i ..< queue.len:
+          spliced.add(queue[j])
+        queue = spliced
+        i = 0
+        continue
+    resolved.add(comp)
+  result = "/" & resolved.join($DirSep)
+
+proc isSafePath*(arg: string, baseDir: string): bool =
+  ## Relative paths only, inside `baseDir` ("" = the process cwd):
+  ## no absolute, no `~`, no NUL — and, since CONFINE, the canonical
+  ## target (symlinks resolved) must stay under the canonical base,
+  ## so `link/secret` escaping through a planted symlink is refused.
   if arg.len == 0:
     return false
   if arg.startsWith("/") or arg.startsWith("~"):
@@ -59,7 +115,14 @@ proc isSafePath*(arg: string): bool =
     return false
   if '\0' in arg:
     return false
-  return true
+  let root = if baseDir.len > 0: baseDir else: getCurrentDir()
+  let base = canonPath(root)
+  let target = canonPath(root / arg)
+  result = target == base or target.startsWith(base & $DirSep)
+
+proc isSafePath*(arg: string): bool =
+  ## The one-arg spelling: containment under the process cwd.
+  isSafePath(arg, getCurrentDir())
 
 proc runArgv*(command: string, args: seq[string]): tuple[ok: bool,
     argv: seq[string], refusal: string] =
@@ -70,6 +133,24 @@ proc runArgv*(command: string, args: seq[string]): tuple[ok: bool,
   if command == "git":
     if args.len == 0 or args[0] notin runGitCommands:
       return (false, @[], runRefusal)
+    # CONFINE: a repo's .git/config must not choose programs for us.
+    # `-c` overrides outrank every config file (including includes),
+    # so the fsmonitor/pager/gpg executables, ssh transport and
+    # credential helpers a crafted config can name are neutralised
+    # before the subcommand; --no-ext-diff/--no-textconv (inserted
+    # by us, never user-supplied) stop diff.external and textconv
+    # drivers. An empty `-c diff.external=` was probed and errors
+    # the diff (exit 128), which is why the flag carries that load.
+    var gitArgv = @["git"]
+    for kv in ["core.fsmonitor=false", "core.pager=cat",
+        "log.showSignature=false", "core.sshCommand=",
+        "protocol.ext.allow=never", "credential.helper="]:
+      gitArgv.add("-c")
+      gitArgv.add(kv)
+    gitArgv.add(args[0])
+    if args[0] in ["diff", "log"]:
+      gitArgv.add("--no-ext-diff")
+      gitArgv.add("--no-textconv")
     for a in args[1 .. ^1]:
       if a.startsWith("-"):
         if a in ["-c", "-C"] or a.startsWith("--exec-path") or
@@ -84,7 +165,9 @@ proc runArgv*(command: string, args: seq[string]): tuple[ok: bool,
         return (false, @[], "Refused path '" & a &
           "' — relative paths inside the workspace only, no .. or " &
           "absolute paths.")
-    return (true, @["git"] & args, "")
+    for a in args[1 .. ^1]:
+      gitArgv.add(a)
+    return (true, gitArgv, "")
   for a in args:
     if a.startsWith("-"):
       if '\0' in a or ".." in a:
@@ -148,6 +231,20 @@ proc runRead*(run: RunRunner, workspaceRoot, command: string,
   let (wok, dir, wrefusal) = validWorkdir(workspaceRoot, cwd)
   if not wok:
     return wrefusal
+  # CONFINE, the arg half: `runArgv` checked paths lexically against
+  # the process cwd, but the command runs in `dir` — re-check every
+  # path arg canonically against the validated workdir so a symlink
+  # escape (`link/secret` -> outside) is refused before a process
+  # exists. Flags were already validated; git's subcommand is argv[0].
+  for idx, a in args:
+    if a.startsWith("-"):
+      continue
+    if command == "git" and idx == 0:
+      continue
+    if not isSafePath(a, dir):
+      return "Refused path '" & a &
+        "' — relative paths inside the workspace only, no .. or " &
+        "absolute paths."
   let timeout = if timeoutSec <= 0: runTimeoutSec
                 else: max(1, min(timeoutSec, 30))
   let res = run(argv, dir, timeout)

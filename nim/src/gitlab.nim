@@ -33,6 +33,12 @@ const
     ## eat the turn's context. The cut is announced so the model can say the
     ## thing was longer instead of summarising half of it.
   gitlabTimeoutSec* = 20
+  gitlabBodyCap* = 4_000_000
+    ## NETBOUNDS: the live GET streams through `http.cappedFetch`
+    ## and aborts at this cap instead of buffering an endless diff
+    ## JSON whole. Far above any real API answer; the 8000-char
+    ## reply ceiling (`gitlabMaxChars`) still shapes what the model
+    ## sees.
   gitlabDefaultLimit* = 10
   gitlabMaxLimit* = 50
   gitlabDefaultUrl* = "https://gitlab.com"
@@ -300,16 +306,27 @@ proc gitlabRead*(get: GitlabGetFn, baseUrl, token: string, command: string,
 
 proc liveGitlabGet*(url, token: string): tuple[ok: bool, status: int,
     text: string] =
-  ## The live GET over `http.nim`'s one TLS helper: `https://` gets the TLS
+  ## The live GET over `http.nim`'s capped seam: `https://` gets the TLS
   ## context in a `-d:wakuTls` build and is refused before any byte goes out
   ## in the default one. Real socket — never in tests (they inject
   ## `GitlabGetFn` recordings).
-  var client = newTlsHttpClient(timeout = gitlabTimeoutSec * 1000)
-  client.headers = newHttpHeaders([("Private-Token", token),
-                                   ("Accept", "application/json")])
+  ##
+  ## NETBOUNDS order: scheme validated BEFORE the Private-Token header
+  ## is built (the pre-fix shape dialled a `gopher://` base with the
+  ## token attached and buffered the whole body). Single-hop
+  ## (`maxRedirects = 0`): a redirect answer surfaces as its own
+  ## status instead of being followed with the token re-sent to a
+  ## new host; the client closes in `cappedFetch`'s finally.
   try:
-    let resp = client.request(url, HttpGet)
-    return (true, resp.code.int, resp.body)
+    requireHttpScheme(url)
+  except ValueError as exc:
+    return (false, 0, exc.msg)
+  let headers = newHttpHeaders([("Private-Token", token),
+                                ("Accept", "application/json")])
+  try:
+    let r = cappedFetch(url, "GET", "", headers, cap = gitlabBodyCap,
+      timeoutMs = gitlabTimeoutSec * 1000, maxRedirects = 0)
+    return (true, r.status, r.text)
   except CatchableError as exc:
     return (false, 0, exc.msg)
 

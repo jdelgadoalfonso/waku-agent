@@ -6,10 +6,12 @@
 ## `http.nim`'s one TLS helper. Messages are verbatim Python, including
 ## the no-results DDG hint that names the free Tavily key.
 
+import std/algorithm
 import std/httpclient
 import std/json
 import std/os
 import std/strutils
+import std/tables
 import std/times
 import std/uri
 import std/nativesockets
@@ -342,8 +344,9 @@ proc ipv6GroupsBlocked*(g: array[8, int]): bool =
   return true
 
 proc navBlockedHost*(host: string): bool =
-  ## Fail-closed literal check for `browse_navigate` (fase B only).
-  ## `fetch_url` keeps its current policy; this guard is the new tool's.
+  ## Fail-closed literal check shared by `browse_navigate` and
+  ## `fetch_url` (NETBOUNDS): the fase-A tool used to check only
+  ## the scheme, which let direct private literals through.
   var h = host.strip().toLowerAscii()
   while h.endsWith(".") and h.len > 1:
     h = h[0 ..< ^1]
@@ -385,6 +388,14 @@ proc navBlockedHost*(host: string): bool =
     if not allDigits:
       break
   if allDigits and parts.len == 4:
+    # NETBOUNDS: a multi-character label with a leading zero is an
+    # octal candidate (`0177` is 127 to an inet_aton resolver, not
+    # 177). Reject it here, before the decimal judgement below can
+    # wave it through — the check further down only runs for
+    # non-4-part forms, which is how 0177.0.0.1 escaped.
+    for p in parts:
+      if p.len > 1 and p[0] == '0':
+        return true
     # Standard dotted decimal: judge the ranges.
     var octs: array[4, int] = [0, 0, 0, 0]
     try:
@@ -445,6 +456,13 @@ proc fetchUrl*(fetch: SearchFetchFn, url: string): string =
   if not (target.startsWith("http://") or target.startsWith("https://")):
     return "refused: fetch_url only reads http:// and https:// URLs, " &
       "got: " & (if target.len > 0: target else: "(empty)")
+  # NETBOUNDS: fetch_url used to check only the scheme, so a direct
+  # loopback/private/metadata URL was fetched verbatim. The literal
+  # guard is offline-safe here; the DNS half lives in the live
+  # adapters (checkedDialTarget), never in this injected seam.
+  if navBlockedUrl(target):
+    return "refused: fetch_url will not open private or local " &
+      "hosts, got host: " & navUrlHost(target)
   var page: string
   try:
     let (ok, res) = fetch(target, "GET", "", duckAgent)
@@ -616,8 +634,8 @@ proc renderBrowsePage*(target, pageIn: string, maxLinks = 20): string =
 proc browseNavigate*(fetch: SearchFetchFn, url: string,
     maxLinks = 20): string =
   ## Fase B step: GET one http(s) page, render text plus numbered links.
-  ## SSRF guard fails closed before any byte goes out; `fetch_url`
-  ## keeps its own policy untouched.
+  ## SSRF guard fails closed before any byte goes out (the same
+  ## literal guard `fetch_url` now carries).
   let target = url.strip()
   if not (target.startsWith("http://") or target.startsWith("https://")):
     return "refused: browse_navigate only reads http:// and https:// " &
@@ -648,43 +666,226 @@ type
     ## hop keeps its own host cookies. Tests inject recordings.
 
 proc adaptSearchFetch*(fetch: SearchFetchFn): BrowseFetchFn =
-  ## Bridge for cookie-unaware seams: cookies are ignored on the way out
-  ## and nothing new is learned on the way in. Redirects are already
-  ## followed inside the wrapped fetch, so no `location` is reported;
-  ## production always passes the live single-hop fetch instead.
+  ## NETBOUNDS: this bridge used to fabricate `status=200` for any
+  ## wrapped fetch, discarding the real status and every redirect
+  ## the wrapped (multi-hop) fetch had already followed inside —
+  ## so `browseInSession` could never revalidate a private redirect
+  ## target. A multi-hop fetch cannot be made single-hop after the
+  ## fact, so the bridge now fails closed: production always passes
+  ## the live single-hop fetch (`liveBrowseFetch`) explicitly.
   result = proc(url, meth, body, agent, cookie: string): tuple[ok: bool,
       text: string, setCookies: seq[string], status: int,
       location: string] {.closure.} =
-    let (ok, text) = fetch(url, meth, body, agent)
-    if ok:
-      (true, text, @[], 200, "")
-    else:
-      (false, text, @[], 0, "")
+    (false, "refused: browse_navigate needs a single-hop fetch " &
+      "(a wrapped multi-hop fetch cannot be revalidated per hop)",
+      @[], 0, "")
 
-proc dnsResolvesToBlocked*(host: string): bool =
-  ## Live-only DNS check: true when `host` resolves to any loopback,
-  ## private, link-local or metadata literal. No resolution (NXDOMAIN
-  ## etc.) answers false so the fetch reports the honest transport
-  ## error; a successful resolution to a blocked IP refuses first.
-  ## Never called in tests (needs real DNS).
-  var list: ptr AddrInfo = nil
-  try:
-    list = getAddrInfo(host, Port(80), AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP)
-  except OSError:
-    return false
+type DnsResolveFn* = proc(host: string): seq[string] {.closure.}
+  ## One resolution to IP-literal strings. Raises (or answers empty)
+  ## on failure — the checked seam below treats both as blocked.
+  ## Injectable so the fail-closed and rebinding shapes are testable
+  ## offline; production passes `systemDnsResolve`.
+
+proc systemDnsResolve*(host: string): seq[string] =
+  ## The live resolver: one `getAddrInfo` pass, every answer kept.
+  ## Raises `OSError` when resolution fails; never called in tests.
+  var list = getAddrInfo(host, Port(80), AF_UNSPEC, SOCK_STREAM,
+    IPPROTO_TCP)
   if list == nil:
-    return false
+    return @[]
   try:
     var ai = list
     while ai != nil:
       if ai.ai_addr != nil:
         let ip = getAddrString(ai.ai_addr)
-        if ip.len > 0 and navBlockedHost(ip):
-          return true
+        if ip.len > 0:
+          result.add(ip)
       ai = ai.ai_next
-    return false
   finally:
     freeAddrInfo(list)
+
+proc resolveChecked*(resolver: DnsResolveFn,
+    host: string): tuple[blocked: bool, ips: seq[string]] =
+  ## NETBOUNDS, fail closed: a literal-blocked host, a resolver that
+  ## raises, an empty answer, or any blocked answer IP all refuse.
+  ## The pre-fix check answered false on OSError/nil (fail open) and
+  ## the dial then re-resolved unchecked — the rebinding window.
+  if navBlockedHost(host):
+    return (true, @[])
+  var ips: seq[string]
+  try:
+    ips = resolver(host)
+  except CatchableError:
+    return (true, @[])
+  if ips.len == 0:
+    return (true, @[])
+  for ip in ips:
+    if ip.len == 0 or navBlockedHost(ip):
+      return (true, @[])
+  (false, ips)
+
+proc dnsBlockedBy*(resolver: DnsResolveFn, host: string): bool =
+  ## The boolean spelling of `resolveChecked` (tests, one-off checks).
+  resolveChecked(resolver, host).blocked
+
+proc dnsResolvesToBlocked*(host: string): bool =
+  ## Live-only DNS check over the system resolver, fail closed.
+  ## Never called in tests (needs real DNS).
+  resolveChecked(systemDnsResolve, host).blocked
+
+proc pinnedHttpUrl*(url: string,
+    ips: seq[string]): tuple[dialUrl, hostHeader: string] =
+  ## For plain http: rewrite the authority to the first validated IP
+  ## so the dial cannot re-resolve to anything else, carrying the
+  ## original authority as the `Host:` header. https is returned
+  ## untouched: std/httpclient takes SNI and certificate name from
+  ## the URL hostname, so an IP URL would fail verification against
+  ## every normal certificate — pinning https while preserving
+  ## SNI/Host is not expressible in this stack and the residual
+  ## window is carried by per-hop revalidation (see the Log).
+  if ips.len == 0:
+    return (url, "")
+  let schemeEnd = url.find("://")
+  if schemeEnd < 0 or url[0 ..< schemeEnd].toLowerAscii() != "http":
+    return (url, "")
+  let start = schemeEnd + 3
+  var authEnd = url.len
+  for stop in ['/', '?', '#']:
+    let i = url.find(stop, start)
+    if i >= 0 and i < authEnd:
+      authEnd = i
+  var authority = url[start ..< authEnd]
+  let at = authority.rfind('@')
+  if at >= 0:
+    authority = authority[at + 1 .. ^1]
+  var portSuffix = ""
+  if authority.startsWith("["):
+    let closeB = authority.find(']')
+    if closeB >= 0 and closeB + 1 < authority.len and
+        authority[closeB + 1] == ':':
+      portSuffix = authority[closeB + 1 .. ^1]
+  else:
+    let colon = authority.find(':')
+    if colon >= 0:
+      portSuffix = authority[colon .. ^1]
+  let ip = if ':' in ips[0]: "[" & ips[0] & "]" else: ips[0]
+  (url[0 ..< start] & ip & portSuffix & url[authEnd .. ^1], authority)
+
+proc checkedDialTarget*(resolver: DnsResolveFn,
+    url: string): tuple[blocked: bool, dialUrl, hostHeader: string] =
+  ## One hop's dial decision: literal + DNS fail-closed, then the
+  ## pinned http URL (https keeps its hostname — see pinnedHttpUrl).
+  let (blocked, ips) = resolveChecked(resolver, navUrlHost(url))
+  if blocked:
+    return (true, url, "")
+  let (dialUrl, hostHeader) = pinnedHttpUrl(url, ips)
+  (false, dialUrl, hostHeader)
+
+type BrowseHopFn* = proc(url, meth, body, agent, cookie, dialUrl,
+    hostHeader: string): tuple[ok: bool, text: string,
+    setCookies: seq[string], status: int, location: string] {.closure.}
+  ## One single-hop dial against an already-checked `dialUrl`.
+
+proc browseHopChecked*(resolver: DnsResolveFn, hop: BrowseHopFn,
+    url, meth, body, agent, cookie: string): tuple[ok: bool,
+    text: string, setCookies: seq[string], status: int,
+    location: string] =
+  ## The per-hop seal: literal guard, then fail-closed DNS, then
+  ## exactly one dial against the checked target. `browseInSession`
+  ## calls this through the fetch seam on EVERY hop (initial and
+  ## each redirect), so a later hop resolving private — including a
+  ## rebinding answer that flips public→private — is refused before
+  ## its dial exists. The residual: for https the std client still
+  ## resolves again inside the dial (see pinnedHttpUrl), so a
+  ## within-hop flip between this check and that resolution is not
+  ## closed by this seam; plain http dials are pinned outright.
+  let refused = "refused: browse_navigate will not open private " &
+    "or local hosts, got host: " & navUrlHost(url)
+  if navBlockedUrl(url):
+    return (false, refused, @[], 0, "")
+  let (blocked, dialUrl, hostHeader) = checkedDialTarget(resolver, url)
+  if blocked:
+    return (false, refused, @[], 0, "")
+  hop(url, meth, body, agent, cookie, dialUrl, hostHeader)
+
+# ── Secure cookies (scheme-aware emission over the host|`name` jar) ──
+#
+# browse_session's jar stores name=value only, so the Secure
+# attribute would be lost and an https cookie would ride an http
+# downgrade hop. The tag below marks the stored value in the jar
+# itself (persisted with the session JSON); `cookieValueOk` on
+# ingress rejects control bytes, so a fresh value can never carry
+# the marker by accident, and a hand-planted marker only ever
+# *withholds* a cookie. Legacy untagged cookies keep the old
+# behaviour (sent on either scheme) — there is no safe way to
+# retroactively mark them.
+
+const secureCookieTag = "\x01waku-secure\x01"
+
+proc setCookieIsSecure(header: string): bool =
+  let segments = header.split(';')
+  if segments.len < 2:
+    return false
+  for segment in segments[1 .. ^1]:
+    let attr = segment.strip()
+    let eq = attr.find('=')
+    let name = (if eq >= 0: attr[0 ..< eq] else: attr).strip().toLowerAscii()
+    if name == "secure":
+      return true
+  false
+
+proc tagSecureCookies*(sess: var BrowseSession, host: string,
+    setCookies: seq[string]) =
+  ## After `applySetCookies`: tag stored Secure values, untag ones
+  ## re-set without the attribute. Expired/empty cookies are already
+  ## deleted by the apply and need no tag.
+  let h = host.strip().toLowerAscii()
+  for header in setCookies:
+    let (name, _) = parseSetCookiePair(header)
+    if name.len == 0:
+      continue
+    let key = h & "|" & name
+    if key notin sess.cookies:
+      continue
+    var value = sess.cookies[key]
+    if value.startsWith(secureCookieTag):
+      value = value[secureCookieTag.len .. ^1]
+    sess.cookies[key] = (if setCookieIsSecure(header):
+      secureCookieTag & value else: value)
+
+proc sessionCookieHeader*(sess: BrowseSession, url: string): string =
+  ## `Cookie:` value for `url`'s host: Secure-tagged pairs only over
+  ## https; name/value emission rules mirror browse_session's
+  ## (a forged pair is skipped, never joined raw).
+  let host = navUrlHost(url)
+  let secureOk = url.strip().toLowerAscii().startsWith("https://")
+  var pairs: seq[string] = @[]
+  for k, v in sess.cookies:
+    let bar = k.find('|')
+    if bar < 0 or k[0 ..< bar] != host:
+      continue
+    var value = v
+    var secure = false
+    if value.startsWith(secureCookieTag):
+      secure = true
+      value = value[secureCookieTag.len .. ^1]
+    if secure and not secureOk:
+      continue
+    let name = k[bar + 1 .. ^1]
+    var emittable = name.len > 0
+    for c in name:
+      if c in {' ', '|', ';', ',', '=', '"'} or ord(c) < 32 or ord(c) == 127:
+        emittable = false
+        break
+    if emittable:
+      for c in value:
+        if c == ';' or ord(c) < 32 or ord(c) == 127:
+          emittable = false
+          break
+    if emittable:
+      pairs.add(name & "=" & value)
+  pairs.sort()
+  result = pairs.join("; ")
 
 proc browseNowUnix*(): int64 =
   toUnix(getTime())
@@ -724,7 +925,7 @@ proc browseInSession*(fetch: BrowseFetchFn, home, sessionId, url: string,
       return "refused: browse_navigate will not open private or local " &
         "hosts, got host: " & navUrlHost(curUrl)
     let host = navUrlHost(curUrl)
-    let cookie = cookieHeaderFor(sess, host)
+    let cookie = sessionCookieHeader(sess, curUrl)
     var res: tuple[ok: bool, text: string, setCookies: seq[string],
       status: int, location: string]
     try:
@@ -736,6 +937,7 @@ proc browseInSession*(fetch: BrowseFetchFn, home, sessionId, url: string,
                 else: "transport failure"
       return "could not fetch " & curUrl & " (" & why & ")"
     applySetCookies(sess, host, res.setCookies)
+    tagSecureCookies(sess, host, res.setCookies)
     if res.status >= 300 and res.status < 400:
       if hops >= 5 or res.location.strip().len == 0:
         if hops >= 5:
@@ -784,76 +986,121 @@ proc makeFetchTool*(fetch: SearchFetchFn): Tool =
 
 proc liveSearchFetch*(url, meth, body, agent: string): tuple[ok: bool,
     text: string] =
-  ## The live round trip over `http.nim`'s one helper: `https://` gets
+  ## The live round trip over `http.nim`'s capped seam: `https://` gets
   ## the TLS context in a `-d:wakuTls` build and is refused before any
   ## byte goes out in the default one. Real socket — never in tests.
-  var client = newTlsHttpClient(timeout = 20 * 1000)
-  try:
-    if meth == "POST":
-      client.headers = newHttpHeaders([("Content-Type", "application/json")])
-      return (true, client.postContent(url, body))
-    if agent.len > 0:
-      client.headers = newHttpHeaders([("User-Agent", agent)])
-    return (true, client.getContent(url))
-  except CatchableError as e:
-    # The message carries the reason (a non-2xx status line included),
-    # so callers can report it instead of a bare transport failure.
-    # `searchWeb` ignores this text when `ok` is false; `fetchUrl`
-    # surfaces it with the url.
-    return (false, e.msg)
-
-proc liveBrowseFetch*(url, meth, body, agent, cookie: string): tuple[
-    ok: bool, text: string, setCookies: seq[string], status: int,
-    location: string] =
-  ## Live single-hop round trip: literal SSRF guard plus a DNS check
-  ## (any resolved IP blocked refuses before dialing), one request,
-  ## `Set-Cookie` and `Location` captured for the session layer, which
-  ## owns the redirect walk and the per-host jar. Real socket — never
-  ## in tests.
-  let target = url.strip()
-  if navBlockedUrl(target):
-    return (false, "refused: browse_navigate will not open private " &
-      "or local hosts, got host: " & navUrlHost(target), @[], 0, "")
-  if dnsResolvesToBlocked(navUrlHost(target)):
-    return (false, "refused: browse_navigate will not open private " &
-      "or local hosts, got host: " & navUrlHost(target), @[], 0, "")
-  var client = newTlsHttpClient(timeout = 20 * 1000, maxRedirects = 0)
-  try:
-    let curMeth = if meth == "POST": "POST" else: "GET"
+  ##
+  ## NETBOUNDS shape: single-hop fetches (`maxRedirects = 0`) under a
+  ## manual redirect walk (max 5) where EVERY hop re-runs the literal
+  ## guard and the fail-closed DNS check (`checkedDialTarget`); the
+  ## body is streamed through `cappedFetch` and aborted at
+  ## `fetchBytesMax`, never buffered whole first. The pre-fix shape
+  ## (sync client, auto-redirects, no host check at all) let a public
+  ## URL redirect — or resolve — straight to a private target.
+  var curUrl = url.strip()
+  var curMeth = meth
+  var curBody = body
+  var hops = 0
+  while true:
+    if not validHttpScheme(curUrl):
+      return (false, "refused: only http:// and https:// URLs are fetched")
+    if navBlockedUrl(curUrl):
+      return (false, "refused: fetch_url will not open private or " &
+        "local hosts, got host: " & navUrlHost(curUrl))
+    let (blocked, dialUrl, hostHeader) =
+      checkedDialTarget(systemDnsResolve, curUrl)
+    if blocked:
+      return (false, "refused: fetch_url will not open private or " &
+        "local hosts, got host: " & navUrlHost(curUrl))
     var headers = newHttpHeaders()
-    if agent.len > 0:
+    if curMeth == "POST":
+      headers["Content-Type"] = "application/json"
+    elif agent.len > 0:
       headers["User-Agent"] = agent
-    if cookie.len > 0:
-      headers["Cookie"] = cookie
-    if curMeth == "POST" and not headers.hasKey("Content-Type"):
-      headers["Content-Type"] = "application/x-www-form-urlencoded"
-    let reqBody = if curMeth == "POST": body else: ""
-    let resp = client.request(target,
-      if curMeth == "POST": HttpPost else: HttpGet, reqBody, headers)
+    if hostHeader.len > 0:
+      headers["Host"] = hostHeader
+    var r: HttpFetchResult
+    try:
+      r = cappedFetch(dialUrl, curMeth, curBody, headers,
+        cap = fetchBytesMax, timeoutMs = 20 * 1000, maxRedirects = 0)
+    except CatchableError as e:
+      # The message carries the reason (a non-2xx status line
+      # included), so callers can report it instead of a bare
+      # transport failure. `searchWeb` ignores this text when `ok`
+      # is false; `fetchUrl` surfaces it with the url.
+      return (false, e.msg)
+    if r.status >= 300 and r.status < 400:
+      var location = ""
+      for (k, v) in r.headers:
+        if k.toLowerAscii() == "location":
+          location = v
+          break
+      if hops >= 5:
+        return (false, "too many redirects")
+      if location.strip().len == 0:
+        return (false, r.statusLine)
+      let next = resolveNavUrl(curUrl, location)
+      if next.len == 0:
+        return (false, "bad redirect target")
+      if r.status == 303 or (r.status in [301, 302] and curMeth == "POST"):
+        curMeth = "GET"
+        curBody = ""
+      curUrl = next
+      inc hops
+      continue
+    if r.status >= 200 and r.status < 300:
+      return (true, r.text)
+    return (false, r.statusLine)
+
+proc liveBrowseHop(url, meth, body, agent, cookie, dialUrl,
+    hostHeader: string): tuple[ok: bool, text: string,
+    setCookies: seq[string], status: int, location: string] =
+  ## The dial itself, against an already-checked target: one capped
+  ## streaming request, `Set-Cookie`/`Location` captured for the
+  ## session layer. Client lifetime (close on every path) belongs to
+  ## `cappedFetch`; transport failures come back as `(false, reason)`
+  ## like the pre-fix adapter returned them.
+  let curMeth = if meth == "POST": "POST" else: "GET"
+  var headers = newHttpHeaders()
+  if agent.len > 0:
+    headers["User-Agent"] = agent
+  if cookie.len > 0:
+    headers["Cookie"] = cookie
+  if hostHeader.len > 0:
+    headers["Host"] = hostHeader
+  if curMeth == "POST":
+    headers["Content-Type"] = "application/x-www-form-urlencoded"
+  let reqBody = if curMeth == "POST": body else: ""
+  try:
+    let r = cappedFetch(dialUrl, curMeth, reqBody, headers,
+      cap = fetchBytesMax, timeoutMs = 20 * 1000, maxRedirects = 0)
     var setCookies: seq[string] = @[]
     var location = ""
-    for k, v in resp.headers.pairs:
+    for (k, v) in r.headers:
       let lk = k.toLowerAscii()
       if lk == "set-cookie":
         setCookies.add(v)
       elif lk == "location" and location.len == 0:
         location = v
-    let code = int(resp.code)
-    if code >= 200 and code < 300:
-      let text = resp.body
-      client.close()
-      return (true, text, setCookies, code, "")
-    if code >= 300 and code < 400:
-      client.close()
-      return (true, "", setCookies, code, location)
-    client.close()
-    return (false, $resp.status, setCookies, code, "")
+    if r.status >= 200 and r.status < 300:
+      return (true, r.text, setCookies, r.status, "")
+    if r.status >= 300 and r.status < 400:
+      return (true, "", setCookies, r.status, location)
+    return (false, r.statusLine, setCookies, r.status, "")
   except CatchableError as e:
-    try:
-      client.close()
-    except CatchableError:
-      discard
     return (false, e.msg, @[], 0, "")
+
+proc liveBrowseFetch*(url, meth, body, agent, cookie: string): tuple[
+    ok: bool, text: string, setCookies: seq[string], status: int,
+    location: string] =
+  ## Live single-hop round trip, sealed per hop by `browseHopChecked`:
+  ## literal SSRF guard plus fail-closed DNS (any blocked answer — or
+  ## a failed/empty resolution — refuses before dialing), http dials
+  ## pinned to the validated IP, one capped request, `Set-Cookie` and
+  ## `Location` captured for the session layer, which owns the
+  ## redirect walk and the per-host jar. Real socket — never in tests.
+  browseHopChecked(systemDnsResolve, liveBrowseHop, url, meth, body,
+    agent, cookie)
 
 proc makeBrowseNavigateTool*(fetch: BrowseFetchFn, home: string,
     getOnly = false): Tool =

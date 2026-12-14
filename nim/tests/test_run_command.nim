@@ -69,7 +69,13 @@ suite "run_command allowlist":
     assert "read-only" in runRead(run, ws, "git",
       @["push"], ws, 20).toLowerAscii()
     assert not ran
-    let ok = runRead(stubRunner(@["git", "status"], "clean"),
+    # CONFINE: the argv carries the config neutralisers (see
+    # test_netbounds_confine.nim for the seeded-repo-config pin).
+    let ok = runRead(stubRunner(@["git",
+      "-c", "core.fsmonitor=false", "-c", "core.pager=cat",
+      "-c", "log.showSignature=false", "-c", "core.sshCommand=",
+      "-c", "protocol.ext.allow=never", "-c", "credential.helper=",
+      "status"], "clean"),
       ws, "git", @["status"], ws, 20)
     assert "clean" in ok
 
