@@ -946,10 +946,16 @@ proc runChecks*(turn: JsonNode, usd: JsonNode = newJNull(),
     for (name, _) in table:
       result.add(checkResult(name, newJNull(), "check error"))
     return result
+  except Defect:
+    for (name, _) in table:
+      result.add(checkResult(name, newJNull(), "check error"))
+    return result
   for (name, check) in table:
     try:
       result.add(check(v))
     except CatchableError:
+      result.add(checkResult(name, newJNull(), "check error"))
+    except Defect:
       result.add(checkResult(name, newJNull(), "check error"))
 
 # ---------------------------------------------------------------------------

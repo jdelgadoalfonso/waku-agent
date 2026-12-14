@@ -294,6 +294,10 @@ proc hostLlmComplete(handle: uint64, requestJson: cstring): cstring
       return envelopeOk(metered.create(req))
     except CatchableError as exc:
       return envelopeErr(errorText(exc))
+    except Defect as exc:
+      # A Defect escaping a C-ABI callback is undefined behaviour in the
+      # plugin's frame, not a catchable error: answer the envelope.
+      return envelopeErr($exc.name & ": " & exc.msg)
 
 # ── tools ─────────────────────────────────────────────────────────────
 
@@ -337,6 +341,8 @@ proc hostToolCall(handle: uint64, name, argsJson: cstring): cstring
       return envelopeOk(%output)
     except CatchableError as exc:
       return envelopeErr(errorText(exc))
+    except Defect as exc:
+      return envelopeErr($exc.name & ": " & exc.msg)
 
 # ── state ─────────────────────────────────────────────────────────────
 
@@ -389,6 +395,8 @@ proc hostStateKeys(handle: uint64, keysJson: cstring): cstring
       return envelopeOk(value)
     except CatchableError as exc:
       return envelopeErr(errorText(exc))
+    except Defect as exc:
+      return envelopeErr($exc.name & ": " & exc.msg)
 
 # ── fetch ─────────────────────────────────────────────────────────────
 
@@ -466,10 +474,15 @@ proc hostFetch(handle: uint64, requestJson: cstring): cstring
         except CatchableError as exc:
           notifyToolEvent(notify, "fetch", started, false)
           return envelopeErr(errorText(exc))
+        except Defect as exc:
+          notifyToolEvent(notify, "fetch", started, false)
+          return envelopeErr($exc.name & ": " & exc.msg)
       finally:
         client.close()
     except CatchableError as exc:
       return envelopeErr(errorText(exc))
+    except Defect as exc:
+      return envelopeErr($exc.name & ": " & exc.msg)
 
 # ── log ───────────────────────────────────────────────────────────────
 

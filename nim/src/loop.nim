@@ -159,9 +159,11 @@ proc addLlmCapture(ev: var JsonNode, promptMaterial: string,
   if text.strip().len > 0:
     ev["reply_excerpt"] = %boundedTraceExcerpt(text)
   var calls: seq[string] = @[]
-  for b in response.jget("content"):
-    if b.kind == JObject and b.jget("type").getStr() == "tool_use":
-      calls.add(b.jget("name").getStr())
+  let respContent = response.jget("content")
+  if respContent.kind == JArray:
+    for b in respContent:
+      if b.kind == JObject and b.jget("type").getStr() == "tool_use":
+        calls.add(b.jget("name").getStr())
   if calls.len > 0:
     ev["tool_calls"] = %calls
 
@@ -189,22 +191,26 @@ proc finalAnswer*(client: LlmClient, model, system: string,
     response = client.create(req)
   except CatchableError:
     return ""
+  except Defect:
+    return ""
   # kind "final", not "loop": the waterfall keeps it in the last
   # loop's row and the receipt counts it apart; final_answer is
   # the flag to look for.
   var finalEv = %*{"iteration": iteration, "kind": "final",
     "final_answer": true,
-    "stop_reason": response["stop_reason"].getStr(),
-    "usage": {"in": usageNum(response["usage"], "in"),
-      "out": usageNum(response["usage"], "out")},
+    "stop_reason": response.jget("stop_reason").getStr(),
+    "usage": {"in": usageNum(response.jget("usage"), "in"),
+      "out": usageNum(response.jget("usage"), "out")},
     "tools_sent": %toolNames(schemas)}
   addLlmCapture(finalEv, (system & "\n\n" & limitNote) &
     "\n" & $(req["messages"]), response)
   notify("llm", finalEv)
   var blocks = newJArray()
-  for b in response["content"]:
-    if b.kind == JObject and b.jget("type").getStr() == "text":
-      blocks.add(b)
+  let respContent = response.jget("content")
+  if respContent.kind == JArray:
+    for b in respContent:
+      if b.kind == JObject and b.jget("type").getStr() == "text":
+        blocks.add(b)
   if blocks.len > 0:
     messages.add(%*{"role": "assistant", "content": blocks})
   var text = ""
@@ -262,36 +268,43 @@ proc runLoop*(client: LlmClient, model, system: string,
         response = nil
       except CatchableError:
         response = nil
+      except Defect:
+        # A streaming hiccup is a transport fault whatever its type:
+        # fall back to the one plain call, like any other hiccup. Only
+        # a refusal (above) is a decision that must not be retried.
+        response = nil
     if response.isNil:
       response = client.create(req)
     var llmEv = newJObject()
     llmEv["iteration"] = %iteration
-    llmEv["stop_reason"] = %response["stop_reason"].getStr()
+    llmEv["stop_reason"] = %response.jget("stop_reason").getStr()
     var usev = newJObject()
-    usev["in"] = %response["usage"].jget("in").getInt()
-    usev["out"] = %response["usage"].jget("out").getInt()
+    usev["in"] = %usageNum(response.jget("usage"), "in")
+    usev["out"] = %usageNum(response.jget("usage"), "out")
     llmEv["usage"] = usev
     llmEv["tools_sent"] = %toolsSent
     addLlmCapture(llmEv, system & "\n" & $(req["messages"]), response)
     notify("llm", llmEv)
-    messages.add(%*{"role": "assistant", "content": response["content"]})
+    let respContent = response.jget("content")
+    messages.add(%*{"role": "assistant", "content": respContent})
     var toolUses: seq[JsonNode] = @[]
-    for b in response["content"]:
-      if b.kind == JObject and b.jget("type").getStr() == "tool_use":
-        toolUses.add(b)
+    if respContent.kind == JArray:
+      for b in respContent:
+        if b.kind == JObject and b.jget("type").getStr() == "tool_use":
+          toolUses.add(b)
     if toolUses.len == 0:
-      result.reply = textReply(response["content"])
+      result.reply = textReply(respContent)
       return result
     var toolResults = newJArray()
     for call in toolUses:
       # `notify` passthrough for `wantsNotify` tools is deferred with those
       # tools (none registered yet); the registry contract carries the flag.
       let started = epochTime()
-      let output = tools.execute(call["name"].getStr(),
+      let output = tools.execute(call.jget("name").getStr(),
                                  call.jget("input"))
       # Spec 012: how long the call took, for the trace — stamped on the
       # event the turn keeps AND the one observers see (same node, both).
-      let event = %*{"tool": call["name"].getStr(),
+      let event = %*{"tool": call.jget("name").getStr(),
         "args": call.jget("input"), "output": output,
         "call_id": call.jget("id").getStr(),
         "duration_ms": max(0,
@@ -299,7 +312,7 @@ proc runLoop*(client: LlmClient, model, system: string,
       result.toolCalls.add(event)
       notify("tool", event)
       toolResults.add(%*{"type": "tool_result",
-        "tool_use_id": call["id"].getStr(), "content": output})
+        "tool_use_id": call.jget("id").getStr(), "content": output})
     messages.add(%*{"role": "user", "content": toolResults})
   # ---- guardrail 2: ran out of iterations. Everything gathered so
   # far is in `messages`, so ask once more with tools off for an

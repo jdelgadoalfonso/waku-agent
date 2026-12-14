@@ -102,6 +102,8 @@ proc execute*(reg: ToolRegistry, name: string, args: JsonNode): string =
         return t.fn(args)
       except CatchableError as exc:
         return "Error running " & name & ": " & exc.msg
+      except Defect as exc:
+        return "Error running " & name & ": " & exc.msg
   return "Error: unknown tool '" & name & "'"
 
 proc runProcess*(argv: seq[string], workdir = "", timeoutSec = 20,
@@ -135,12 +137,14 @@ proc hasTool*(reg: ToolRegistry, name: string): bool =
 
 proc strArg*(args: JsonNode, key: string, default = ""): string =
   ## Read an optional string arg (missing/null/wrong-type -> default).
-  if args.kind == JObject and args.hasKey(key) and args[key].kind == JString:
+  if not args.isNil and args.kind == JObject and args.hasKey(key) and
+      args[key].kind == JString:
     return args[key].getStr()
   return default
 
 proc intArg*(args: JsonNode, key: string, default = 0): int =
   ## Read an optional integer arg (missing/wrong-type -> default).
-  if args.kind == JObject and args.hasKey(key) and args[key].kind == JInt:
+  if not args.isNil and args.kind == JObject and args.hasKey(key) and
+      args[key].kind == JInt:
     return args[key].getInt()
   return default

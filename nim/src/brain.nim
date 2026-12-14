@@ -273,8 +273,11 @@ proc brainEntries*(text: string): seq[JsonNode] =
     let s = line.strip()
     if s.len > 3 and s[0] == '[':
       let close = s.find(']')
-      let hash = s.find('#', close)
-      let dash = s.find("—", hash)
+      # A bracket-less `[` line is no header, and `find` from a -1 start
+      # raises before the guard below can skip it — so each search only
+      # runs from a found predecessor.
+      let hash = if close >= 0: s.find('#', close) else: -1
+      let dash = if hash >= 0: s.find("—", hash) else: -1
       if close > 0 and hash > close:
         flushEntry()
         let idEnd = s.find(' ', hash)
@@ -358,10 +361,17 @@ proc readReport*(backend: BrainBackend, id: string): tuple[body, digest: string]
     text = backend.get(%*{"id": n})
   except CatchableError:
     return ("", "")
+  except Defect:
+    return ("", "")
   let body = reportBody(text)
   if body.len == 0:
     return ("", "")
-  (body, backend.digest(body))
+  try:
+    (body, backend.digest(body))
+  except CatchableError:
+    (body, "")
+  except Defect:
+    (body, "")
 
 proc reportDigest*(backend: BrainBackend, id: string): string =
   ## One earlier report's digest, read with the backend's get, or ""
@@ -384,44 +394,44 @@ proc brainContext*(used: seq[JsonNode],
   for i in 1 ..< byDate.len:
     let key = byDate[i]
     var j = i - 1
-    while j >= 0 and byDate[j]["created_at"].getStr() <
-        key["created_at"].getStr():
+    while j >= 0 and byDate[j].jget("created_at").getStr() <
+        key.jget("created_at").getStr():
       byDate[j + 1] = byDate[j]
       dec j
     byDate[j + 1] = key
   var ordered: seq[JsonNode] = @[]
   for u in byDate:
-    if u["report"].getBool():
+    if u.jget("report").getBool():
       ordered.add(u)
   for u in byDate:
-    if not u["report"].getBool():
+    if not u.jget("report").getBool():
       ordered.add(u)
   var lines = @["\n" & brainHeading & " (from Waku Memory, searched " &
     "before this turn; each item has the date it was saved):"]
   for u in ordered:
-    let id = u["id"].getStr()
-    let stamp = u["created_at"].getStr()
+    let id = u.jget("id").getStr()
+    let stamp = u.jget("created_at").getStr()
     let savedOn = if stamp.len > 0: stamp else: "date unknown"
-    if u["report"].getBool():
-      let title = u["title"].getStr()
+    if u.jget("report").getBool():
+      let title = u.jget("title").getStr()
       let name = if title.len > 0: "\"" & title & "\""
         else: "an earlier report"
       let summary = digests.jget(id).getStr()
       let text = if summary.len > 0:
         "its summary:\n  " & summary.replace("\n", "\n  ")
       else:
-        u["text"].getStr()
+        u.jget("text").getStr()
       lines.add("- Report " & name & ", saved " & savedOn &
         " (memory " & id & "): " & text)
     else:
-      lines.add("- " & savedOn & ": " & u["text"].getStr() &
+      lines.add("- " & savedOn & ": " & u.jget("text").getStr() &
         " (memory " & id & ")")
   lines.add("Start from this. Name an earlier report and its date when " &
     "you use it, and research only what is missing here or older " &
     "than 30 days.")
   var hasReport = false
   for u in used:
-    if u["report"].getBool():
+    if u.jget("report").getBool():
       hasReport = true
       break
   if hasReport:
@@ -468,28 +478,30 @@ proc readFirst*(message: string,
       text = backend.search(args)
     except CatchableError:
       continue
+    except Defect:
+      continue
     result.calls.add(%*{"tool": brainSearchTool, "args": args,
                         "output": text, "read_first": true})
     for e in brainEntries(text):
-      if e["id"].getStr() in seen:
+      if e.jget("id").getStr() in seen:
         continue
-      seen.add(e["id"].getStr())
-      let stamped = e["created_at"].getStr()
-      result.used.add(%*{"id": e["id"], "title": e["title"],
-        "text": e["text"],
+      seen.add(e.jget("id").getStr())
+      let stamped = e.jget("created_at").getStr()
+      result.used.add(%*{"id": e.jget("id"), "title": e.jget("title"),
+        "text": e.jget("text"),
         "created_at": %(stamped[0 ..< min(10, stamped.len)]),
-        "kind": e["kind"], "report": e["report"]})
+        "kind": e.jget("kind"), "report": e.jget("report")})
   if result.used.len == 0:
     return result
   if digestReady(backend):
     var read = 0
     for i in 0 ..< result.used.len:
-      if not result.used[i]["report"].getBool():
+      if not result.used[i].jget("report").getBool():
         continue
       if read >= reportReadLimit:
         break
       inc read
-      let id = result.used[i]["id"].getStr()
+      let id = result.used[i].jget("id").getStr()
       let (body, digest) = readReport(backend, id)
       if digest.len == 0:
         continue

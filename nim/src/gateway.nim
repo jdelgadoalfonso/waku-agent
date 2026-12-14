@@ -327,6 +327,24 @@ proc reconcile*(sup: var Supervisor, env: var Table[string, string],
             sup.fingerprints[key] = envFingerprint(env, fields)
         except CatchableError:
           discard
+        except Defect:
+          discard
+        restoreEnv(env, desired)
+      result[key] = GatewayReport(ok: false, message: exc.msg)
+    except Defect as exc:
+      sup.running.del(key)
+      sup.fingerprints.del(key)
+      if sup.snapshots.hasKey(key):
+        let desired = snapshotEnv(env, fields)
+        restoreEnv(env, sup.snapshots[key])
+        try:
+          if sup.starters[key]():
+            sup.running[key] = true
+            sup.fingerprints[key] = envFingerprint(env, fields)
+        except CatchableError:
+          discard
+        except Defect:
+          discard
         restoreEnv(env, desired)
       result[key] = GatewayReport(ok: false, message: exc.msg)
 
@@ -341,6 +359,8 @@ proc supervisorStatus*(sup: Supervisor, key: string,
     return (true, statusOf(key))
   except CatchableError as exc:
     return (true, GatewayReport(ok: false, message: exc.msg))
+  except Defect as exc:
+    return (true, GatewayReport(ok: false, message: exc.msg))
 
 proc supervisorShutdown*(sup: var Supervisor) =
   ## Stop everything, forget everything (port of `shutdown`; a raising
@@ -349,6 +369,8 @@ proc supervisorShutdown*(sup: var Supervisor) =
     try:
       sup.stop(key)
     except CatchableError:
+      discard
+    except Defect:
       discard
   sup.running.clear()
   sup.fingerprints.clear()

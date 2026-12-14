@@ -295,6 +295,8 @@ proc tryQuery(c: LangMemClient, sql: string, args: seq[string],
     result = c.query(sql, args, expectRows)
   except CatchableError as exc:
     result = PgAnswer(ok: false, detail: bounded(exc.msg))
+  except Defect as exc:
+    result = PgAnswer(ok: false, detail: bounded(exc.msg))
 
 proc tryEmbed(c: LangMemClient, texts: seq[string]): EmbedBatch =
   ## The seam, with the contract's first rule applied ONCE: a raising embedder
@@ -306,6 +308,8 @@ proc tryEmbed(c: LangMemClient, texts: seq[string]): EmbedBatch =
     if answer.ok and answer.vecs.len == texts.len: answer
     else: EmbedBatch(ok: false, detail: "embeddings: shapeless answer")
   except CatchableError as exc:
+    EmbedBatch(ok: false, detail: bounded(exc.msg))
+  except Defect as exc:
     EmbedBatch(ok: false, detail: bounded(exc.msg))
 
 proc parseRow(key, valueJson, createdAt: string): tuple[ok: bool, row: MemRow] =

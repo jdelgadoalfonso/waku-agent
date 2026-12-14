@@ -505,7 +505,7 @@ proc allSuites*(): JsonNode =
   result = newJObject()
   for suite in [leadsSuite(), refundsSuite(), supportSuite(), memorySuite(),
       investorsSuite()]:
-    result[suite["id"].getStr()] = suite
+    result[suite.jget("id").getStr()] = suite
 
 proc questionsOf*(suites: JsonNode, suiteId: string): seq[(int, JsonNode)] =
   ## Every (case index, question) in reading order — fifteen per suite,
@@ -562,7 +562,10 @@ proc roundHalfEven*(x: float): int =
 proc isRight*(kind: string, expected, answer: JsonNode): bool =
   ## Did the answer match the label? A Noul lands on a side of the coin
   ## flip, a Choice picks an option, a Score rounds to a level — no
-  ## tuned threshold anywhere.
+  ## tuned threshold anywhere. A nil expected/answer reads as null:
+  ## a judge answer that never arrived is wrong, never a crash.
+  let answer = if answer.isNil: newJNull() else: answer
+  let expected = if expected.isNil: newJNull() else: expected
   if kind == "noul":
     let p = if answer.kind == JObject: answer.jget("noul") else: answer
     var prob = 0.0
@@ -595,6 +598,8 @@ proc suiteList*(suites: JsonNode): JsonNode =
   ## What the dashboard draws the picker from: questions in full (the
   ## teaching content), never the labels.
   result = newJArray()
+  if suites.isNil or suites.kind != JObject:
+    return result
   for _, suite in suites.pairs:
     if suite.kind != JObject:
       continue

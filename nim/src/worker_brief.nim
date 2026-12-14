@@ -73,6 +73,9 @@ proc runBriefWorker*(task: JsonNode, brief: BriefFn): seq[JsonNode] =
   except CatchableError as exc:
     return @[makeChildLine("error", traceId, turnId, "brief", 0,
       %*{"message": "brief failed: " & exc.msg})]
+  except Defect as exc:
+    return @[makeChildLine("error", traceId, turnId, "brief", 0,
+      %*{"message": "brief failed: " & exc.msg})]
   let reply = state.jget("reply").getStr()
   let draft = state.jget("draft_path").getStr()
   result = @[

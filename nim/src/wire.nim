@@ -19,16 +19,19 @@ import std/json
 import std/strutils
 
 proc jget*(node: JsonNode, key: string): JsonNode =
-  ## Nil-safe field read: missing/non-object yields `JNull`, never nil.
-  ## (`std/json.getOrDefault` returns nil for a missing key — a segfault
-  ## waiting to happen on `.kind`.)
-  if node.kind == JObject and node.hasKey(key):
+  ## Nil-safe field read: nil node, missing key and non-object all yield
+  ## `JNull`, never nil. (`std/json.getOrDefault` returns nil for a missing
+  ## key — a segfault waiting to happen on `.kind` — and a nil node itself
+  ## dereferences before any kind check can run.)
+  if not node.isNil and node.kind == JObject and node.hasKey(key):
     return node[key]
   return newJNull()
 
 proc extraTruthy*(node: JsonNode): bool =
   ## Python-truthy for the `extra` (thought_signature) carrier: `if extra:`
   ## drops None AND empty containers/strings, not just null.
+  if node.isNil:
+    return false
   case node.kind
   of JNull: false
   of JObject, JArray: node.len > 0
@@ -109,11 +112,32 @@ proc stripLeakedToolMarkup*(s: string): string =
 
 proc textOf*(blocks: JsonNode): string =
   ## Concatenated text of an assistant content-block list, with leaked
-  ## tool-call markup stripped (see `stripLeakedToolMarkup`).
+  ## tool-call markup stripped (see `stripLeakedToolMarkup`). A nil or
+  ## non-array node is no blocks: provider JSON may omit `content`.
+  if blocks.isNil or blocks.kind != JArray:
+    return ""
   for b in blocks:
     if b.kind == JObject and b.jget("type").getStr() == "text":
       result.add(b.jget("text").getStr())
   result = stripLeakedToolMarkup(result)
+
+proc toolResultText(node: JsonNode): string =
+  ## A tool_result's text: the string itself, or an array of text blocks
+  ## flattened (the array form is legal Anthropic; reading it with
+  ## `getStr` dropped it to ""). Anything else is no text.
+  if node.isNil:
+    return ""
+  case node.kind
+  of JString:
+    result = node.getStr()
+  of JArray:
+    for item in node:
+      if item.kind == JString:
+        result.add(item.getStr())
+      elif item.kind == JObject:
+        result.add(item.jget("text").getStr())
+  else:
+    discard
 
 proc toOpenAi*(model: string, messages: JsonNode, maxTokens: int,
                system = "", tools = newJArray()): JsonNode =
@@ -122,21 +146,25 @@ proc toOpenAi*(model: string, messages: JsonNode, maxTokens: int,
   var oaiMessages = newJArray()
   if system.len > 0:
     oaiMessages.add(%*{"role": "system", "content": system})
-  for m in messages:
-    let role = m["role"].getStr()
-    let content = m["content"]
+  let msgs = if messages.isNil or messages.kind != JArray: newJArray()
+             else: messages
+  for m in msgs:
+    let role = m.jget("role").getStr()
+    let content = m.jget("content")
     if content.kind == JString:
       oaiMessages.add(%*{"role": role, "content": content.getStr()})
     elif role == "assistant":
       var calls = newJArray()
-      for b in content:
+      let blocks = if content.kind == JArray: content else: newJArray()
+      for b in blocks:
         if b.jget("type").getStr() != "tool_use":
           continue
-        var call = %*{"id": b["id"].getStr(), "type": "function",
-          "function": {"name": b["name"].getStr(),
+        var call = %*{"id": b.jget("id").getStr(), "type": "function",
+          "function": {"name": b.jget("name").getStr(),
                        "arguments": $b.jget("input")}}
-        if b.hasKey("extra") and extraTruthy(b["extra"]):
-          call["extra_content"] = b["extra"]
+        let extra = b.jget("extra")
+        if extraTruthy(extra):
+          call["extra_content"] = extra
         calls.add(call)
       var entry = %*{"role": "assistant", "content": nil}
       let text = textOf(content)
@@ -149,20 +177,21 @@ proc toOpenAi*(model: string, messages: JsonNode, maxTokens: int,
       # anthropic tool_result blocks -> one 'tool' message each. Anything
       # else in the list converts to nothing on both sides (Python's
       # `block.get` guard skips it just as silently).
-      for b in content:
+      let blocks = if content.kind == JArray: content else: newJArray()
+      for b in blocks:
         if b.kind == JObject and b.jget("type").getStr() == "tool_result":
           oaiMessages.add(%*{"role": "tool",
-            "tool_call_id": b["tool_use_id"].getStr(),
-            "content": b["content"].getStr()})
+            "tool_call_id": b.jget("tool_use_id").getStr(),
+            "content": toolResultText(b.jget("content"))})
   result = %*{"model": model, "messages": oaiMessages,
               "max_completion_tokens": maxTokens}
-  if tools.len > 0:
+  if not tools.isNil and tools.kind == JArray and tools.len > 0:
     var converted = newJArray()
     for t in tools:
       converted.add(%*{"type": "function",
-        "function": {"name": t["name"].getStr(),
-                     "description": t["description"].getStr(),
-                     "parameters": t["input_schema"]}})
+        "function": {"name": t.jget("name").getStr(),
+                     "description": t.jget("description").getStr(),
+                     "parameters": t.jget("input_schema")}})
     result["tools"] = converted
 
 proc shouldRetryWithMaxTokens*(errMsg: string): bool =
@@ -174,7 +203,11 @@ proc shouldRetryWithMaxTokens*(errMsg: string): bool =
 
 proc withMaxTokensKey*(kwargs: JsonNode): JsonNode =
   ## Swap `max_completion_tokens` for the legacy `max_tokens` key.
+  if kwargs.isNil:
+    return nil
   result = copy(kwargs)
+  if result.kind != JObject:
+    return result
   if result.hasKey("max_completion_tokens"):
     result["max_tokens"] = result["max_completion_tokens"]
     result.delete("max_completion_tokens")
@@ -193,7 +226,7 @@ proc fromOpenAi*(model: string, response: JsonNode): JsonNode =
     else:
       $err
     raise newException(CatchableError, model & ": " & detail)
-  let message = choices[0]["message"]
+  let message = choices[0].jget("message")
   var blocks = newJArray()
   let content = message.jget("content")
   if content.kind == JString and content.getStr().len > 0:
@@ -201,13 +234,19 @@ proc fromOpenAi*(model: string, response: JsonNode): JsonNode =
   let calls = message.jget("tool_calls")
   if calls.kind == JArray:
     for c in calls:
-      let argStr = c["function"].jget("arguments").getStr("{}")
+      let fnNode = c.jget("function")
+      let argStr = fnNode.jget("arguments").getStr("{}")
       # Missing/empty arguments mean `{}` (mirrors `or "{}"`). Present but
       # invalid JSON raises, same as Python's `json.loads` — a truncated
-      # stream is a transport fault, not a callable tool call.
-      let parsed = if argStr.len == 0: newJObject() else: parseJson(argStr)
-      var toolBlock = %*{"type": "tool_use", "id": c["id"].getStr(),
-        "name": c["function"]["name"].getStr(), "input": parsed}
+      # stream is a transport fault, not a callable tool call. Arguments
+      # that parse to a non-object coerce to `{}` — every consumer reads
+      # tool args as an object (`strArg` and kin treat anything else as
+      # empty), so an array here would only crash further downstream.
+      var parsed = if argStr.len == 0: newJObject() else: parseJson(argStr)
+      if parsed.kind != JObject:
+        parsed = newJObject()
+      var toolBlock = %*{"type": "tool_use", "id": c.jget("id").getStr(),
+        "name": fnNode.jget("name").getStr(), "input": parsed}
       if c.hasKey("extra_content"):
         toolBlock["extra"] = c["extra_content"]
       blocks.add(toolBlock)

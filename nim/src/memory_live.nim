@@ -180,7 +180,7 @@ proc shouldRetrieve*(client: LlmClient, smallModel,
     let req = %*{"model": smallModel, "max_tokens": 600,
                  "messages": @[%*{"role": "user",
                    "content": formatPrompt(gatePrompt, message)}]}
-    let text = textOf(client.create(req)["content"])
+    let text = textOf(client.create(req).jget("content"))
     let a = text.find('{')
     if a < 0:
       return (true, message,
@@ -297,7 +297,7 @@ proc decideTurn*(client: LlmClient, smallModel, message: string,
                    "content": decisionPrompt(message, offeredRoutes,
                      home, bundled)}]}
     let text = textOf(meteredClient(client, "decision", smallModel,
-      notify).create(req)["content"])
+      notify).create(req).jget("content"))
     let a = text.find('{')
     if a < 0:
       return result
@@ -732,10 +732,12 @@ proc consolidateIfDue*(db: DbConn, facts: FactStore, episodes: EpisodeStore,
                  "messages": @[%*{"role": "user",
                    "content": prompt}]}
     let text = textOf(meteredClient(client, "consolidation",
-      smallModel, notify).create(req)["content"])
-    if '{' notin text:
+      smallModel, notify).create(req).jget("content"))
+    let braceOpen = text.find('{')
+    let braceClose = text.rfind('}')
+    if braceOpen < 0 or braceClose < braceOpen:
       return 0
-    distilled = parseJson(text[text.find('{') .. text.rfind('}')])
+    distilled = parseJson(text[braceOpen .. braceClose])
   except CatchableError:
     return 0
   var count = 0

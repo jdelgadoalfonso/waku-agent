@@ -608,5 +608,7 @@ proc respond*(w: var Waku, userMessage: string, observer: Observer = nil,
     w.tracer.event("receipt", rec)
   except CatchableError:
     discard  # the answer is the product; the receipt is one line under it
+  except Defect:
+    discard  # same rule: a receipt that raises never fails the turn
   w.tracer.endTurn(res.reply, res.iterations)
   return res

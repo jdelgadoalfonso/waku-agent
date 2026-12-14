@@ -109,6 +109,11 @@ proc safeScan*(fallback: JsonNode, fn: proc(): JsonNode {.closure.}): JsonNode =
     for key, value in pairs(result):
       if value.kind == JString:
         result[key] = %("unavailable (" & $exc.name & ": " & exc.msg & ")")
+  except Defect as exc:
+    result = copy(fallback)
+    for key, value in pairs(result):
+      if value.kind == JString:
+        result[key] = %("unavailable (" & $exc.name & ": " & exc.msg & ")")
 
 proc needsAction*(state: JsonNode): string =
   ## The router: CODE, over counts the scans wrote — never the digest's
@@ -401,7 +406,7 @@ proc synthBinder*(client: LlmClient, model: string,
       let u = response.jget("usage")
       usage[] = %*{"kind": "gather", "model": model,
                    "in": usageNum(u, "in"), "out": usageNum(u, "out")}
-    textOf(response["content"])
+    textOf(response.jget("content"))
 
 proc draftBinder*(home: string): DraftFn =
   ## Write the digest where a human will find it. Resolves the path and
