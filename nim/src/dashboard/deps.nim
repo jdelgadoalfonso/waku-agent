@@ -2,11 +2,15 @@
 ## function shapes, `WakuBox`, `DashboardDeps` and the prepared-server
 ## records. Moved verbatim out of `dashboard.nim` (module-split
 ## slice 1); `dashboard.nim` imports and re-exports this module so
-## `import dashboard` keeps every name it had.
+## `import dashboard` keeps every name it had. Slice 2 added the
+## two payload field readers at the end (`jsonStr`/`jsonBool`):
+## every submodule reads payloads through them, and the DAG
+## gives them no lower home.
 
 import std/json
 import std/net
 import std/tables
+import std/strutils
 
 import ../app
 import ../arena
@@ -207,3 +211,18 @@ type
     wsClients*: seq[WsPushClient]
       ## Push sockets registered by upgrade. Both serve loops tick
       ## them (`defaultServe` and the gateway rig's multiplex pass).
+
+proc jsonStr*(node: JsonNode): string =
+  ## A payload string field; anything non-string reads as absent.
+  if node.kind == JString: node.getStr() else: ""
+
+proc jsonBool*(node: JsonNode): bool =
+  ## A payload toggle: JSON bool, or `"1"`/`"true"`/`"yes"` text.
+  ## Absent (or anything else) means off — turning a toggle OFF sends
+  ## `""`, which is falsy, so only presence-plus-content enables.
+  if node.kind == JBool:
+    node.getBool()
+  elif node.kind == JString:
+    node.getStr().strip() in ["1", "true", "yes"]
+  else:
+    false
