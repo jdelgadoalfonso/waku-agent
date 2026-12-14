@@ -197,6 +197,29 @@ suite "dashboard ws push over loopback":
     listener.close()
     removeDir(root)
 
+  test "an oversize frame header reaps the client; an incomplete one waits":
+    # RED pre-fix: wsDrainClient treated -2 like -1 ("keep waiting"), so
+    # an oversize announcement buffered in c.buffer instead of reaping
+    # the client. An incomplete header (-1) must still wait normally.
+    let root = createTempDir("waku-dashws-", "")
+    var (srv, listener, port) = wsTestServer(root)
+    let client = connectClient(port, upgradeRequest(port))
+    let t0 = nowMonoMs()
+    check serveOne(srv, acceptOne(listener), allowWs = true)
+    discard readReplyHead(client)
+    client.send("\x81")                # one byte of a frame header: -1
+    wsTick(srv, t0 + 300)
+    check srv.wsClients.len == 1
+    discard readWsFrame(client)        # the first tick's sync frame
+    # Complete the header masked, 127-form, declaring 2_000_000 bytes:
+    # wsFrameSize says -2 the moment the length is whole.
+    client.send("\xff\x00\x00\x00\x00\x00\x1e\x84\x80\x01\x02\x03\x04")
+    wsTick(srv, t0 + 600)
+    check srv.wsClients.len == 0
+    check noDataWithin(client, 200)    # the server dropped the socket
+    listener.close()
+    removeDir(root)
+
   test "a cross-origin upgrade is refused 403 and registers nothing":
     let root = createTempDir("waku-dashws-", "")
     var (srv, listener, port) = wsTestServer(root)

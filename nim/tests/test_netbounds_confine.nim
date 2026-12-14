@@ -215,6 +215,72 @@ suite "search secure cookies":
       "both cookies ride https (Secure included): " & cookieAtHttps
     removeDir(home)
 
+  test "a legacy untagged jar entry never rides http but rides https":
+    # RED pre-fix: a jar persisted before the Secure tag existed holds
+    # bare name=value — sessionCookieHeader sent it over http like any
+    # plain cookie, so a pre-tag Secure cookie leaked on the downgrade.
+    # No retroactive marking is safe, so untagged entries are https-only.
+    let home = tmpDirNb("legacy-home")
+    createDir(home / "browse_sessions")
+    writeFile(home / "browse_sessions" / "s1.json",
+      """{"id":"s1","created":1000,"updated":1000,""" &
+      """"lastUrl":"https://a.example/start","history":[],""" &
+      """"cookies":{"a.example|sid":"legacy-secret"}} """ & "\n")
+    var cookieAtHttp = "unset"
+    var cookieAtHttps = "unset"
+    let fetch: BrowseFetchFn =
+      proc(url, meth, body, agent, cookie: string): tuple[ok: bool,
+          text: string, setCookies: seq[string], status: int,
+          location: string] {.closure.} =
+        if url == "https://a.example/start":
+          cookieAtHttps = cookie
+          return (true, "", @[], 302, "http://a.example/next")
+        cookieAtHttp = cookie
+        return (true, "<p>done</p>", @[], 200, "")
+    let text = browseInSession(fetch, home, "s1", "https://a.example/start",
+      "GET", "", 20, 1000)
+    check "done" in text
+    assert cookieAtHttps == "sid=legacy-secret",
+      "legacy cookie must still ride https: " & cookieAtHttps
+    assert cookieAtHttp == "",
+      "legacy untagged cookie leaked over http: " & cookieAtHttp
+    removeDir(home)
+
+  test "freshly tagged cookies keep both-scheme behaviour":
+    # Triangulation: the legacy fail-closed must not withhold cookies
+    # set (and tagged) by current code — Secure stays https-only and a
+    # plain cookie set without Secure rides http exactly as before,
+    # including after a save/load round trip through the jar file.
+    let home = tmpDirNb("tagged-home")
+    let setter: BrowseFetchFn =
+      proc(url, meth, body, agent, cookie: string): tuple[ok: bool,
+          text: string, setCookies: seq[string], status: int,
+          location: string] {.closure.} =
+        (true, "<p>set</p>", @["sid=abc; Secure; Path=/",
+          "plain=1; Path=/"], 200, "")
+    discard browseInSession(setter, home, "s1", "https://a.example/start",
+      "GET", "", 20, 1000)
+    var cookieAtHttp = "unset"
+    var cookieAtHttps = "unset"
+    let fetch: BrowseFetchFn =
+      proc(url, meth, body, agent, cookie: string): tuple[ok: bool,
+          text: string, setCookies: seq[string], status: int,
+          location: string] {.closure.} =
+        if url == "https://a.example/start":
+          return (true, "", @[], 302, "http://a.example/next")
+        if url == "http://a.example/next":
+          cookieAtHttp = cookie
+          return (true, "", @[], 302, "https://a.example/final")
+        cookieAtHttps = cookie
+        return (true, "<p>done</p>", @[], 200, "")
+    discard browseInSession(fetch, home, "s1", "https://a.example/start",
+      "GET", "", 20, 1001)
+    assert cookieAtHttp == "plain=1",
+      "plain cookie must keep riding http: " & cookieAtHttp
+    assert cookieAtHttps == "plain=1; sid=abc",
+      "both cookies must ride https: " & cookieAtHttps
+    removeDir(home)
+
 # ── ws / whatsapp bounds ──────────────────────────────────────────────
 
 suite "ws frame bounds":

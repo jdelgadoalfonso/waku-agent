@@ -38,9 +38,11 @@
 ## offset, so draining is exact (`micDrain` moves the offset to the end),
 ## which is the whole reason this is a file and not a pipe.
 
+import std/atomics
 import std/math
 import std/os
 import std/osproc
+import std/posix
 import std/strtabs
 import std/strutils
 import std/tables
@@ -566,22 +568,87 @@ proc runCommandLive*(argv: seq[string], stdin: string,
     return (code: res.code, output: res.stdout & "\n" & res.stderr)
   (code: res.code, output: res.stdout & res.stderr)
 
+type RecorderDrain = ref object
+  ## The recorder child's two pipe read-ends plus the flag its drain
+  ## thread polls. The thread owns the reads; the main thread only
+  ## ever stores the flag (atomically) and joins the thread in stop,
+  ## before the Process is closed — so the thread can never read a
+  ## closed, possibly reused fd.
+  errFd: cint
+  outFd: cint
+  stopFlag: Atomic[int32]
+
+proc recorderDrainLoop(state: RecorderDrain) {.gcsafe.} =
+  ## Drain the recorder's stderr and stdout pipes to nowhere,
+  ## concurrently with the recording (OCR followups T3). Nothing is
+  ## retained — the sink is bounded by construction — because
+  ## nothing ever read these pipes: the spool file is the recorder's
+  ## whole output contract, and a recorder that fills the ~64 KiB
+  ## pipe buffer on stderr chatter otherwise blocks mid-recording
+  ## (its spool writes stall with it) until stop's kill path. The
+  ## procrun sessions cannot drive this shape: they export no
+  ## pump-once step, and `sessionWait` SIGKILLs at its deadline —
+  ## right for run-to-completion children, wrong for a long-lived
+  ## recorder nobody polls while the agent thinks or speaks. So the
+  ## drain sits on the osproc handles this adapter already owns,
+  ## one select round per fd, 20 ms flag poll when quiet.
+  var buf: array[8192, char]
+  var errEof = state.errFd < 0
+  var outEof = state.outFd < 0
+  while state.stopFlag.load() == 0:
+    if errEof and outEof:
+      break
+    var readSet: TFdSet
+    FD_ZERO(readSet)
+    var maxFd = 0.cint
+    if not errEof:
+      FD_SET(state.errFd, readSet)
+      maxFd = max(maxFd, state.errFd)
+    if not outEof:
+      FD_SET(state.outFd, readSet)
+      maxFd = max(maxFd, state.outFd)
+    var timeout = Timeval(tv_sec: posix.Time(0),
+                          tv_usec: Suseconds(20_000))
+    if select(maxFd + 1, addr readSet, nil, nil, addr timeout) <= 0:
+      continue
+    # A readable pipe read returns what is there (never waits to
+    # fill): discarding it is the whole job. 0 is EOF — the child
+    # and every inheritor of its write end are gone.
+    if not errEof and FD_ISSET(state.errFd, readSet) != 0:
+      if posix.read(state.errFd, addr buf[0], buf.len) <= 0:
+        errEof = true
+    if not outEof and FD_ISSET(state.outFd, readSet) != 0:
+      if posix.read(state.outFd, addr buf[0], buf.len) <= 0:
+        outEof = true
+
 proc startRecorderLive*(argv: seq[string],
     env: StringTableRef): MicProcess =
   ## Start a long-running recorder: `argv[0]` is the command, the rest is
-  ## its arguments (the spool path is already the last one), and the
-  ## child inherits stderr so a recorder that complains (a missing
-  ## device, a busy one) says so on the terminal. The child spawns
-  ## with `voiceChildEnv` like the engines, and a start failure (the
-  ## binary is not there) answers nil — the `MicStarter` contract maps
-  ## nil to the honest `externalMicMissing` line naming
-  ## `WAKU_MIC_COMMAND`, instead of leaking a raw OS error (slice 9).
+  ## its arguments (the spool path is already the last one). Its
+  ## stdout and stderr pipes are drained-and-discarded by a
+  ## concurrent thread (see `recorderDrainLoop`): the old shape left
+  ## stderr undrained, so >64 KiB of chatter stalled the recording
+  ## itself. The child spawns with `voiceChildEnv` like the engines,
+  ## and a start failure (the binary is not there) answers nil — the
+  ## `MicStarter` contract maps nil to the honest
+  ## `externalMicMissing` line naming `WAKU_MIC_COMMAND`, instead of
+  ## leaking a raw OS error (slice 9).
   var child: Process
   try:
     child = startProcess(argv[0], args = argv[1 .. ^1],
       env = voiceChildEnv(env), options = {poUsePath})
   except OSError:
     return nil
+  let drain = RecorderDrain(
+    errFd: cint(child.errorHandle()), outFd: cint(child.outputHandle()))
+  var drainThread: Thread[RecorderDrain]
+  var drainStarted = false
+  try:
+    createThread(drainThread, recorderDrainLoop, drain)
+    drainStarted = true
+  except CatchableError:
+    discard  # no thread, no drain: the pre-T3 shape, still bounded on stop
+  var drainJoined = false
   result = MicProcess(
     alive: proc(): bool {.closure.} = running(child),
     stop: proc() {.closure.} =
@@ -609,6 +676,15 @@ proc startRecorderLive*(argv: seq[string],
         let killEnd = epochTime() + 1.0
         while not exited(child) and epochTime() < killEnd:
           sleep(20)
+      # End the drain before closing the Process, so its thread can
+      # never read a handle close() has freed (and the OS may have
+      # reused). The thread polls the flag every select round, so
+      # the join is bounded even if a grandchild of the recorder
+      # still holds the pipes open after the kill.
+      drain.stopFlag.store(1'i32)
+      if drainStarted and not drainJoined:
+        drainJoined = true
+        joinThread(drainThread)
       try:
         child.close()
       except OSError, IOError:

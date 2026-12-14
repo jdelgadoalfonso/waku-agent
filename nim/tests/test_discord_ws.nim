@@ -410,6 +410,41 @@ suite "phase 7d2 discord receive":
     p.chunks.add(whole[4 .. ^1])
     check receiveDiscordEvent(liveWith(), wireOf(p)).kind == deAck
 
+  test "an oversize frame closes the connection instead of buffering":
+    # RED pre-fix: wsFrameSize's -2 counted as "keep waiting", so the
+    # reader recv'd and buffered the oversize body forever (and then
+    # answered a timeout with the bytes still held). The consumer must
+    # refuse at the header: deClosed, close echoed, bytes dropped.
+    let p = newPump()
+    var hdr = "\x81\x7f"
+    for b in [0'u8, 0, 0, 0, 0, 0x1e, 0x84, 0x80]:  # declares 2_000_000
+      hdr.add char(b)
+    p.chunks.add(hdr)
+    p.chunks.add(repeat("x", 100_000))
+    let live = liveWith()
+    let wire = wireOf(p)
+    let event = receiveDiscordEvent(live, wire, timeoutMs = 1)
+    check event.kind == deClosed
+    check "too large" in event.detail
+    check not live.ready
+    check wire.buffer.len == 0
+    check p.chunks.len == 1            # the body bytes were never recv'd
+    check p.sent.len == 1
+    check decodeDiscordFrame(p.sent[0]).opcode == opClose
+
+  test "an incomplete frame header still waits for the rest":
+    # Triangulation: -1 (incomplete) is not -2 — the bytes stay buffered
+    # across a quiet tick and the completed frame decodes normally.
+    let p = newPump()
+    let whole = serverFrame("""{"op":11}""")
+    p.chunks.add(whole[0 ..< 3])
+    let live = liveWith()
+    let wire = wireOf(p)
+    check receiveDiscordEvent(live, wire, timeoutMs = 1).kind == deTimeout
+    check wire.buffer == whole[0 ..< 3]
+    p.chunks.add(whole[3 .. ^1])
+    check receiveDiscordEvent(live, wire, timeoutMs = 1).kind == deAck
+
   test "two frames in one read are read one at a time":
     let p = newPump()
     p.chunks.add(serverFrame("""{"op":11}""") & serverFrame("""{"op":11}"""))

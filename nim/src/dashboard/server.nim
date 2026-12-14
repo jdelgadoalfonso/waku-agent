@@ -265,6 +265,13 @@ proc wsDrainClient(c: var WsPushClient, nowMs: int64): bool =
     c.buffer.add(byte)
     while true:
       let size = wsFrameSize(c.buffer)
+      if size == -2:
+        # Oversize announced at the header (OCR followups T3): refuse
+        # the frame — and the client — instead of buffering its body
+        # without bound. False reaps the client in wsTick, exactly
+        # like a garbled or closed peer. -1 below still means
+        # "header incomplete, keep waiting" and is untouched.
+        return false
       if size < 0 or c.buffer.len < size:
         break
       var frame: WsFrame

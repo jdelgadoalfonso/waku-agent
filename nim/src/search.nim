@@ -812,15 +812,17 @@ proc browseHopChecked*(resolver: DnsResolveFn, hop: BrowseHopFn,
 #
 # browse_session's jar stores name=value only, so the Secure
 # attribute would be lost and an https cookie would ride an http
-# downgrade hop. The tag below marks the stored value in the jar
-# itself (persisted with the session JSON); `cookieValueOk` on
-# ingress rejects control bytes, so a fresh value can never carry
-# the marker by accident, and a hand-planted marker only ever
-# *withholds* a cookie. Legacy untagged cookies keep the old
-# behaviour (sent on either scheme) — there is no safe way to
-# retroactively mark them.
-
-const secureCookieTag = "\x01waku-secure\x01"
+# downgrade hop. The tags in browse_session (slice 8's Secure
+# marker, plus the plain counterpart from the followups) mark the
+# stored value in the jar itself (persisted with the session JSON);
+# `cookieValueOk` on ingress rejects control bytes, so a fresh
+# value can never carry a marker by accident. Every entry set
+# through here gets exactly one tag, so emission can tell it from a
+# legacy pre-tag entry, which carries none and cannot be told apart
+# from a pre-tag Secure cookie: untagged entries are https-only,
+# the fail-closed reading (OCR followups T3). A hand-planted Secure
+# marker still only withholds; a hand-planted plain marker can only
+# send, over http, a value the jar writer already planted there.
 
 proc setCookieIsSecure(header: string): bool =
   let segments = header.split(';')
@@ -836,8 +838,11 @@ proc setCookieIsSecure(header: string): bool =
 
 proc tagSecureCookies*(sess: var BrowseSession, host: string,
     setCookies: seq[string]) =
-  ## After `applySetCookies`: tag stored Secure values, untag ones
-  ## re-set without the attribute. Expired/empty cookies are already
+  ## After `applySetCookies`: tag every stored value with the tag
+  ## its latest Set-Cookie earned — Secure-tagged when the attribute
+  ## is present, plain-tagged when it is not (re-setting swaps the
+  ## tag, so a downgraded cookie sheds its https-only rule and a
+  ## promoted one gains it). Expired/empty cookies are already
   ## deleted by the apply and need no tag.
   let h = host.strip().toLowerAscii()
   for header in setCookies:
@@ -847,16 +852,16 @@ proc tagSecureCookies*(sess: var BrowseSession, host: string,
     let key = h & "|" & name
     if key notin sess.cookies:
       continue
-    var value = sess.cookies[key]
-    if value.startsWith(secureCookieTag):
-      value = value[secureCookieTag.len .. ^1]
+    let (rawValue, _, _) = untagCookieValue(sess.cookies[key])
     sess.cookies[key] = (if setCookieIsSecure(header):
-      secureCookieTag & value else: value)
+      secureCookieTag & rawValue else: plainCookieTag & rawValue)
 
 proc sessionCookieHeader*(sess: BrowseSession, url: string): string =
-  ## `Cookie:` value for `url`'s host: Secure-tagged pairs only over
-  ## https; name/value emission rules mirror browse_session's
-  ## (a forged pair is skipped, never joined raw).
+  ## `Cookie:` value for `url`'s host: Secure-tagged and legacy
+  ## untagged pairs only over https; plain-tagged pairs (classified
+  ## non-Secure when set) ride either scheme, as slice 8 had them.
+  ## Name/value emission rules mirror browse_session's (a forged
+  ## pair is skipped, never joined raw).
   let host = navUrlHost(url)
   let secureOk = url.strip().toLowerAscii().startsWith("https://")
   var pairs: seq[string] = @[]
@@ -864,12 +869,12 @@ proc sessionCookieHeader*(sess: BrowseSession, url: string): string =
     let bar = k.find('|')
     if bar < 0 or k[0 ..< bar] != host:
       continue
-    var value = v
-    var secure = false
-    if value.startsWith(secureCookieTag):
-      secure = true
-      value = value[secureCookieTag.len .. ^1]
-    if secure and not secureOk:
+    let (value, secureTagged, tagged) = untagCookieValue(v)
+    # The single emission seam for the scheme rule: Secure-tagged
+    # entries (slice 8) and untagged legacy entries (T3, fail-closed:
+    # a pre-tag Secure cookie is indistinguishable from a pre-tag
+    # plain one) ride https only; plain-tagged entries are unchanged.
+    if (secureTagged or not tagged) and not secureOk:
       continue
     let name = k[bar + 1 .. ^1]
     var emittable = name.len > 0

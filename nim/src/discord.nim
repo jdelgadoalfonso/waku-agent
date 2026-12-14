@@ -377,9 +377,10 @@ proc encodeDiscordFrame*(opcode: int, payload, maskKey: string,
 
 proc discordFrameSize*(raw: string): int =
   ## How many bytes the frame at the front of `raw` occupies, or `-1`
-  ## while its header (or mask key) is still incomplete. This is the
-  ## one number the reader needs: it says whether to keep waiting.
-  ## Delegates to `wsFrameSize` in `ws.nim`.
+  ## while its header (or mask key) is still incomplete, or `-2` when
+  ## the declared payload exceeds `wsMaxPayload`. This is the one
+  ## number the reader needs: `-1` says keep waiting; `-2` says
+  ## refuse. Delegates to `wsFrameSize` in `ws.nim`.
   wsFrameSize(raw)
 
 proc decodeDiscordFrame*(raw: string): DiscordFrame =
@@ -435,9 +436,20 @@ proc readDiscordFrame*(wire: DiscordWire, timeoutMs: int): DiscordFrame =
   ## packets is normal). Whatever is left of a read stays in the wire's
   ## buffer for the next call, so a batch of two frames is two events,
   ## not one event and one lost socket. `opcode == noFrame` means the
-  ## transport had nothing within `timeoutMs`.
+  ## transport had nothing within `timeoutMs`. An oversize frame
+  ## (`discordFrameSize` == -2, OCR followups T3) is refused at the
+  ## header instead of buffered without bound: the buffered bytes are
+  ## dropped and a synthetic close frame is answered, so
+  ## `receiveDiscordEvent` takes its ordinary `deClosed` path (echo,
+  ## `ready` dropped, run ends, the serve loop re-dials). The wire
+  ## must be dropped after that answer — its byte stream is
+  ## mid-frame and can never resynchronise.
   while true:
     let size = discordFrameSize(wire.buffer)
+    if size == -2:
+      wire.buffer = ""
+      return DiscordFrame(fin: false, opcode: opClose, masked: false,
+        payload: "frame too large")
     if size >= 0 and wire.buffer.len >= size:
       result = decodeDiscordFrame(wire.buffer)
       wire.buffer = wire.buffer[size .. ^1]

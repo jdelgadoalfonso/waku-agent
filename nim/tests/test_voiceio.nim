@@ -21,6 +21,7 @@
 ## log and a crash report.
 
 import std/os
+import std/osproc
 import std/strtabs
 import std/strutils
 import std/times
@@ -661,3 +662,73 @@ suite "slice 9 spool contract":
       check "HF_TOKEN=fake-live-token" in output
       check "PATH=" in output
       check "WAKU_SLICE9_PLANTED_SECRET=hunter2" notin output
+
+suite "recorder stderr drain (OCR followups T3)":
+  proc writeScript(path, body: string) =
+    writeFile(path, body)
+    discard execCmdEx("chmod +x " & path)
+
+  proc waitForFile(path: string, timeoutSec: float): bool =
+    let deadline = epochTime() + timeoutSec
+    while epochTime() < deadline:
+      if fileExists(path):
+        return true
+      sleep(25)
+    fileExists(path)
+
+  test "a recorder flooding stderr keeps recording; stop needs no kill":
+    # RED pre-fix: the recorder's stderr pipe was never drained, so the
+    # flood blocked the writer at the OS pipe buffer — the marker and
+    # spool bytes after the flood never landed, and stop only finished
+    # via the SIGKILL grace. The pin polls ONLY the marker file (never
+    # alive()/the mic), so a drain that waited for polling would fail:
+    # the sink must be concurrent. argv: $1 marker, $2 spool (last).
+    let tag = "waku-floodrec-" & $getCurrentProcessId()
+    let script = getTempDir() / (tag & ".sh")
+    let marker = getTempDir() / (tag & ".done")
+    let spool = getTempDir() / (tag & ".s16")
+    for p in [marker, spool]:
+      if fileExists(p): removeFile(p)
+    writeScript(script,
+      "#!/bin/sh\n" &
+      "head -c 262144 /dev/zero | tr '\\0' 'e' >&2\n" &
+      "printf 'ABCD' >> \"$2\"\n" &
+      "touch \"$1\"\n" &
+      "exec sleep 30\n")
+    let mic = startRecorderLive(@[script, marker, spool], nil)
+    check not mic.isNil
+    let flooded = waitForFile(marker, 5.0)
+    let stopStart = epochTime()
+    if not mic.isNil:
+      mic.stop()
+    let stopElapsed = epochTime() - stopStart
+    check flooded
+    check fileExists(spool) and readFile(spool) == "ABCD"
+    check stopElapsed < 1.5
+    for p in [script, marker, spool]:
+      if fileExists(p): removeFile(p)
+
+  test "a genuinely stuck recorder still stops bounded via the kill path":
+    # Triangulation: draining must not soften slice 4's bounded reap —
+    # a recorder ignoring SIGTERM is SIGKILLed after the grace and stop
+    # still returns on its own instead of hanging the turn.
+    let tag = "waku-stuckrec-" & $getCurrentProcessId()
+    let script = getTempDir() / (tag & ".sh")
+    let marker = getTempDir() / (tag & ".done")
+    if fileExists(marker): removeFile(marker)
+    writeScript(script,
+      "#!/bin/sh\n" &
+      "trap '' TERM\n" &
+      "touch \"$1\"\n" &
+      "while true; do sleep 2; done\n")
+    let mic = startRecorderLive(@[script, marker], nil)
+    check not mic.isNil
+    check waitForFile(marker, 5.0)
+    let stopStart = epochTime()
+    if not mic.isNil:
+      mic.stop()
+    let stopElapsed = epochTime() - stopStart
+    check stopElapsed >= 1.8
+    check stopElapsed < 6.0
+    for p in [script, marker]:
+      if fileExists(p): removeFile(p)

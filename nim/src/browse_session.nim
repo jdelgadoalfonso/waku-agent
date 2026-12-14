@@ -168,6 +168,33 @@ proc parseSetCookiePair*(header: string): tuple[name, value: string] =
     return ("", "")
   return (name, value)
 
+const
+  secureCookieTag* = "\x01waku-secure\x01"
+  plainCookieTag* = "\x01waku-plain\x01"
+    ## Jar-value markers (OCR slice 8 set the Secure one; the plain
+    ## one is the followups-T3 counterpart). `search.nim`'s tagging
+    ## prefixes every value it stores with exactly one of them, so
+    ## the scheme-aware emission there can tell a cookie classified
+    ## non-Secure at set time from a legacy pre-tag entry, which
+    ## carries no marker at all. Both live here, with the jar, not
+    ## just in the search layer's emission code: `cookieValueOk` has
+    ## always rejected the control bytes the markers lead with, so a
+    ## fresh value can never carry one by accident.
+
+proc untagCookieValue*(value: string): tuple[value: string, secure,
+    tagged: bool] =
+  ## Split a stored jar value into its raw value and its marker:
+  ## `(raw, secure=true, tagged=true)` for a Secure-tagged entry,
+  ## `(raw, false, true)` for a plain-tagged one, and
+  ## `(value, false, false)` for an untagged (legacy) entry. The one
+  ## place the marker bytes are interpreted, so every emission seam
+  ## reads the jar the same way.
+  if value.startsWith(secureCookieTag):
+    return (value[secureCookieTag.len .. ^1], true, true)
+  if value.startsWith(plainCookieTag):
+    return (value[plainCookieTag.len .. ^1], false, true)
+  (value, false, false)
+
 proc cookieHeaderFor*(s: BrowseSession, host: string): string =
   ## `Cookie:` value for one host (`n=v; n2=v2`, sorted, "" when none).
   let h = host.strip().toLowerAscii()
@@ -179,10 +206,19 @@ proc cookieHeaderFor*(s: BrowseSession, host: string): string =
     # Emission is the choke point for jars loaded from disk too: a
     # stored name/value that could forge another pair (or another
     # header) is skipped, never joined raw into the `Cookie:` value.
+    # Markers are read, not emitted: a Secure-tagged pair is skipped
+    # here exactly as the control bytes always made it skip — this
+    # proc is scheme-less, so it cannot vouch for https — while a
+    # plain-tagged pair emits its raw value, and an untagged legacy
+    # pair emits as it always has (scheme-gating legacy entries is
+    # `search.sessionCookieHeader`'s job, which knows the URL).
+    let (rawValue, secureTagged, _) = untagCookieValue(v)
+    if secureTagged:
+      continue
     let name = k[bar + 1 .. ^1]
-    if k[0 ..< bar] == h and v.len > 0 and cookieNameOk(name) and
-        cookieValueOk(v):
-      pairs.add(name & "=" & v)
+    if k[0 ..< bar] == h and rawValue.len > 0 and cookieNameOk(name) and
+        cookieValueOk(rawValue):
+      pairs.add(name & "=" & rawValue)
   pairs.sort()
   return pairs.join("; ")
 
