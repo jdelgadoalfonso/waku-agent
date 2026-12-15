@@ -730,9 +730,11 @@ suite "skill distillation subsequence alignment (S12)":
       result.add(aTurn(stamp, run))
 
   # Three executions of one long procedure with divergent detours:
-  # no two signatures match, but llm>search_web>llm is a subsequence
-  # of all three (support 3), while llm>search_web>llm>llm fits only
-  # two — support must beat length.
+  # no two signatures match, and llm>search_web>llm is a subsequence
+  # of all three — but runB omits fetch_url between its embedded
+  # steps, so under the adjacency rule it does not support the
+  # candidate (support 2: runA + runC, whose omissions trail the
+  # candidate). Support must still beat length.
   let runA = @[llmEv(), aTool("search_web", %*{"query": "a"}), llmEv(),
     aTool("fetch_url", %*{"url": "u"}), llmEv()]
   let runB = @[llmEv(), aTool("fetch_url", %*{"url": "u"}), llmEv(),
@@ -749,7 +751,7 @@ suite "skill distillation subsequence alignment (S12)":
     let clusters = alignedClusters(execs)
     assert clusters.len >= 1
     assert clusters[0].signature == "llm>tool:search_web>llm"
-    assert clusters[0].count == 3
+    assert clusters[0].count == 2
     assert clusters[0].steps.len == 3
     assert clusters[0].steps[1].argKeys == @["query"]
     let again = alignedClusters(execs)
@@ -791,6 +793,71 @@ suite "skill distillation subsequence alignment (S12)":
     assert not ok
     assert problems.len >= 1
     assert "no consensus" in problems[0]
+
+  proc recOfS12(message: string, run: seq[JsonNode]): ExecutionRecord =
+    let steps = executionSteps(run, message)
+    ExecutionRecord(skill: "greeter", steps: steps,
+      signature: signatureOf(steps), message: message)
+
+  test "alignment: an interior tool or delegation omission never supports":
+    proc countFor(runs: seq[seq[JsonNode]]): int =
+      var execs: seq[ExecutionRecord] = @[]
+      for run in runs:
+        let (ok, r) = executionRecord("greeter", run, replied = true)
+        assert ok
+        execs.add(r)
+      for c in alignedClusters(execs):
+        if c.signature == "llm>tool:search_web>llm":
+          return c.count
+      0
+    # runB omits fetch_url between candidate steps: support is
+    # runA + runC only, never 3.
+    assert countFor(@[runA, runB, runC]) == 2
+    let runD = @[llmEv(), delEv("helper"), llmEv(),
+      aTool("search_web", %*{"query": "b"}), llmEv()]
+    assert countFor(@[runA, runD, runC]) == 2
+
+  test "alignment: an llm-only interior gap still supports":
+    let e2 = @[aTool("search_web", %*{"query": "a"}), llmEv(),
+      aTool("fetch_url", %*{"url": "u"}), llmEv(),
+      aTool("gmail_search", %*{"query": "g"})]
+    let e3 = @[aTool("search_web", %*{"query": "a"}), llmEv(),
+      aTool("fetch_url", %*{"url": "u"})]
+    let e4 = @[aTool("search_web", %*{"query": "a"}),
+      aTool("fetch_url", %*{"url": "u"}),
+      aTool("gmail_search", %*{"query": "g"})]
+    var execs: seq[ExecutionRecord] = @[]
+    for run in @[e2, e3, e4]:
+      let (ok, r) = executionRecord("greeter", run, replied = true)
+      assert ok
+      execs.add(r)
+    var found = 0
+    for c in alignedClusters(execs):
+      if c.signature == "tool:search_web>tool:fetch_url":
+        found = c.count
+    assert found == 3
+
+  test "alignment: taint from an interior-omission execution does not veto":
+    let cleanA = @[llmEv(), aTool("search_web", %*{"query": "cats"}),
+      llmEv(), aTool("fetch_url", %*{"url": "u"}), llmEv()]
+    let cleanC = @[llmEv(), aTool("search_web", %*{"query": "cats"}),
+      llmEv(), aTool("gmail_search", %*{"query": "g"}), llmEv()]
+    let detourB = @[llmEv(), aTool("fetch_url", %*{"url": "u"}), llmEv(),
+      aTool("search_web", %*{"query": "cats"}), llmEv()]
+    let execs = @[recOfS12("unrelated words", cleanA),
+      recOfS12("search cats now", detourB),
+      recOfS12("unrelated words", cleanC)]
+    var found: ConsensusCluster
+    var have = false
+    for c in alignedClusters(execs):
+      if c.signature == "llm>tool:search_web>llm":
+        found = c
+        have = true
+    assert have
+    let (ok, manifest, problems) = consensusToManifest(found)
+    assert ok, problems.join(" | ")
+    assert manifest.jget("nodes")[1].jget("args")["query"].getStr() ==
+      "cats"
 
 suite "skill distillation router induction (S13b)":
 

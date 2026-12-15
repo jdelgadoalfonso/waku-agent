@@ -19,8 +19,9 @@
 ## decide whether it may install, and anything not emittable
 ## (loop-only tools, delegations) refuses with every step named.
 ## When no exact-signature cluster translates, S12 subsequence
-## alignment offers majority candidates (a step sequence that is a
-## subsequence of >=2 executions); steps outside the candidate are
+## alignment offers shared candidates (a step sequence at least 2
+## executions carry with no tool/delegation omitted between its
+## steps); steps outside the candidate are
 ## divergent branch behavior, left for later router induction —
 ## never silently claimed as covered.
 ##
@@ -696,10 +697,15 @@ proc embeddingPositions(candidate, execSteps: seq[StepDesc]): seq[int] =
 
 proc alignedClusters*(executions: seq[ExecutionRecord]):
     seq[ConsensusCluster] =
-  ## S12: majority subsequences across executions of one skill.
+  ## S12: shared subsequences across executions of one skill.
   ## Candidates are the pairwise LCS results (length >= 2, never an
   ## exact execution signature — exact clusters are tried first),
-  ## kept when at least 2 executions carry them as a subsequence.
+  ## kept when at least 2 executions carry them as a subsequence
+  ## with no tool/delegation step omitted between consecutive
+  ## embedded candidate steps (llm steps may intervene): an
+  ## execution that detours around an interior tool does not
+  ## support the candidate, because emission would template the
+  ## later steps as if they followed the earlier ones directly.
   ## Ranked by support descending, length descending, tool-step
   ## count descending (the more specific procedure wins ties over
   ## a bare llm chain), then skill/signature ascending. Arg keys
@@ -783,6 +789,16 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
       for ex in group:
         let emb = embeddingPositions(cand, ex.steps)
         if emb.len != cand.len:
+          continue
+        var interiorOmission = false
+        for p in 0 ..< emb.len - 1:
+          for k in emb[p] + 1 ..< emb[p + 1]:
+            if ex.steps[k].kind in {skTool, skDelegate}:
+              interiorOmission = true
+              break
+          if interiorOmission:
+            break
+        if interiorOmission:
           continue
         inc support
         if first:
@@ -1068,7 +1084,7 @@ proc distilledManifestFor*(events: seq[JsonNode], stampName,
       return (true, manifest, @[])
     if firstProblems.len == 0:
       firstProblems = problems
-  # S12: no exact cluster translated — try the majority
+  # S12: no exact cluster translated — try the shared
   # subsequences before giving up. Exact keeps precedence whenever
   # it translates, so alignment only ever rescues.
   for cluster in alignedClusters(executions):
