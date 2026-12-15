@@ -362,6 +362,31 @@ suite "skill distillation consensus -> manifest (S10)":
     assert not ok
     assert problems.len == 1
 
+  test "a tool-only emission the validator refuses comes back not-ok":
+    # Gate pin: one no-arg tool step and no llm emits a manifest no
+    # node of which reads {{message}} — validator S3 refuses it, so
+    # translation must refuse too, naming the reason, never ok=true
+    # with an uninstallable manifest.
+    let c = clusterOf("tool_only", @[@[toolEvA("self_inventory", %*{})],
+      @[toolEvA("self_inventory", %*{})]])
+    let (ok, _, problems) = consensusToManifest(c)
+    assert not ok
+    assert problems.join(" ").contains("must read 'message'"),
+      problems.join(" | ")
+
+  test "a foreign prompt placeholder refuses instead of emitting undeclared":
+    let c = clusterOf("greeter", @[@[llmEv()], @[llmEv()]])
+    let (ok, _, problems) = consensusToManifest(c,
+      prompts = @["Use {{mem_text}} in your answer."])
+    assert not ok
+    assert problems.join(" ").contains("mem_text"), problems.join(" | ")
+
+  test "a non-slug skill name refuses at emission, not later":
+    let c = clusterOf("Bad Name", @[@[llmEv()], @[llmEv()]])
+    let (ok, _, problems) = consensusToManifest(c)
+    assert not ok
+    assert problems.join(" ").contains("slug"), problems.join(" | ")
+
 suite "skill distillation harvest + body sections (S11)":
 
   proc hTool(name: string, args: JsonNode, ok = true): JsonNode =

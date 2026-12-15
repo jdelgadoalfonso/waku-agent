@@ -37,7 +37,7 @@ import std/json
 import std/strutils
 
 import ../wire  # jget
-import ./skillgraph  # skillToolNames, skillAbiVersion
+import ./skillgraph  # skillToolNames, skillAbiVersion, skillGraphProblems
 
 type
   StepKind* = enum
@@ -318,7 +318,12 @@ proc consensusToManifest*(cluster: ConsensusCluster,
   ## A tool outside the S9 subset catalog, or any delegation step,
   ## refuses the whole translation with every blocking step named;
   ## steps are never silently dropped. `name`/`tasks` come from the
-  ## caller (frontmatter), never from the cluster alone.
+  ## caller (frontmatter), never from the cluster alone. The
+  ## emitted manifest is then gated by `skillGraphProblems`: a
+  ## cluster whose only translation the validator refuses (tool-
+  ## only shape reading no {{message}}, a foreign {{placeholder}}
+  ## in a prompt section, a non-slug name) comes back not-ok with
+  ## the validator's reasons named, never ok=true uninstallable.
   if cluster.steps.len == 0:
     return (false, newJObject(), @["consensus cluster for skill '" &
       cluster.skill & "' has no steps to emit"])
@@ -383,8 +388,12 @@ proc consensusToManifest*(cluster: ConsensusCluster,
     of skDelegate:
       discard  # refused above; unreachable
     prevOut = outKey
-  result = (true, %*{"name": cluster.skill, "abi": skillAbiVersion,
-    "tasks": tasks, "nodes": nodes}, @[])
+  let manifest = %*{"name": cluster.skill, "abi": skillAbiVersion,
+    "tasks": tasks, "nodes": nodes}
+  let gateProblems = skillGraphProblems(manifest)
+  if gateProblems.len > 0:
+    return (false, newJObject(), gateProblems)
+  result = (true, manifest, @[])
 
 proc skillBodySections*(body: string): seq[string] =
   ## The prompt sections of a skill body (S11): split on `## `
