@@ -6,6 +6,7 @@
 ## the core must be testable without a home full of traces.
 
 import std/json
+import std/sequtils
 import std/strutils
 import std/unittest
 
@@ -386,6 +387,229 @@ suite "skill distillation consensus -> manifest (S10)":
     let (ok, _, problems) = consensusToManifest(c)
     assert not ok
     assert problems.join(" ").contains("slug"), problems.join(" | ")
+
+  proc toolEvP(name: string, args: JsonNode, output = ""): JsonNode =
+    result = %*{"type": "tool", "tool": name, "ok": true}
+    result["args"] = args
+    if output.len > 0:
+      result["output"] = %output
+
+  test "provenance: an arg matching the user message is message-sourced":
+    let steps = executionSteps(
+      @[toolEvP("github_read", %*{"command": "cats"})],
+      message = "search cats please")
+    assert steps[0].provArgs.len == 1
+    assert steps[0].provArgs[0].key == "command"
+    assert steps[0].provArgs[0].src == psMessage
+    assert steps[0].provArgs[0].step == -1
+
+  test "provenance: an arg from a prior tool output is output-sourced":
+    let steps = executionSteps(@[%*{"type": "llm"},
+      toolEvP("search_web", %*{"query": "dogs"},
+        "hit cats-42 from the index"),
+      toolEvP("gmail_read", %*{"id": "cats-42"})])
+    assert steps.len == 3
+    assert steps[2].provArgs.len == 1
+    assert steps[2].provArgs[0].key == "id"
+    assert steps[2].provArgs[0].src == psStepOutput
+    assert steps[2].provArgs[0].step == 1
+
+  test "provenance: an arg copied from a prior tool's args is arg-sourced":
+    let steps = executionSteps(@[
+      toolEvP("search_web", %*{"query": "cats-42"}, "irrelevant"),
+      toolEvP("gmail_read", %*{"id": "cats-42"})])
+    assert steps[1].provArgs.len == 1
+    assert steps[1].provArgs[0].src == psStepArg
+    assert steps[1].provArgs[0].step == 0
+
+  test "provenance: an arg in a prior llm excerpt is llm-text-sourced":
+    let steps = executionSteps(@[
+      %*{"type": "llm", "reply_excerpt": "the access code is felix-99 ok"},
+      toolEvP("verify_code", %*{"code": "felix-99"})])
+    assert steps.len == 2
+    assert steps[1].provArgs.len == 1
+    assert steps[1].provArgs[0].src == psStepLlmText
+    assert steps[1].provArgs[0].step == 0
+
+  test "provenance: an unmatched arg carries no entry and keeps its literal candidate":
+    let steps = executionSteps(
+      @[toolEvP("search_web", %*{"section": "all"})],
+      message = "do the thing")
+    assert steps[0].provArgs.len == 0
+    assert steps[0].litArgs.len == 1
+    assert steps[0].litArgs[0].key == "section"
+
+  proc recOf(skill, message: string,
+      events: seq[JsonNode]): ExecutionRecord =
+    let steps = executionSteps(events, message)
+    ExecutionRecord(skill: skill, steps: steps,
+      signature: signatureOf(steps), message: message)
+
+  test "provenance fold: a unanimous source survives consensus and taints":
+    let runA = recOf("reader", "", @[%*{"type": "llm"},
+      toolEvP("search_web", %*{"query": "dogs"},
+        "hit cats-42 from the index"),
+      toolEvP("gmail_read", %*{"id": "cats-42"})])
+    let runB = recOf("reader", "", @[%*{"type": "llm"},
+      toolEvP("search_web", %*{"query": "dogs"},
+        "another hit cats-42 here"),
+      toolEvP("gmail_read", %*{"id": "cats-42"})])
+    let clusters = consensusClusters(@[runA, runB])
+    assert clusters.len == 1
+    assert clusters[0].steps[2].provArgs.len == 1
+    assert clusters[0].steps[2].provArgs[0].src == psStepOutput
+    assert clusters[0].steps[2].provArgs[0].step == 1
+    assert "id" in clusters[0].argTaints[2]
+
+  test "provenance fold: disagreeing sources drop the entry but keep the taint":
+    let runA = recOf("reader", "find cats-42 now", @[%*{"type": "llm"},
+      toolEvP("search_web", %*{"query": "dogs"}, "nothing relevant"),
+      toolEvP("gmail_read", %*{"id": "cats-42"})])
+    let runB = recOf("reader", "find something else", @[%*{"type": "llm"},
+      toolEvP("search_web", %*{"query": "dogs"},
+        "hit cats-42 from the index"),
+      toolEvP("gmail_read", %*{"id": "cats-42"})])
+    let clusters = consensusClusters(@[runA, runB])
+    assert clusters.len == 1
+    assert clusters[0].steps[2].provArgs.len == 0
+    assert "id" in clusters[0].argTaints[2]
+
+  test "provenance fold: a source matched in one execution only still taints":
+    let runA = recOf("reader", "find cats-42 now", @[%*{"type": "llm"},
+      toolEvP("search_web", %*{"query": "dogs"}, "nothing relevant"),
+      toolEvP("gmail_read", %*{"id": "cats-42"})])
+    let runB = recOf("reader", "unrelated words here", @[%*{"type": "llm"},
+      toolEvP("search_web", %*{"query": "dogs"}, "no hits at all"),
+      toolEvP("gmail_read", %*{"id": "cats-42"})])
+    let clusters = consensusClusters(@[runA, runB])
+    assert clusters.len == 1
+    assert clusters[0].steps[2].provArgs.len == 0
+    assert "id" in clusters[0].argTaints[2]
+
+  test "emission: a constant one execution drew from the message is not literalized":
+    # The veto: query=cats in both runs (identical closed-shape
+    # constant), but run A took it from the user message — baking
+    # it would search cats forever. It templates instead.
+    let runA = recOf("seeker", "search cats please",
+      @[toolEvP("search_web", %*{"query": "cats"})])
+    let runB = recOf("seeker", "unrelated words here",
+      @[toolEvP("search_web", %*{"query": "cats"})])
+    let clusters = consensusClusters(@[runA, runB])
+    assert clusters.len == 1
+    let (ok, manifest, problems) = consensusToManifest(clusters[0])
+    assert ok, problems.join(" | ")
+    assert manifest.jget("nodes")[0].jget("args")["query"].getStr() ==
+      "{{message}}"
+
+  test "emission: a unanimous prior-output source templates from that step, not the previous":
+    # llm > search > llm > read: legacy templating would read the
+    # whole second llm output; provenance points at the search
+    # output (step 2's outKey) skipping the intervening llm.
+    let evs = @[%*{"type": "llm"},
+      toolEvP("search_web", %*{"query": "dogs"}, "cats-42"),
+      %*{"type": "llm"},
+      toolEvP("gmail_read", %*{"id": "cats-42"})]
+    let clusters = consensusClusters(@[recOf("reader", "", evs),
+      recOf("reader", "", evs)])
+    assert clusters.len == 1
+    let (ok, manifest, problems) = consensusToManifest(clusters[0])
+    assert ok, problems.join(" | ")
+    let read = manifest.jget("nodes")[3]
+    assert read.jget("args")["id"].getStr() == "{{out2}}"
+    assert "out2" in read.jget("inKeys").mapIt(it.getStr())
+    assert "out3" in read.jget("inKeys").mapIt(it.getStr())
+
+  test "emission: a unanimous message source templates from message, not prevOut":
+    let evs = @[%*{"type": "llm"},
+      toolEvP("search_web", %*{"query": "dogs"}, "nothing relevant"),
+      toolEvP("gmail_read", %*{"id": "cats-42"})]
+    let clusters = consensusClusters(@[
+      recOf("reader", "find cats-42 now", evs),
+      recOf("reader", "find cats-42 please", evs)])
+    assert clusters.len == 1
+    let (ok, manifest, problems) = consensusToManifest(clusters[0])
+    assert ok, problems.join(" | ")
+    let read = manifest.jget("nodes")[2]
+    assert read.jget("args")["id"].getStr() == "{{message}}"
+    assert "message" in read.jget("inKeys").mapIt(it.getStr())
+
+  test "emission: a prior-arg source refuses by name, never templates":
+    let evs = @[
+      toolEvP("search_web", %*{"query": "cats-42"}, "irrelevant"),
+      toolEvP("gmail_read", %*{"id": "cats-42"})]
+    let clusters = consensusClusters(@[recOf("reader", "", evs),
+      recOf("reader", "", evs)])
+    assert clusters.len == 1
+    let (ok, _, problems) = consensusToManifest(clusters[0])
+    assert not ok
+    assert problems.join(" ").contains("no manifest node carries"),
+      problems.join(" | ")
+
+  test "provenance: an exact prior-arg copy beats a message substring shadow":
+    let steps = executionSteps(@[
+      toolEvP("search_web", %*{"query": "cats-42"}, "nothing"),
+      toolEvP("gmail_read", %*{"id": "cats-42"})],
+      message = "find cats-4200 records")
+    assert steps[1].provArgs.len == 1
+    assert steps[1].provArgs[0].src == psStepArg
+    assert steps[1].provArgs[0].exact
+
+  test "provenance: a repeated scalar default is not a prior-arg copy":
+    let steps = executionSteps(@[
+      toolEvP("search_web", %*{"count": 5}),
+      toolEvP("search_web", %*{"count": 5})])
+    assert steps[1].provArgs.len == 0
+
+  test "provenance: a substring of a prior arg value is arg-sourced":
+    let steps = executionSteps(@[
+      toolEvP("search_web", %*{"query": "find cats-42 refund status"}),
+      toolEvP("gmail_read", %*{"id": "cats-42"})],
+      message = "unrelated words")
+    assert steps[1].provArgs.len == 1
+    assert steps[1].provArgs[0].src == psStepArg
+    assert not steps[1].provArgs[0].exact
+
+  test "provenance: a truncated earlier source makes an unmatched candidate truncated, not constant":
+    let steps = executionSteps(@[
+      %*{"type": "llm", "reply_excerpt": "long words here",
+        "reply_truncated": true},
+      toolEvP("search_web", %*{"section": "all"})])
+    assert steps[1].provArgs.len == 1
+    assert steps[1].provArgs[0].src == psTruncated
+
+  test "provenance: stringified prior args also mark later candidates truncated":
+    var ev1 = %*{"type": "tool", "tool": "search_web", "ok": true,
+      "args_truncated": true}
+    ev1["args"] = %"trimmed args string"
+    let steps = executionSteps(@[ev1,
+      toolEvP("search_web", %*{"section": "all"})])
+    assert steps[1].provArgs.len == 1
+    assert steps[1].provArgs[0].src == psTruncated
+
+  test "emission: a truncated-source candidate is never literalized":
+    let evs = @[%*{"type": "llm", "reply_excerpt": "long words here",
+        "reply_truncated": true},
+      toolEvP("search_web", %*{"section": "all"})]
+    let clusters = consensusClusters(@[recOf("seeker", "", evs),
+      recOf("seeker", "", evs)])
+    assert clusters.len == 1
+    let (ok, manifest, problems) = consensusToManifest(clusters[0])
+    assert ok, problems.join(" | ")
+    assert manifest.jget("nodes")[1].jget("args")["section"].getStr() ==
+      "{{out1}}"
+
+  test "emission: an id extracted from a prior output refuses by name":
+    let evs = @[%*{"type": "llm"},
+      toolEvP("search_web", %*{"query": "dogs"}, "hit cats-42 from the index"),
+      %*{"type": "llm"},
+      toolEvP("gmail_read", %*{"id": "cats-42"})]
+    let clusters = consensusClusters(@[recOf("reader", "", evs),
+      recOf("reader", "", evs)])
+    assert clusters.len == 1
+    let (ok, _, problems) = consensusToManifest(clusters[0])
+    assert not ok
+    assert problems.join(" ").contains("extracted from step 2's output"),
+      problems.join(" | ")
 
 suite "skill distillation harvest + body sections (S11)":
 

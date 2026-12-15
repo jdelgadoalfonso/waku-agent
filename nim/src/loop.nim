@@ -160,7 +160,12 @@ proc addLlmCapture(ev: var JsonNode, promptMaterial: string,
   ev["prompt_len"] = %promptMaterial.len
   let text = textReply(response.jget("content"))
   if text.strip().len > 0:
-    ev["reply_excerpt"] = %boundedTraceExcerpt(text)
+    let excerpt = boundedTraceExcerpt(text)
+    ev["reply_excerpt"] = %excerpt
+    if excerpt.len < text.len:
+      # The excerpt was cut: a later reader matching against this
+      # text must know a miss may be truncation, not absence.
+      ev["reply_truncated"] = %true
   var calls: seq[string] = @[]
   let respContent = response.jget("content")
   if respContent.kind == JArray:

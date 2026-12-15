@@ -345,7 +345,18 @@ proc traceRecord*(event: JsonNode, turnId: string,
   result["v"] = %schemaVersion
   if turnId.len > 0:
     result["turn_id"] = %turnId
-  result["args"] = traceArgs(event.jget("args"))
+  let tracedArgs = traceArgs(event.jget("args"))
+  result["args"] = tracedArgs
+  if tracedArgs.kind == JString:
+    # The 500-char cap replaced the object with one trimmed string:
+    # flag it, so a reader can tell arguments lost to truncation
+    # from arguments that never existed (provenance reads this).
+    result["args_truncated"] = %true
+  else:
+    # The event's own fields were copied above: an incoming stale
+    # flag must not survive intact args.
+    if result.hasKey("args_truncated"):
+      result.delete("args_truncated")
   result["gen_ai.operation.name"] = %operationFor(
     result.jget("span").getStr())
   result["gen_ai.tool.type"] = %toolType(result.jget("source").getStr())

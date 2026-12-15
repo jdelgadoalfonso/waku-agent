@@ -24,9 +24,11 @@
 ## divergent branch behavior, left for later router induction —
 ## never silently claimed as covered.
 ##
-## Honest limits of the current trace shape: llm response text and
-## per-iteration prompts are not recorded, so replay-against-recorded
-## -answers is impossible today; graph node events (triage/gather)
+## Honest limits of the current trace shape: llm response text is
+## recorded only as a bounded excerpt (<=1000 runes, flagged
+## `reply_truncated` when cut) and per-iteration prompts are not
+## recorded, so replay-against-recorded-answers is impossible
+## today; graph node events (triage/gather)
 ## are ignored here — loop steps are the `llm`, `tool` and
 ## `delegation` events only. Consecutive llm iterations collapse to
 ## one descriptor: iteration *counts* vary with tool latency and
@@ -53,6 +55,26 @@ type
       ## cluster intersection (every execution, same value) keeps
       ## it; signatures never carry it.
 
+  ProvSrc* = enum
+    psMessage, psStepArg, psStepOutput, psStepLlmText, psTruncated
+      ## Where one tool arg's recorded value came from, by
+      ## whole-value or substring match against earlier sources
+      ## (provenance slice). psTruncated: no match, but an earlier
+      ## source was truncated (excerpt cut, args stringified), so
+      ## absence cannot be told from a true constant.
+
+  ProvArg* = object
+    key*: string
+    src*: ProvSrc
+    step*: int
+      ## Collapsed-step index of the source (-1 for psMessage:
+      ## the user message is not a step; -1 for psTruncated).
+    exact*: bool
+      ## True when the arg value equalled the whole source. A
+      ## substring hit proves derivation but no manifest node can
+      ## express the extraction, so emission refuses those (for
+      ## step outputs/llm text) instead of substituting the blob.
+
   StepDesc* = object
     kind*: StepKind
     name*: string
@@ -73,6 +95,11 @@ type
       ## Consensus folds them by intersection (same key, same
       ## candidate value in every execution); the signature still
       ## ignores them entirely.
+    provArgs*: seq[ProvArg]
+      ## Tool steps only: per-arg provenance classified at harvest
+      ## (value-free like litArgs: source kind + step index, never
+      ## the matched text). An arg with no entry matched no source
+      ## (constant candidate, or provenance lost to truncation).
 
   ExecutionRecord* = object
     skill*: string
@@ -91,6 +118,12 @@ type
     count*: int
       ## Successful executions sharing this exact signature. >= 2 is
       ## a consensus candidate; 1 is an anecdote.
+    argTaints*: seq[seq[string]]
+      ## Per step position: arg keys whose value matched a data
+      ## source (message, prior args/outputs, prior llm text) in at
+      ## least one clustered execution (provenance slice). Emission
+      ## never literalizes a tainted key, however unanimous the
+      ## constant looks — one execution drew it from user data.
 
 proc isClosedString(s: string): bool =
   ## S17 closed shape for strings: length 1..32 over [A-Za-z0-9_.-].
@@ -139,6 +172,29 @@ proc intersectLiterals(a, b: seq[LitArg]): seq[LitArg] =
           result.add(la)
         break
 
+proc intersectProvenance(a, b: seq[ProvArg]): seq[ProvArg] =
+  ## Provenance fold: entries every execution carries identically
+  ## (key, source, source step). Anything less is not a proven
+  ## source emission may template from.
+  for pa in a:
+    for pb in b:
+      if pb.key == pa.key and pb.src == pa.src and
+          pb.step == pa.step and pb.exact == pa.exact:
+        if pa notin result:
+          result.add(pa)
+        break
+
+proc provKeysOf(step: StepDesc): seq[string] =
+  for p in step.provArgs:
+    result.add(p.key)
+
+proc unionKeys(a, b: seq[string]): seq[string] =
+  result = a
+  for k in b:
+    if k notin result:
+      result.add(k)
+  result.sort()
+
 proc scalarCopy(v: JsonNode): JsonNode =
   ## A fresh scalar node for emission, so a manifest never aliases
   ## the cluster's captured JsonNode; type preserved exactly.
@@ -180,17 +236,137 @@ proc stepDescriptor*(e: JsonNode): tuple[ok: bool, step: StepDesc] =
   else:
     (false, StepDesc())
 
-proc executionSteps*(events: seq[JsonNode]): seq[StepDesc] =
+proc classifyProvenance(e: JsonNode, message: string,
+    priorArgs: seq[tuple[step: int, args: JsonNode]],
+    priorOutputs: seq[tuple[step: int, text: string]],
+    llmTexts: seq[string], sourcesIncomplete: bool): seq[ProvArg] =
+  ## Provenance of each arg of tool event `e`, matched against
+  ## sources strictly before it in two phases — whole-value
+  ## equality across ALL sources first (message, prior tool
+  ## args, prior tool outputs, prior llm excerpts, in that
+  ## priority), substring only afterwards — so weak substring
+  ## evidence can never shadow a proven exact copy. Guard
+  ## rails: substring matches need 4+ chars; prior-arg equality
+  ## counts only for distinctive strings (4+ chars), never for
+  ## repeated scalar defaults (5, true, 'all') that independent
+  ## calls share by convention. No match leaves no entry, unless
+  ## an earlier source was truncated (`sourcesIncomplete`): then
+  ## a constant-shaped candidate records psTruncated instead —
+  ## absence from a cut source is unknown, not constant.
+  let args = e.jget("args")
+  if args.kind != JObject:
+    return
+  for k, v in args.pairs:
+    var found: ProvArg
+    var hit = false
+    let s = if v.kind == JString: v.getStr() else: ""
+    # Phase 1: whole-value equality, source priority order.
+    if v.kind == JString and message.len > 0 and s == message:
+      found = ProvArg(key: k, src: psMessage, step: -1, exact: true)
+      hit = true
+    if not hit and v.kind == JString and s.len >= 4:
+      for (st, pa) in priorArgs:
+        for _, pv in pa.pairs:
+          if pv == v:
+            found = ProvArg(key: k, src: psStepArg, step: st,
+              exact: true)
+            hit = true
+            break
+        if hit:
+          break
+    if not hit and v.kind == JString:
+      for (st, text) in priorOutputs:
+        if text == s:
+          found = ProvArg(key: k, src: psStepOutput, step: st,
+            exact: true)
+          hit = true
+          break
+      if not hit:
+        for st, text in llmTexts:
+          if text.len > 0 and text == s:
+            found = ProvArg(key: k, src: psStepLlmText, step: st,
+              exact: true)
+            hit = true
+            break
+    # Phase 2: substring, same priority order.
+    if not hit and v.kind == JString and s.len >= 4:
+      if message.len > 0 and s in message:
+        found = ProvArg(key: k, src: psMessage, step: -1)
+        hit = true
+      if not hit:
+        for (st, pa) in priorArgs:
+          for _, pv in pa.pairs:
+            if pv.kind == JString and s in pv.getStr():
+              found = ProvArg(key: k, src: psStepArg, step: st)
+              hit = true
+              break
+          if hit:
+            break
+      if not hit:
+        for (st, text) in priorOutputs:
+          if s in text:
+            found = ProvArg(key: k, src: psStepOutput, step: st)
+            hit = true
+            break
+      if not hit:
+        for st, text in llmTexts:
+          if text.len > 0 and s in text:
+            found = ProvArg(key: k, src: psStepLlmText, step: st)
+            hit = true
+            break
+    if not hit and sourcesIncomplete and isConstantCandidate(v):
+      found = ProvArg(key: k, src: psTruncated, step: -1)
+      hit = true
+    if hit:
+      result.add(found)
+  result.sort(proc(a, b: ProvArg): int = cmp(a.key, b.key))
+
+proc executionSteps*(events: seq[JsonNode],
+                     message: string = ""): seq[StepDesc] =
   ## The normalized step sequence of one execution: step descriptors
-  ## in order, consecutive llm steps collapsed into one.
+  ## in order, consecutive llm steps collapsed into one. Tool steps
+  ## carry arg provenance classified against the sources before
+  ## them (message, prior tool args/outputs, prior llm excerpts
+  ## merged per collapsed llm step); `message` is the turn's user
+  ## message when the caller has it (harvest), else "".
+  var llmTexts: seq[string] = @[]
+    ## reply excerpts per collapsed step index, "" for non-llm steps
+  var priorArgs: seq[tuple[step: int, args: JsonNode]] = @[]
+  var priorOutputs: seq[tuple[step: int, text: string]] = @[]
+  var sourcesIncomplete = false
+    ## an earlier llm excerpt was cut or a prior tool's args were
+    ## stringified by the trace cap: later misses are unknown,
+    ## not constant (the flags are consumed here, at harvest)
   for e in events:
     let (ok, step) = stepDescriptor(e)
     if not ok:
       continue
+    if e.jget("reply_truncated").getBool(false):
+      sourcesIncomplete = true
     if step.kind == skLlm and result.len > 0 and
         result[^1].kind == skLlm:
+      let ex = e.jget("reply_excerpt").getStr("")
+      if ex.len > 0:
+        if llmTexts[^1].len > 0:
+          llmTexts[^1].add("\n")
+        llmTexts[^1].add(ex)
       continue
-    result.add(step)
+    var st = step
+    if st.kind == skTool:
+      st.provArgs = classifyProvenance(e, message, priorArgs,
+        priorOutputs, llmTexts, sourcesIncomplete)
+    result.add(st)
+    llmTexts.add(if st.kind == skLlm:
+      e.jget("reply_excerpt").getStr("") else: "")
+    if st.kind == skTool:
+      if e.jget("args_truncated").getBool(false):
+        sourcesIncomplete = true
+      let a = e.jget("args")
+      if a.kind == JObject:
+        priorArgs.add((result.len - 1, a))
+      let outText = e.jget("output").getStr("")
+      if outText.len > 0:
+        priorOutputs.add((result.len - 1, outText))
 
 proc signatureOf*(steps: seq[StepDesc]): string =
   ## The comparable form of a step sequence: `llm>tool:gmail_read>llm`.
@@ -220,21 +396,21 @@ proc isSuccessfulExecution*(events: seq[JsonNode], replied: bool): bool =
   true
 
 proc executionRecord*(skill: string, events: seq[JsonNode],
-                      replied: bool):
+                      replied: bool, message: string = ""):
     tuple[ok: bool, record: ExecutionRecord] =
   ## One attributed execution as steps + signature, when it passes
   ## the harvest filter. `ok=false` for executions that must not
   ## vote: unreplied, worker-errored, or with a failed tool step.
   if not isSuccessfulExecution(events, replied):
     return (false, ExecutionRecord())
-  let steps = executionSteps(events)
+  let steps = executionSteps(events, message)
   if steps.len == 0:
     # Answered without any loop step (a graph/quick path did the
     # work): there is no procedure here to learn, and an empty
     # signature would cluster unrelated step-free turns together.
     return (false, ExecutionRecord())
   (true, ExecutionRecord(skill: skill, steps: steps,
-    signature: signatureOf(steps)))
+    signature: signatureOf(steps), message: message))
 
 proc intersectKeys(a, b: seq[string]): seq[string] =
   ## Key names present in every clustered execution at this step
@@ -266,9 +442,18 @@ proc consensusClusters*(executions: seq[ExecutionRecord]):
           clusters[found].steps[j].argKeys, ex.steps[j].argKeys)
         clusters[found].steps[j].litArgs = intersectLiterals(
           clusters[found].steps[j].litArgs, ex.steps[j].litArgs)
+        if j < clusters[found].argTaints.len:
+          clusters[found].argTaints[j] = unionKeys(
+            clusters[found].argTaints[j], provKeysOf(ex.steps[j]))
+        clusters[found].steps[j].provArgs = intersectProvenance(
+          clusters[found].steps[j].provArgs, ex.steps[j].provArgs)
     else:
+      var taints: seq[seq[string]] = @[]
+      for s in ex.steps:
+        taints.add(provKeysOf(s))
       clusters.add(ConsensusCluster(skill: ex.skill,
-        signature: ex.signature, steps: ex.steps, count: 1))
+        signature: ex.signature, steps: ex.steps,
+        argTaints: taints, count: 1))
   result = @[]
   for c in clusters:
     if c.count >= 2:
@@ -315,6 +500,13 @@ proc consensusToManifest*(cluster: ConsensusCluster,
   ## long, spacey and nested values never literalize. Signatures
   ## still carry key names only; inKeys always declares the
   ## source key either way (post-V4, even for literal/no args).
+  ## Provenance: an arg whose folded provenance is unanimous
+  ## templates from its true source key instead of the whole
+  ## previous output; a prior-arg source refuses by name (no
+  ## manifest node carries an earlier tool's arguments); and a
+  ## constant literalizes only when no clustered execution drew
+  ## it from a data source (cluster taint) — coincidentally
+  ## repeated user data templates like everything unproven.
   ## A tool outside the S9 subset catalog, or any delegation step,
   ## refuses the whole translation with every blocking step named;
   ## steps are never silently dropped. `name`/`tasks` come from the
@@ -334,6 +526,21 @@ proc consensusToManifest*(cluster: ConsensusCluster,
         result.problems.add("step " & $(i + 1) & " calls tool '" &
           step.name & "': outside the worker subset catalog (" &
           skillToolNames.join(", ") & ")")
+      for k in step.argKeys:
+        for p in step.provArgs:
+          if p.key != k:
+            continue
+          if p.src == psStepArg:
+            result.problems.add("step " & $(i + 1) & " arg '" & k &
+              "': value came from step " & $(p.step + 1) &
+              "'s arguments, which no manifest node carries")
+          elif p.src in {psStepOutput, psStepLlmText} and
+              not p.exact:
+            result.problems.add("step " & $(i + 1) & " arg '" & k &
+              "': value was extracted from step " &
+              $(p.step + 1) & "'s " &
+              (if p.src == psStepOutput: "output" else: "llm text") &
+              ", which no manifest node can express")
     of skDelegate:
       result.problems.add("step " & $(i + 1) & " delegates to '" &
         step.name & "': delegation steps have no manifest kind")
@@ -372,16 +579,37 @@ proc consensusToManifest*(cluster: ConsensusCluster,
       # outKey unread, and the S3 dead-outKey rule then refuses
       # the whole manifest at the S11 gate (stage-B shape).
       let sourceKey = if prevOut.len > 0: prevOut else: "message"
-      for k in step.argKeys:
-        var literal = false
-        for la in step.litArgs:
-          if la.key == k:
-            args[k] = scalarCopy(la.value)
-            literal = true
-            break
-        if not literal:
-          args[k] = %("{{" & sourceKey & "}}")
       var inKeys = @[sourceKey]
+      for k in step.argKeys:
+        var prov: ProvArg
+        var hasProv = false
+        for p in step.provArgs:
+          if p.key == k:
+            prov = p
+            hasProv = true
+            break
+        var literal = false
+        if not hasProv and not (i < cluster.argTaints.len and
+            k in cluster.argTaints[i]):
+          for la in step.litArgs:
+            if la.key == k:
+              args[k] = scalarCopy(la.value)
+              literal = true
+              break
+        if not literal:
+          var srcKey = sourceKey
+          if hasProv:
+            case prov.src
+            of psMessage:
+              srcKey = "message"
+            of psStepOutput, psStepLlmText:
+              srcKey = "out" & $(prov.step + 1)
+            of psStepArg, psTruncated:
+              discard  # prior-arg refused in pre-pass; truncated
+              # keeps the legacy source key (unknown, never proven)
+          args[k] = %("{{" & srcKey & "}}")
+          if srcKey notin inKeys:
+            inKeys.add(srcKey)
       nodes.add(%*{"name": "tool_" & step.name & "_" & $(i + 1),
         "kind": "tool", "tool": step.name, "args": args,
         "inKeys": inKeys, "outKey": outKey, "needs": ["tool"]})
@@ -546,9 +774,11 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
       var support = 0
       var argKeys: seq[seq[string]] = @[]
       var litArgs: seq[seq[LitArg]] = @[]
+      var argTaints: seq[seq[string]] = @[]
       for pos in 0 ..< cand.len:
         argKeys.add(@[])
         litArgs.add(@[])
+        argTaints.add(@[])
       var first = true
       for ex in group:
         let emb = embeddingPositions(cand, ex.steps)
@@ -559,6 +789,7 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
           for pos in 0 ..< cand.len:
             argKeys[pos] = ex.steps[emb[pos]].argKeys
             litArgs[pos] = ex.steps[emb[pos]].litArgs
+            argTaints[pos] = provKeysOf(ex.steps[emb[pos]])
           first = false
         else:
           for pos in 0 ..< cand.len:
@@ -566,14 +797,21 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
               ex.steps[emb[pos]].argKeys)
             litArgs[pos] = intersectLiterals(litArgs[pos],
               ex.steps[emb[pos]].litArgs)
+            argTaints[pos] = unionKeys(argTaints[pos],
+              provKeysOf(ex.steps[emb[pos]]))
       if support < 2:
         continue
       var steps = cand
       for pos in 0 ..< cand.len:
         steps[pos].argKeys = argKeys[pos]
         steps[pos].litArgs = litArgs[pos]
+        # No step remap in this slice: source-step indices are in
+        # each source execution's coordinates, so aligned clusters
+        # carry taint (for the literal veto) but no templating
+        # provenance — emission falls back to legacy templating.
+        steps[pos].provArgs = @[]
       result.add(ConsensusCluster(skill: skills[gi], signature: sig,
-        steps: steps, count: support))
+        steps: steps, argTaints: argTaints, count: support))
   for i in 1 ..< result.len:
     let key = result[i]
     var j = i - 1
@@ -797,7 +1035,7 @@ proc distilledManifestFor*(events: seq[JsonNode], stampName,
         if attributed and reply.kind == JString and
             reply.getStr().strip().len > 0:
           let (okRec, rec0) = executionRecord(manifestName, current,
-            replied = true)
+            replied = true, message = currentMessage)
           if okRec:
             var rec = rec0
             rec.message = currentMessage

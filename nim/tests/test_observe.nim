@@ -167,6 +167,22 @@ suite "traceRecord own fields win":
     assert rec["ok"].getBool() == false
     assert rec["tool"].getStr() == "echo"
 
+  test "args stringified by the cap are flagged truncated, short ones are not":
+    let big = traceRecord(%*{"tool": "echo", "output": "ok",
+      "args": %*{"query": "y".repeat(600)}}, "t_1")
+    assert big["args"].kind == JString
+    assert big["args_truncated"].getBool() == true
+    let short = traceRecord(%*{"tool": "echo", "output": "ok",
+      "args": %*{"x": 1}}, "t_1")
+    assert short["args"].kind == JObject
+    assert not short.hasKey("args_truncated")
+    # A stale incoming flag on an intact event does not survive:
+    # the event's own fields copy through, this one must not lie.
+    let stale = traceRecord(%*{"tool": "echo", "output": "ok",
+      "args": %*{"x": 1}, "args_truncated": true}, "t_1")
+    assert stale["args"].kind == JObject
+    assert not stale.hasKey("args_truncated")
+
 suite "mcp server names":
   test "missing or broken mcp.json reads as no servers":
     assert mcpServerNames("/nonexistent-dir-xyz") == @[]

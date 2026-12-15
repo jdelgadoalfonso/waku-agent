@@ -108,6 +108,7 @@ suite "phase 3d run_loop":
     assert llmEvents[0]["tool_calls"][0].getStr() == "echo"
     assert not llmEvents[0].hasKey("reply_excerpt")
     assert llmEvents[1]["reply_excerpt"].getStr() == "done"
+    assert not llmEvents[1].hasKey("reply_truncated")
     assert not llmEvents[1].hasKey("tool_calls")
 
   test "reply excerpts are bounded at 1000 runes":
@@ -122,6 +123,7 @@ suite "phase 3d run_loop":
       proc(kind: string, ev: JsonNode) =
         if kind == "llm": llmEvents.add(ev))
     assert llmEvents[0]["reply_excerpt"].getStr().len == 1000
+    assert llmEvents[0]["reply_truncated"].getBool() == true
 
   test "prompt hash is deterministic for identical material":
     proc hashFor(system: string): string =
