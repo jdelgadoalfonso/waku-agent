@@ -434,13 +434,17 @@ type
     ## stream), and which the bounded poll below needs in the open.
     fd: cint
     buffer: string
+    scanned: int
+      ## `buffer[0 ..< scanned]` is known to hold no newline: the
+      ## find resumes here instead of rescanning on every chunk
+      ## (O(n^2) against a flooding child otherwise).
     eof: bool
 
 proc newStdioLineReader*(fd: cint): StdioLineReader =
   ## A bounded reader on `fd`, set non-blocking: every wait goes
   ## through `select` in `readLineBounded`, never a blocking read.
   setNonBlockingFd(fd)
-  StdioLineReader(fd: fd, buffer: "", eof: false)
+  StdioLineReader(fd: fd, buffer: "", scanned: 0, eof: false)
 
 proc readLineBounded*(r: StdioLineReader, timeoutMs: int): string =
   ## The next reply line (newline stripped, a trailing CR stripped
@@ -452,10 +456,11 @@ proc readLineBounded*(r: StdioLineReader, timeoutMs: int): string =
   ## server that answers and immediately exits still parses.
   let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
   while true:
-    let nl = r.buffer.find('\n')
+    let nl = r.buffer.find('\n', r.scanned)
     if nl >= 0:
       result = r.buffer[0 ..< nl]
       r.buffer.delete(0 .. nl)
+      r.scanned = 0
       if result.endsWith('\r'):
         result = result[0 ..< result.len - 1]
       return
@@ -463,6 +468,7 @@ proc readLineBounded*(r: StdioLineReader, timeoutMs: int): string =
       if r.buffer.len > 0:
         result = r.buffer
         r.buffer = ""
+        r.scanned = 0
         return
       raise newException(IOError,
         "MCP stdio server closed the pipe before replying")
@@ -470,6 +476,7 @@ proc readLineBounded*(r: StdioLineReader, timeoutMs: int): string =
       raise newException(IOError,
         "MCP stdio reply exceeds the " & $stdioReplyCapBytes &
         " byte cap")
+    r.scanned = r.buffer.len
     let remainingMs = (deadline - getMonoTime()).inMilliseconds.int
     if remainingMs <= 0:
       raise newException(IOError,
@@ -491,6 +498,22 @@ proc readLineBounded*(r: StdioLineReader, timeoutMs: int): string =
         r.eof = true
       else:
         sleep(5)
+
+proc reapBounded(child: Process, graceMs: int): bool =
+  ## Poll for the exit status up to `graceMs`; true once the child
+  ## is reaped (or its status can no longer be asked for). The
+  ## bounded reap `procrun` already uses — a killed child left
+  ## unreaped is a zombie for as long as its `Process` is retained.
+  let stopAt = getMonoTime() + initDuration(milliseconds = graceMs)
+  while true:
+    try:
+      if child.peekExitCode() != -1:
+        return true
+    except OSError:
+      return true
+    if getMonoTime() >= stopAt:
+      return false
+    sleep(10)
 
 proc spawnStdioExchange(command: string, args: seq[string],
                         fullEnv: Table[string, string],
@@ -522,21 +545,14 @@ proc spawnStdioExchange(command: string, args: seq[string],
         child.terminate()
       except OSError:
         discard
-      let stopAt = getMonoTime() + initDuration(milliseconds = 500)
-      var exited = false
-      while getMonoTime() < stopAt:
-        try:
-          exited = child.peekExitCode() != -1
-        except OSError:
-          exited = true
-        if exited:
-          break
-        sleep(10)
-      if not exited:
+      if not reapBounded(child, 500):
         try:
           child.kill()
         except OSError:
           discard
+        # SIGKILL cannot be ignored, but the status still has to be
+        # collected: reap again so no zombie outlives the exchange.
+        discard reapBounded(child, 500)
       raise
 
 proc startStdioExchange*(command: string, args: seq[string],

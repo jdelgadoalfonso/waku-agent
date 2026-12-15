@@ -1285,6 +1285,32 @@ suite "phase 6c stdio reply deadline (live adapter)":
       deadMsg = exc.msg
     assert "is dead" in deadMsg
 
+  test "a line arriving in pieces is assembled across reads":
+    let (rfd, wfd) = pipePair()
+    let reader = newStdioLineReader(rfd)
+    writeAll(wfd, "ab")
+    writeAll(wfd, "cd")
+    writeAll(wfd, "\n")
+    assert reader.readLineBounded(1000) == "abcd"
+    discard posix.close(wfd)
+    discard posix.close(rfd)
+
+  test "a server ignoring SIGTERM is SIGKILLed and reaped, bounded":
+    # `trap "" TERM` is SIG_IGN, which survives the exec into sleep:
+    # terminate cannot end this child, only kill + reap can, and the
+    # whole expiry path must stay bounded either way.
+    let exchange = startStdioExchange("sh",
+      @["-c", "trap '' TERM; exec sleep 30"],
+      initTable[string, string](), replyTimeoutMs = 150)
+    let started = getMonoTime()
+    var msg = ""
+    try:
+      discard exchange("""{"jsonrpc":"2.0","id":1,"method":"initialize"}""")
+    except IOError as exc:
+      msg = exc.msg
+    assert "timed out" in msg
+    assert (getMonoTime() - started).inMilliseconds < 3000
+
   test "a live echoing server still answers and notifications stay unread":
     let exchange = startStdioExchange("cat", @[],
       initTable[string, string](), replyTimeoutMs = 3000)
