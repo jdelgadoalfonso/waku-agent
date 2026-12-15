@@ -176,12 +176,17 @@ proc routeEnvelope(label: string): string =
 
 proc genCondition(r: SkillRoute): string =
   ## The Nim boolean expression for one validated `when` condition.
+  ## `contains` matches case-insensitively (both sides lowered):
+  ## induction emits lowercase tokens while runtime messages keep
+  ## their case, so "CATS" must still hit token "cats". The other
+  ## ops stay exact.
   let val = "state{" & escapeNimString(r.condKey) & "}.getStr(\"\")"
   case r.condOp
   of "len_gt": val & ".len > " & $r.condInt
   of "len_lt": val & ".len < " & $r.condInt
   of "eq": val & " == " & escapeNimString(r.condStr)
-  of "contains": val & ".contains(" & escapeNimString(r.condStr) & ")"
+  of "contains": val & ".toLowerAscii.contains(" &
+    escapeNimString(r.condStr) & ".toLowerAscii)"
   else: "false"  # unreachable: the validator gates the op catalog
 
 proc genRouterNode(n: SkillNode): string =
@@ -240,7 +245,7 @@ proc genRouterNode(n: SkillNode): string =
     escapeNimString(n.name & " fallback returned unknown route label '") &
     " & label & \"'\")\n")
 
-const skillTemplateVersion* = 4
+const skillTemplateVersion* = 5
   ## Bump whenever the generated Nim template changes. The value lives
   ## beside the template it versions and is folded into the compile
   ## cache key (`skillCacheHash` in skillcache.nim), so a template

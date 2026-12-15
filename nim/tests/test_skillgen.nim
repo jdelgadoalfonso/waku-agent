@@ -131,7 +131,7 @@ suite "skill Nim generator":
     assert source.contains(".len > 120")
     assert source.contains(".len < 10")
     assert source.contains("== \"yes\"")
-    assert source.contains(".contains(\"error\")")
+    assert source.contains(".toLowerAscii.contains(\"error\".toLowerAscii)")
 
   test "generates LLM fallback that validates the label":
     let graph = validateSkillGraph(%*{

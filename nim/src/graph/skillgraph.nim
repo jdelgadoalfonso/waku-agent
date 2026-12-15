@@ -186,7 +186,10 @@ proc taskTags(manifest: JsonNode): seq[string] =
 proc parseWhen(item: JsonNode, nodeName, label: string): SkillRoute =
   ## Validate the optional `when` condition of one route: an object
   ## {key, op, value} with op in the closed catalog and the value type
-  ## the op demands. Absent `when` leaves hasWhen false.
+  ## the op demands. Absent `when` leaves hasWhen false. `contains`
+  ## matches case-insensitively at generation (both sides lowered),
+  ## so induced lowercase tokens hit any-case messages; eq/len stay
+  ## exact.
   let w = item.jget("when")
   if w.kind == JNull:
     return
