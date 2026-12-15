@@ -18,8 +18,10 @@
 ## `CallbackWaitFn` / `RandIntFn` for the interactive OAuth half,
 ## `SleepFn` for the connection deadline) with `env` as a `Table` and
 ## `home` as a plain path. The live adapters (`startStdioExchange`,
-## `liveHttpPost`) are never called in tests, which replay recorded
-## responses instead: zero real subprocesses, zero sockets, zero browser.
+## `liveHttpPost`) replay recorded responses in tests instead: zero
+## sockets, zero browser — with one exception, the stdio reply
+## deadline suite spawns `sleep`/`cat` through the live stdio adapter,
+## because a bound on the transport itself cannot be faked.
 ## No new dependencies: stdlib only (AGENTS.md rule 3).
 ##
 ## The bridge is synchronous by design, and that is its whole
@@ -30,7 +32,10 @@
 ## so the caller can block on `fut.result(deadline)`; this port waits
 ## for itself instead — `connectionDeadline` is waited out, not
 ## computed and dropped — and a blocking transport keeps its own
-## timeout (`liveHttpPost` still has its 30 s). Multiplexing servers
+## timeout (`liveHttpPost` 30 s; the stdio transport bounds each reply
+## wait by `stdioReplyTimeoutMs`, 30 s by default, and kills the child
+## on expiry so a late reply can never be read as the next request's).
+## Multiplexing servers
 ## over one connection stays unbuilt by decision, the way the JSON-RPC
 ## ids 1/2/3 are: a `mcp.json` does not need it, and a follow-up is
 ## not a silent change (the 6a decision).
@@ -42,8 +47,10 @@ import std/browsers
 import std/httpclient
 import std/httpcore
 import std/json
+import std/monotimes
 import std/os
 import std/osproc
+import std/posix
 import std/streams
 import std/strtabs
 import std/strutils
@@ -397,41 +404,170 @@ proc mcpScrubbedEnv*(specEnv: Table[string, string]):
   for k, v in specEnv:
     result[k] = v
 
+const stdioReplyTimeoutMs* = 30_000
+  ## How long one stdio reply may take before the exchange gives up
+  ## on the server. Mirrors the HTTP transport's bound (`liveHttpPost`
+  ## posts with a 30 s timeout, and Python's `MCPBridge` connects with
+  ## `timeout=30.0`); Python's separate 120 s call timeout
+  ## (`WAKU_MCP_CALL_TIMEOUT`, for the long paid extraction) has no
+  ## counterpart here yet — HTTP calls already share the 30 s bound,
+  ## so stdio does too rather than inventing a second number. The
+  ## bound is per reply wait, never on the connection's lifetime: an
+  ## idle-but-alive server between requests costs nothing.
+
+const stdioReplyCapBytes* = 16 * 1024 * 1024
+  ## Longest reply line retained while waiting for its newline. The
+  ## unbounded `readLine` this replaces would grow without limit
+  ## against a flooding child; past the cap the exchange kills the
+  ## child and raises, exactly like a timeout.
+
+proc setNonBlockingFd(fd: cint) =
+  let flags = posix.fcntl(fd, F_GETFL)
+  if flags >= 0:
+    discard posix.fcntl(fd, F_SETFL, flags or O_NONBLOCK)
+
+type
+  StdioLineReader* = ref object
+    ## Buffered line reader over a stdio server's output pipe: bytes
+    ## past the first newline stay buffered for the next call, which
+    ## the stream `readLine` this replaces also did (inside the
+    ## stream), and which the bounded poll below needs in the open.
+    fd: cint
+    buffer: string
+    eof: bool
+
+proc newStdioLineReader*(fd: cint): StdioLineReader =
+  ## A bounded reader on `fd`, set non-blocking: every wait goes
+  ## through `select` in `readLineBounded`, never a blocking read.
+  setNonBlockingFd(fd)
+  StdioLineReader(fd: fd, buffer: "", eof: false)
+
+proc readLineBounded*(r: StdioLineReader, timeoutMs: int): string =
+  ## The next reply line (newline stripped, a trailing CR stripped
+  ## with it) waiting at most `timeoutMs`. Raises `IOError` when the
+  ## wait expires ("timed out"), when the line crosses
+  ## `stdioReplyCapBytes` with no newline ("exceeds"), and when the
+  ## pipe is at EOF with nothing buffered ("closed the pipe"). A
+  ## partial line at EOF is returned as-is, like `readLine` did, so a
+  ## server that answers and immediately exits still parses.
+  let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+  while true:
+    let nl = r.buffer.find('\n')
+    if nl >= 0:
+      result = r.buffer[0 ..< nl]
+      r.buffer.delete(0 .. nl)
+      if result.endsWith('\r'):
+        result = result[0 ..< result.len - 1]
+      return
+    if r.eof:
+      if r.buffer.len > 0:
+        result = r.buffer
+        r.buffer = ""
+        return
+      raise newException(IOError,
+        "MCP stdio server closed the pipe before replying")
+    if r.buffer.len > stdioReplyCapBytes:
+      raise newException(IOError,
+        "MCP stdio reply exceeds the " & $stdioReplyCapBytes &
+        " byte cap")
+    let remainingMs = (deadline - getMonoTime()).inMilliseconds.int
+    if remainingMs <= 0:
+      raise newException(IOError,
+        "MCP stdio server timed out after " & $timeoutMs &
+        "ms waiting for a reply")
+    var readSet: TFdSet
+    FD_ZERO(readSet)
+    FD_SET(r.fd, readSet)
+    let waitMs = min(remainingMs, 100)
+    var tv = Timeval(tv_sec: posix.Time(waitMs div 1000),
+      tv_usec: Suseconds((waitMs mod 1000) * 1000))
+    let ready = select(cint(r.fd + 1), addr readSet, nil, nil, addr tv)
+    if ready > 0 and FD_ISSET(r.fd, readSet) != 0:
+      var chunk = newString(8192)
+      let got = posix.read(r.fd, addr chunk[0], chunk.len)
+      if got > 0:
+        r.buffer.add(chunk[0 ..< got])
+      elif got == 0:
+        r.eof = true
+      else:
+        sleep(5)
+
 proc spawnStdioExchange(command: string, args: seq[string],
-                        fullEnv: Table[string, string]): ExchangeFn =
+                        fullEnv: Table[string, string],
+                        replyTimeoutMs: int): ExchangeFn =
   var stab = newStringTable()
   for k, v in fullEnv:
     stab[k] = v
   let child = startProcess(command, args = args, env = stab,
     options = {poUsePath, poStdErrToStdOut})
+  let reader = newStdioLineReader(cint(child.outputHandle()))
+  var dead = false
   result = proc(requestLine: string): string {.closure.} =
+    if dead:
+      raise newException(IOError, "MCP stdio server '" & command &
+        "' is dead: an earlier exchange failed or timed out")
     child.inputStream.writeLine(requestLine.strip())
     child.inputStream.flush()
     if not expectsReply(requestLine):
       return ""
-    return child.outputStream.readLine() & "\n"
+    try:
+      return reader.readLineBounded(replyTimeoutMs) & "\n"
+    except IOError:
+      # A timed-out (or flooded, or pipe-closed) exchange leaves the
+      # line protocol desynchronised: the late reply would be read as
+      # the NEXT request's answer. Kill the child and latch dead, so
+      # this server fails as a disconnect, never as a wrong answer.
+      dead = true
+      try:
+        child.terminate()
+      except OSError:
+        discard
+      let stopAt = getMonoTime() + initDuration(milliseconds = 500)
+      var exited = false
+      while getMonoTime() < stopAt:
+        try:
+          exited = child.peekExitCode() != -1
+        except OSError:
+          exited = true
+        if exited:
+          break
+        sleep(10)
+      if not exited:
+        try:
+          child.kill()
+        except OSError:
+          discard
+      raise
 
 proc startStdioExchange*(command: string, args: seq[string],
-                         env: Table[string, string]): ExchangeFn =
+                         env: Table[string, string],
+                         replyTimeoutMs: int =
+                           stdioReplyTimeoutMs): ExchangeFn =
   ## Live stdio transport: launch the server and trade newline-delimited
-  ## JSON-RPC lines with it. Real subprocess — never called in tests
-  ## (they inject `ExchangeFn` fakes with recorded responses). The
-  ## child inherits the full parent env overlaid with `env` — the
-  ## loop's own long-lived servers, connected by the user.
+  ## JSON-RPC lines with it. Real subprocess — tests inject `ExchangeFn`
+  ## fakes with recorded responses everywhere except the reply-deadline
+  ## suite, which spawns `sleep`/`cat` on purpose. The child inherits
+  ## the full parent env overlaid with `env` — the loop's own
+  ## long-lived servers, connected by the user. Each reply wait is
+  ## bounded by `replyTimeoutMs` (default `stdioReplyTimeoutMs`); on
+  ## expiry the child is killed and the exchange raises `IOError`,
+  ## and stays dead for every later call.
   var merged = initTable[string, string]()
   for k, v in envPairs():
     merged[k] = v
   for k, v in env:
     merged[k] = v
-  spawnStdioExchange(command, args, merged)
+  spawnStdioExchange(command, args, merged, replyTimeoutMs)
 
 proc startStdioExchangeScrubbed*(command: string, args: seq[string],
-                                env: Table[string, string]): ExchangeFn =
+                                env: Table[string, string],
+                                replyTimeoutMs: int =
+                                  stdioReplyTimeoutMs): ExchangeFn =
   ## S19: like `startStdioExchange` but the child sees exactly
   ## `env` — the caller passes `mcpScrubbedEnv(spec.env)`. Used by
   ## the filtered worker spawn so a compiled skill's memory search
   ## never runs beside the parent's secrets.
-  spawnStdioExchange(command, args, env)
+  spawnStdioExchange(command, args, env, replyTimeoutMs)
 
 ## Phase 6b — streamable HTTP + bridge + `waku mcp` CLI helpers.
 ##

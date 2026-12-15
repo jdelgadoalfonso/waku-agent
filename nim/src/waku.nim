@@ -961,6 +961,7 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
       bf.toolEvents = %toolEvents
     raise bf
   var reply: string
+  var retryErr: ref CatchableError = nil
   try:
     reply = w.respond(briefPrompt, collect, source = "brief").reply
   except CatchableError as exc:
@@ -970,13 +971,19 @@ proc briefWorkerState*(w: var Waku, model, memoryText: string,
     # work — one transient upstream error must not kill the worker.
     # Sleep a second and respond once more; a second failure takes
     # this same path with whatever the second attempt accumulated.
+    # The second failure is captured, not re-raised in place: raising
+    # it inside this handler self-loops its `.up` chain in the RTL
+    # (respond bare-raises the provider error, this raise pushes it
+    # again), and unwinding then spins forever looking for `exc`.
     sleep(1000)
     try:
       reply = w.respond(briefPrompt, collect, source = "brief").reply
     except CatchableError as exc2:
       if sawLlm or toolEvents.len > 0:
         failBrief(exc2)
-      raise exc2
+      retryErr = exc2
+  if retryErr != nil:
+    raise retryErr
   result = %*{"reply": reply, "draft_path": ""}
   if sawLlm:
     result["usage"] = %*{"kind": "brief", "model": w.settings.model,

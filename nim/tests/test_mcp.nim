@@ -2,15 +2,21 @@
 ##
 ## Every process interaction travels through the injected `ExchangeFn`
 ## (one JSON-RPC request line -> one response line, recorded responses
-## in these tests). No real subprocess is ever spawned and no socket is
-## ever opened; the live `osproc` adapter in `src/mcp.nim` is never
-## called here. HTTP+OAuth+CLI arrive in 6b/6c.
+## in these tests). No socket is ever opened; the one exception is the
+## stdio reply-deadline suite at the end, which spawns a silent `sleep`
+## and an echoing `cat` through the live adapter to pin its bound (a
+## deadline on the transport itself cannot be faked through
+## `ExchangeFn` — the fake is the transport). HTTP+OAuth+CLI arrive in
+## 6b/6c.
 
 import std/base64
 import std/json
+import std/monotimes
 import std/os
+import std/posix
 import std/strutils
 import std/tables
+import std/times
 import std/unittest
 
 import ../src/mcp
@@ -1210,3 +1216,78 @@ suite "phase 6c constants":
     assert redirectUri() == "http://127.0.0.1:41765/callback"
     assert callbackPollAttempts() == 600
     assert signInTimeout == 300.0
+
+suite "phase 6c stdio reply deadline (live adapter)":
+  ## The live stdio transport used to `readLine` with no bound: a
+  ## server that never replies (or replies slower than forever) hung
+  ## the caller — connect, and every later tool call, with it. These
+  ## pin the bounded reader under `spawnStdioExchange`: silent pipe,
+  ## buffered lines, EOF shapes, a silent live child, and the benign
+  ## echo path the bound must not disturb.
+  proc pipePair(): tuple[readFd, writeFd: cint] =
+    var fds: array[2, cint]
+    doAssert posix.pipe(fds) == 0
+    (fds[0], fds[1])
+
+  proc writeAll(fd: cint, text: string) =
+    var buf = text
+    discard posix.write(fd, addr buf[0], buf.len)
+
+  test "the default reply bound mirrors the HTTP transport's 30 s":
+    assert stdioReplyTimeoutMs == 30_000
+
+  test "a silent pipe times out instead of blocking forever":
+    let (rfd, wfd) = pipePair()
+    let reader = newStdioLineReader(rfd)
+    let started = getMonoTime()
+    var msg = ""
+    try:
+      discard reader.readLineBounded(120)
+    except IOError as exc:
+      msg = exc.msg
+    assert "timed out" in msg
+    assert (getMonoTime() - started).inMilliseconds < 3000
+    discard posix.close(wfd)
+    discard posix.close(rfd)
+
+  test "lines buffer across calls and a partial line survives EOF":
+    let (rfd, wfd) = pipePair()
+    let reader = newStdioLineReader(rfd)
+    writeAll(wfd, "one\ntwo\n")
+    assert reader.readLineBounded(1000) == "one"
+    assert reader.readLineBounded(1000) == "two"
+    writeAll(wfd, "tail")
+    discard posix.close(wfd)
+    assert reader.readLineBounded(1000) == "tail"
+    var msg = ""
+    try:
+      discard reader.readLineBounded(1000)
+    except IOError as exc:
+      msg = exc.msg
+    assert "closed the pipe" in msg
+    discard posix.close(rfd)
+
+  test "a silent live server is timed out, killed, and stays dead":
+    let exchange = startStdioExchange("sleep", @["30"],
+      initTable[string, string](), replyTimeoutMs = 150)
+    let started = getMonoTime()
+    var msg = ""
+    try:
+      discard exchange("""{"jsonrpc":"2.0","id":1,"method":"initialize"}""")
+    except IOError as exc:
+      msg = exc.msg
+    assert "timed out" in msg
+    assert (getMonoTime() - started).inMilliseconds < 3000
+    var deadMsg = ""
+    try:
+      discard exchange("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")
+    except IOError as exc:
+      deadMsg = exc.msg
+    assert "is dead" in deadMsg
+
+  test "a live echoing server still answers and notifications stay unread":
+    let exchange = startStdioExchange("cat", @[],
+      initTable[string, string](), replyTimeoutMs = 3000)
+    let req = """{"jsonrpc":"2.0","id":1,"method":"initialize"}"""
+    assert exchange(req) == req & "\n"
+    assert exchange("""{"jsonrpc":"2.0","method":"notifications/initialized"}""") == ""
