@@ -21,7 +21,8 @@
 ## When no exact-signature cluster translates, S12 subsequence
 ## alignment offers shared candidates (a step sequence at least 2
 ## executions carry with no tool/delegation omitted between its
-## steps); steps outside the candidate are
+## steps and none after the last bound step; trailing llm steps,
+## the reply, are tolerated); steps outside the candidate are
 ## divergent branch behavior, left for later router induction —
 ## never silently claimed as covered.
 ##
@@ -744,18 +745,17 @@ proc translateProvArgs(provArgs: seq[ProvArg],
     emb: seq[int]): seq[ProvArg] =
   ## Candidate-coordinate provenance for one aligned supporter.
   ## Message and truncated provenance are step-independent and keep
-  ## their entry; prior-arg provenance drops to legacy templating (the
-  ## taint union in `argTaints` still preserves the literal veto).
-  ## Step output/llm-text provenance survives only when its donor step
-  ## is itself a bound candidate step, remapped to that candidate
-  ## position; an unbound donor also drops to legacy templating.
+  ## their entry. Prior-arg, step-output and llm-text provenance
+  ## survives only when its donor step is itself a bound candidate
+  ## step, remapped to that candidate position; an unbound donor
+  ## drops to legacy templating (the taint union in `argTaints` still
+  ## preserves the literal veto). Prior-arg survivors are refused at
+  ## emission by `consensusToManifest`, exactly as on the exact path.
   for pa in provArgs:
     case pa.src
     of psMessage, psTruncated:
       result.add(pa)
-    of psStepArg:
-      discard
-    of psStepOutput, psStepLlmText:
+    of psStepArg, psStepOutput, psStepLlmText:
       for k, e in emb:
         if e == pa.step:
           result.add(ProvArg(key: pa.key, src: pa.src, step: k,
@@ -850,6 +850,13 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
   ## a tool/delegation between the bound prefix and that final llm
   ## is an interior omission), while candidates ending in a
   ## tool/delegation step greedily bind earliest.
+  ## Support also requires the embedding to reach the execution
+  ## end modulo llm steps: any tool/delegation step after the last
+  ## bound embedding position (`emb[^1]`) disqualifies. Llm steps
+  ## after it (the reply) are tolerated. For llm-ending candidates
+  ## suffix binding already binds the last llm, so only tools after
+  ## that last llm trigger; for tool/delegation-ending candidates
+  ## any later tool round triggers.
   ## Support also requires the bound embedding to be
   ## unambiguous at every tool/delegation step: when another
   ## occurrence of the same tool could take that step (the
@@ -868,8 +875,9 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
   ## translation into candidate coordinates: unanimous message
   ## provenance and unanimous donor-step provenance whose donor is
   ## itself a bound candidate step survive (the donor remapped to
-  ## its candidate position); unbound-donor and prior-arg sources
-  ## drop to legacy templating while their taint stays. Work is
+  ## its candidate position; prior-arg donors too, so emission
+  ## refuses them by name); unbound-donor sources drop to legacy
+  ## templating while their taint stays. Work is
   ## bounded: only the newest 48
   ## executions of a skill take part. Bare all-llm candidates need
   ## length >= 3: `llm>llm` is a subsequence of nearly every
@@ -958,6 +966,13 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
           if interiorOmission:
             break
         if interiorOmission:
+          continue
+        var trailingTool = false
+        for k in emb[^1] + 1 ..< ex.steps.len:
+          if ex.steps[k].kind in {skTool, skDelegate}:
+            trailingTool = true
+            break
+        if trailingTool:
           continue
         if hasAmbiguousBinding(cand, ex.steps, emb):
           continue

@@ -1,0 +1,28 @@
+# skilldistill-trailing-parity
+
+Alignment trailing coverage + psStepArg parity (S12 residuals): support requires the embedding to reach the execution end modulo llm steps, and unanimous prior-arg provenance refuses in aligned emission exactly as on the exact path.
+Branch: `main` (own repo). Runner: `make nim-build` + `make nim-test`; OCR review of the diff before commit (user pattern 2026-12-16).
+
+## Specs
+
+S1 — User verbatim (2026-12-16): "atacale a las residuales de alineación"; scope selected: "Descalificar si hay tools tras el final (recomendado)" — "Apoyo nulo si queda una tool/delegación tras el último step bindeado; un llm tras él (la respuesta) se tolera. El embedding debe llegar al final salvando llms." and "Paridad exacta (recomendado)" — "Remapear el donante si va bindeado, plegar unánime y rechazar en emisión por nombre como en exactos; donante no bindeado cae a legacy." Preceding: suffix binding `b742496` named trailing coverage OUT; provenance remap `c529ab7` chose drop-to-legacy for psStepArg in aligned clusters with parity explicitly OUT. Check: this document, its Engram mirror, and the todo exist before the first write.
+
+S2 — Trailing coverage: in `alignedClusters` support counting (`nim/src/graph/skilldistill.nim`), skip an execution's support when any tool/delegation step sits after the last bound embedding position (`emb[^1]`). Llm steps after it are tolerated (the reply). This applies to every candidate: for llm-ending candidates suffix binding already binds the last llm, so only tools after that last llm remain to disqualify; for tool/delegation-ending candidates any later tool round disqualifies. Check: an execution continuing with a tool after the embedded candidate no longer supports; an execution ending with only an llm after the last bound tool still supports; interior A1, ambiguity, majority, and suffix pins keep their outcomes (fixtures rebuilt where trailing shapes change, assertions preserved in meaning).
+Explicitly OUT: prefix coverage before the first bound step, steps between bounds (A1's domain, unchanged), coverage claims beyond support counting.
+
+S3 — psStepArg parity: in `translateProvArgs`, stop discarding `psStepArg` provenance outright: keep it (remapped to the donor's candidate position) when its donor step is a bound candidate step, drop it to legacy when the donor is unbound — exactly the psStepOutput/psStepLlmText rule. The existing unanimous fold then carries psStepArg entries into `steps[pos].provArgs`, and emission (`consensusToManifest`) refuses a unanimous prior-arg-sourced arg by name exactly as on the exact path (verify the existing pre-pass refusal applies to aligned clusters; if it is exact-only today, apply it uniformly). Check: an aligned candidate whose bound arg is unanimously sourced from a bound prior arg refuses with the tool/arg named (mirroring the exact-path pin); an unbound-donor psStepArg keeps today's legacy template and never refuses; translated-provenance fold comparison in `sameFold` already covers the kept entries.
+Explicitly OUT: refusing support over psStepArg provenance (emission-level parity is the chosen semantics), exact-path changes.
+
+S4 — Constraints: RED-first per rule; deterministic tests in `nim/tests`; no new dependencies; `waku/` untouched; OCR diff review before commit, commit after OCR fixes per the user's standing pattern, push by the user. Check: full `make nim-test` green at closure.
+
+## Tasks
+
+T1 (S2) — Trailing-tool disqualification in alignedClusters support + RED pins + fixture rebuilds. Route: delegated writer (context backstop), surfaces `nim/src/graph/skilldistill.nim`, `nim/tests/test_skilldistill.nim`, `nim/tests/test_skillgen.nim`.
+T2 (S3) — psStepArg donor remap in translateProvArgs + uniform emission refusal + RED pins. Route: delegated writer, same surfaces.
+T3 (S4) — Closure: OCR review of diff, full `make nim-test` + build; commit after fixes. Route: parent.
+
+## Log
+
+L1 (2026-12-16, user verbatim): "atacale a las residuales de alineación" — scope confirmed by selections: trailing "Descalificar si hay tools tras el final (recomendado)", provenance "Paridad exacta (recomendado)". Preceding: router catch-all committed `f86f81a` + evidence `689e92b`, pushed by user; RDD on that candidate: medium, not due (under_budget). Parent context past the 150k backstop: implementation delegated per backstop rule.
+L2 (2026-12-16): T1+T2 done by delegated writer — RED first (trailing pins counted trailing-tool executions: 4 instead of 3 and 3 instead of 2; bound prior-arg pin failed `provArgs.len == 1` actual 0; unbound-donor legacy control passed before and after). Then: trailing tool/delegation check after the last bound position in the support loop (llm after it tolerated), `psStepArg` joined the donor-remap branch in `translateProvArgs` (unbound donors still drop to legacy), and the existing `consensusToManifest` prior-arg refusal verified already uniform across exact/aligned (no emission change needed). Fixture reinterpretations preserving assertion meanings: trailing-repeat pins flipped to the new disqualifying behavior with clean supporters rebuilt suffix/prefix-divergent, benign retry reshaped to a pre-bound identical repeat, llm-gap and provenance-ambiguity fixtures rebuilt from trailing-tool shapes. Parent spot-checked the production diff and re-ran the compiled binary: 102 OK, 0 FAILED. Status: T1+T2 done.
+L3 (2026-12-16): T3 done — OCR review of the diff clean (0 findings, 1 file reviewed). Full `make nim-test` PASS + `make nim-build` clean on the final tree. Residuals unchanged: prefix coverage before the first bound step, support-level psStepArg refusal (emission parity chosen instead), branch-count bounds beyond the window. Status: done.

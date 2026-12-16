@@ -836,11 +836,41 @@ suite "skill distillation subsequence alignment (S12)":
         found = c.count
     assert found == 2
 
-  test "alignment: an identical trailing repeat after the last llm still supports":
-    let cleanP = @[llmEv(), aTool("search_web", %*{"query": "x1"}),
-      llmEv(), aTool("fetch_url", %*{"url": "u"})]
-    let cleanQ = @[llmEv(), aTool("search_web", %*{"query": "x1"}),
-      llmEv(), aTool("gmail_search", %*{"query": "g"})]
+  test "alignment: trailing llm after the last bound tool still supports":
+    # S2 applies to tool/delegation-ending candidates too: a trailing
+    # llm (the reply) after the last bound tool is tolerated, while a
+    # trailing tool after that bound tool disqualifies.
+    let goA = @[llmEv(), aTool("search_web", %*{"query": "a"}),
+      aTool("fetch_url", %*{"url": "u"}), llmEv()]
+    let goB = @[aTool("fetch_url", %*{"url": "u"}), llmEv(),
+      aTool("search_web", %*{"query": "b"}),
+      aTool("fetch_url", %*{"url": "v"}), llmEv()]
+    let goC = @[aTool("gmail_search", %*{"query": "g"}), llmEv(),
+      aTool("search_web", %*{"query": "c"}),
+      aTool("fetch_url", %*{"url": "w"})]
+    let badD = @[llmEv(), aTool("search_web", %*{"query": "d"}),
+      aTool("fetch_url", %*{"url": "x"}),
+      aTool("gmail_search", %*{"query": "h"})]
+    var execs: seq[ExecutionRecord] = @[]
+    for run in @[goA, goB, goC, badD]:
+      let (ok, r) = executionRecord("greeter", run, replied = true)
+      assert ok
+      execs.add(r)
+    var found = -1
+    for c in alignedClusters(execs):
+      if c.signature == "llm>tool:search_web>tool:fetch_url":
+        found = c.count
+    assert found == 3
+
+  test "alignment: a trailing repeat after the last llm no longer supports":
+    # S2 trailing coverage: every tool after the last bound llm is
+    # outside the covered procedure, even an identical repeat. The
+    # two clean executions (divergent prefix tools) still support,
+    # so the candidate survives as a strict majority of two of three.
+    let cleanP = @[aTool("fetch_url", %*{"url": "u"}), llmEv(),
+      aTool("search_web", %*{"query": "x1"}), llmEv()]
+    let cleanQ = @[aTool("gmail_search", %*{"query": "g"}), llmEv(),
+      aTool("search_web", %*{"query": "x1"}), llmEv()]
     let repeatTrail = @[llmEv(),
       aTool("search_web", %*{"query": "x1"}), llmEv(),
       aTool("search_web", %*{"query": "x1"})]
@@ -853,7 +883,7 @@ suite "skill distillation subsequence alignment (S12)":
     for c in alignedClusters(execs):
       if c.signature == "llm>tool:search_web>llm":
         found = c.count
-    assert found == 3
+    assert found == 2
 
   test "alignment: an interior tool or delegation omission never supports":
     proc countFor(runs: seq[seq[JsonNode]]): int =
@@ -874,14 +904,15 @@ suite "skill distillation subsequence alignment (S12)":
     assert countFor(@[runA, runD, runC]) == 2
 
   test "alignment: an llm-only interior gap still supports":
+    # Rebuilt without trailing tool rounds (S2): e2 keeps a trailing
+    # llm after the bound fetch_url, e4 uses a divergent prefix tool.
     let e2 = @[aTool("search_web", %*{"query": "a"}), llmEv(),
-      aTool("fetch_url", %*{"url": "u"}), llmEv(),
-      aTool("gmail_search", %*{"query": "g"})]
+      aTool("fetch_url", %*{"url": "u"}), llmEv()]
     let e3 = @[aTool("search_web", %*{"query": "a"}), llmEv(),
       aTool("fetch_url", %*{"url": "u"})]
-    let e4 = @[aTool("search_web", %*{"query": "a"}),
-      aTool("fetch_url", %*{"url": "u"}),
-      aTool("gmail_search", %*{"query": "g"})]
+    let e4 = @[aTool("gmail_search", %*{"query": "g"}),
+      aTool("search_web", %*{"query": "a"}),
+      aTool("fetch_url", %*{"url": "u"})]
     var execs: seq[ExecutionRecord] = @[]
     for run in @[e2, e3, e4]:
       let (ok, r) = executionRecord("greeter", run, replied = true)
@@ -916,10 +947,12 @@ suite "skill distillation subsequence alignment (S12)":
       "cats"
 
   test "alignment: a fold-distinct repeated tool inside the suffix gap does not support":
-    let cleanP = @[llmEv(), aTool("search_web", %*{"query": "cats"}),
-      llmEv(), aTool("fetch_url", %*{"url": "u"})]
-    let cleanQ = @[llmEv(), aTool("search_web", %*{"query": "cats"}),
-      llmEv(), aTool("gmail_search", %*{"query": "g"})]
+    # Clean supporters carry divergent prefix tools rather than
+    # trailing tool rounds, which S2 disqualifies.
+    let cleanP = @[aTool("fetch_url", %*{"url": "u"}), llmEv(),
+      aTool("search_web", %*{"query": "cats"}), llmEv()]
+    let cleanQ = @[aTool("gmail_search", %*{"query": "g"}), llmEv(),
+      aTool("search_web", %*{"query": "cats"}), llmEv()]
     let ambA = @[llmEv(), aTool("search_web", %*{"query": "cats"}), llmEv(),
       aTool("search_web", %*{"query": "alpha"}), llmEv()]
     let execs = @[recOfS12("unrelated words", cleanP),
@@ -941,21 +974,20 @@ suite "skill distillation subsequence alignment (S12)":
     assert found.steps[1].litArgs[0].key == "query"
     assert found.steps[1].litArgs[0].value.getStr() == "cats"
 
-  test "alignment: an identical retry and a trailing repeat still support":
-    # "x1" is not provenance-distinctive, so the retry's second
-    # search folds exactly like the first (keys, literal, taint):
-    # interchangeable occurrences are not ambiguous. The repeat now
-    # trails the last llm, where the suffix-bound final llm ignores
-    # it.
-    let cleanP = @[llmEv(), aTool("search_web", %*{"query": "x1"}),
-      llmEv(), aTool("fetch_url", %*{"url": "u"})]
-    let cleanQ = @[llmEv(), aTool("search_web", %*{"query": "x1"}),
-      llmEv(), aTool("gmail_search", %*{"query": "g"})]
-    let retry = @[llmEv(), aTool("search_web", %*{"query": "x1"}), llmEv(),
-      aTool("search_web", %*{"query": "x1"})]
-    let trail = @[llmEv(), aTool("search_web", %*{"query": "x1"}), llmEv(),
-      aTool("fetch_url", %*{"url": "u"}),
-      aTool("search_web", %*{"query": "y2"})]
+  test "alignment: an identical retry before the bound suffix still supports":
+    # S2 reinterprets the benign-retry shape: a trailing tool after
+    # the bound llm no longer supports (pinned above), while an
+    # identical extra tool before the bound suffix stays outside the
+    # covered region and is not ambiguous. The fourth run uses a
+    # delegation prefix and a trailing llm only.
+    let cleanP = @[aTool("fetch_url", %*{"url": "u"}), llmEv(),
+      aTool("search_web", %*{"query": "x1"}), llmEv()]
+    let cleanQ = @[aTool("gmail_search", %*{"query": "g"}), llmEv(),
+      aTool("search_web", %*{"query": "x1"}), llmEv()]
+    let retry = @[aTool("search_web", %*{"query": "x1"}), llmEv(),
+      aTool("search_web", %*{"query": "x1"}), llmEv()]
+    let trail = @[delEv("helper"), llmEv(),
+      aTool("search_web", %*{"query": "x1"}), llmEv()]
     let execs = @[recOfS12("unrelated words", cleanP),
       recOfS12("unrelated words", cleanQ),
       recOfS12("unrelated words", retry),
@@ -964,9 +996,6 @@ suite "skill distillation subsequence alignment (S12)":
     for c in alignedClusters(execs):
       if c.signature == "llm>tool:search_web>llm":
         found = c.count
-    # The retry's second search trails the last llm and folds
-    # identically, and the trailing search cannot complete the
-    # candidate after it: neither makes the binding ambiguous.
     assert found == 4
 
   test "alignment: support must be a strict majority of the window":
@@ -1068,7 +1097,10 @@ suite "skill distillation subsequence alignment (S12)":
     assert manifest.jget("nodes")[1].jget("args")["query"].getStr() ==
       "{{out1}}"
 
-  test "alignment: a prior-arg source falls back to legacy templating":
+  test "alignment: an unbound prior-arg donor falls back to legacy templating":
+    # The copied value comes from the prefix tool's args (step 0),
+    # unbound by the candidate embedding [1, 2, 3]: psStepArg drops
+    # to legacy templating and never refuses emission.
     let runA = @[aTool("fetch_url", %*{"url": "cats-42"}), llmEv(),
       aTool("search_web", %*{"query": "cats-42"}), llmEv()]
     let runC = @[aTool("gmail_search", %*{"query": "cats-42"}), llmEv(),
@@ -1089,17 +1121,48 @@ suite "skill distillation subsequence alignment (S12)":
     assert manifest.jget("nodes")[1].jget("args")["query"].getStr() ==
       "{{out1}}"
 
+  test "alignment: a unanimous bound prior-arg source refuses emission by name":
+    # Mirror of the exact-path prior-arg refusal pin: the donor step is
+    # bound in the aligned candidate (search_web at candidate index 1),
+    # so psStepArg survives remapped to step 1 and consensusToManifest
+    # refuses the arg by name instead of templating it.
+    let runA = @[aTool("fetch_url", %*{"url": "u"}), llmEv(),
+      aTool("search_web", %*{"query": "cats-42"}),
+      aTool("gmail_read", %*{"id": "cats-42"})]
+    let runC = @[aTool("gmail_search", %*{"query": "g"}), llmEv(),
+      aTool("search_web", %*{"query": "cats-42"}),
+      aTool("gmail_read", %*{"id": "cats-42"})]
+    let execs = @[recOfS12("", runA), recOfS12("", runC)]
+    var found: ConsensusCluster
+    var have = false
+    for c in alignedClusters(execs):
+      if c.signature == "llm>tool:search_web>tool:gmail_read":
+        found = c
+        have = true
+    assert have
+    assert found.count == 2
+    assert found.steps[2].provArgs.len == 1
+    assert found.steps[2].provArgs[0].src == psStepArg
+    assert found.steps[2].provArgs[0].step == 1
+    assert found.steps[2].provArgs[0].exact
+    let (ok, _, problems) = consensusToManifest(found)
+    assert not ok
+    let msg = problems.join(" | ")
+    assert msg.contains("no manifest node carries"), msg
+    assert msg.contains("step 3 arg 'id'"), msg
+
   test "alignment: occurrences differing only in translated provenance are ambiguous":
     let message = "please find cats-42 now"
     let ambiguous = @[llmEv(),
       aTool("search_web", %*{"query": "cats-42"}),
       aTool("search_web", %*{"query": "cats-42"})]
-    let cleanA = @[llmEv(),
-      aTool("search_web", %*{"query": "cats-42"}),
-      aTool("fetch_url", %*{"url": "u"})]
-    let cleanB = @[llmEv(),
-      aTool("search_web", %*{"query": "cats-42"}),
-      aTool("gmail_search", %*{"query": "g"})]
+    # Clean supporters keep the candidate ending at search_web with
+    # divergent prefixes instead of trailing tool rounds (S2). The
+    # ambiguous run's repeat now also trails the bound candidate.
+    let cleanA = @[aTool("fetch_url", %*{"url": "u"}), llmEv(),
+      aTool("search_web", %*{"query": "cats-42"})]
+    let cleanB = @[aTool("gmail_search", %*{"query": "g"}), llmEv(),
+      aTool("search_web", %*{"query": "cats-42"})]
     let ambRec = recOfS12(message, ambiguous)
     assert ambRec.steps.len == 3
     assert ambRec.steps[1].argKeys == ambRec.steps[2].argKeys
