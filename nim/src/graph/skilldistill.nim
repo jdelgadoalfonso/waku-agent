@@ -740,6 +740,28 @@ proc suffixEmbeds(candidate, execSteps: seq[StepDesc], ci, si: int): bool =
       return false
   result = true
 
+proc translateProvArgs(provArgs: seq[ProvArg],
+    emb: seq[int]): seq[ProvArg] =
+  ## Candidate-coordinate provenance for one aligned supporter.
+  ## Message and truncated provenance are step-independent and keep
+  ## their entry; prior-arg provenance drops to legacy templating (the
+  ## taint union in `argTaints` still preserves the literal veto).
+  ## Step output/llm-text provenance survives only when its donor step
+  ## is itself a bound candidate step, remapped to that candidate
+  ## position; an unbound donor also drops to legacy templating.
+  for pa in provArgs:
+    case pa.src
+    of psMessage, psTruncated:
+      result.add(pa)
+    of psStepArg:
+      discard
+    of psStepOutput, psStepLlmText:
+      for k, e in emb:
+        if e == pa.step:
+          result.add(ProvArg(key: pa.key, src: pa.src, step: k,
+            exact: pa.exact))
+          break
+
 proc sameFoldLitArgs(a, b: seq[LitArg]): bool =
   if a.len != b.len:
     return false
@@ -753,24 +775,42 @@ proc sameFoldLitArgs(a, b: seq[LitArg]): bool =
       return false
   result = true
 
-proc sameFold(a, b: StepDesc): bool =
-  ## The fold triple support counting would consume if this step
-  ## were the bound occurrence: argKeys, literal candidates and
-  ## provenance taint keys. Two occurrences with the same fold
-  ## are interchangeable for support purposes (an identical
-  ## retry); any other fold difference is not.
+proc sameFoldProvArgs(a, b: seq[ProvArg]): bool =
+  if a.len != b.len:
+    return false
+  for pa in a:
+    var matched = false
+    for pb in b:
+      if pb.key == pa.key and pb.src == pa.src and
+          pb.step == pa.step and pb.exact == pa.exact:
+        matched = true
+        break
+    if not matched:
+      return false
+  result = true
+
+proc sameFold(a, b: StepDesc, emb: seq[int]): bool =
+  ## The fold support counting would consume if this step were the
+  ## bound occurrence: argKeys, literal candidates, raw provenance
+  ## taint keys, and the candidate-coordinate translated provenance
+  ## (key/src/step/exact). Two occurrences with the same fold are
+  ## interchangeable for support purposes (an identical retry); any
+  ## other fold difference is not.
   proc sortedKeys(keys: seq[string]): seq[string] =
     result = keys
     result.sort()
   sortedKeys(a.argKeys) == sortedKeys(b.argKeys) and
     sameFoldLitArgs(a.litArgs, b.litArgs) and
-    sortedKeys(provKeysOf(a)) == sortedKeys(provKeysOf(b))
+    sortedKeys(provKeysOf(a)) == sortedKeys(provKeysOf(b)) and
+    sameFoldProvArgs(translateProvArgs(a.provArgs, emb),
+      translateProvArgs(b.provArgs, emb))
 
 proc hasAmbiguousBinding(candidate, execSteps: seq[StepDesc],
     emb: seq[int]): bool =
   ## True when a bound tool/delegation step could equally be a
-  ## later occurrence of the same tool whose fold differs, with
-  ## the remaining candidate steps still embedding after it: the
+  ## later occurrence of the same tool whose fold differs (including
+  ## candidate-coordinate translated provenance), with the
+  ## remaining candidate steps still embedding after it: the
   ## greedy binding then silently picks which occurrence's args
   ## fold, and an ambiguous execution must not support. Llm steps
   ## are exempt — their folds are empty and a repeated llm step
@@ -787,7 +827,7 @@ proc hasAmbiguousBinding(candidate, execSteps: seq[StepDesc],
       if stepSignatureKey(execSteps[alt]) !=
           stepSignatureKey(execSteps[emb[pos]]):
         continue
-      if sameFold(execSteps[alt], execSteps[emb[pos]]):
+      if sameFold(execSteps[alt], execSteps[emb[pos]], emb):
         continue
       if suffixEmbeds(candidate, execSteps, pos + 1, alt + 1):
         return true
@@ -824,7 +864,13 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
   ## earliest otherwise), and S17 constant candidates fold by
   ## the same intersection there (identical closed-shape value
   ## at the embedding in every supporting execution literalizes;
-  ## anything else templates). Work is bounded: only the newest 48
+  ## anything else templates). Provenance folds the same way after
+  ## translation into candidate coordinates: unanimous message
+  ## provenance and unanimous donor-step provenance whose donor is
+  ## itself a bound candidate step survive (the donor remapped to
+  ## its candidate position); unbound-donor and prior-arg sources
+  ## drop to legacy templating while their taint stays. Work is
+  ## bounded: only the newest 48
   ## executions of a skill take part. Bare all-llm candidates need
   ## length >= 3: `llm>llm` is a subsequence of nearly every
   ## multi-step execution and would outrank real procedures on
@@ -892,10 +938,12 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
       var argKeys: seq[seq[string]] = @[]
       var litArgs: seq[seq[LitArg]] = @[]
       var argTaints: seq[seq[string]] = @[]
+      var provArgs: seq[seq[ProvArg]] = @[]
       for pos in 0 ..< cand.len:
         argKeys.add(@[])
         litArgs.add(@[])
         argTaints.add(@[])
+        provArgs.add(@[])
       var first = true
       for ex in group:
         let emb = embeddingPositions(cand, ex.steps)
@@ -919,6 +967,8 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
             argKeys[pos] = ex.steps[emb[pos]].argKeys
             litArgs[pos] = ex.steps[emb[pos]].litArgs
             argTaints[pos] = provKeysOf(ex.steps[emb[pos]])
+            provArgs[pos] = translateProvArgs(
+              ex.steps[emb[pos]].provArgs, emb)
           first = false
         else:
           for pos in 0 ..< cand.len:
@@ -928,6 +978,8 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
               ex.steps[emb[pos]].litArgs)
             argTaints[pos] = unionKeys(argTaints[pos],
               provKeysOf(ex.steps[emb[pos]]))
+            provArgs[pos] = intersectProvenance(provArgs[pos],
+              translateProvArgs(ex.steps[emb[pos]].provArgs, emb))
       # Strict majority of the windowed group: a minority
       # subsequence is a detour some executions took, not the
       # procedure. (Exact clusters keep their own >=2 rule.)
@@ -937,11 +989,7 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
       for pos in 0 ..< cand.len:
         steps[pos].argKeys = argKeys[pos]
         steps[pos].litArgs = litArgs[pos]
-        # No step remap in this slice: source-step indices are in
-        # each source execution's coordinates, so aligned clusters
-        # carry taint (for the literal veto) but no templating
-        # provenance — emission falls back to legacy templating.
-        steps[pos].provArgs = @[]
+        steps[pos].provArgs = provArgs[pos]
       result.add(ConsensusCluster(skill: skills[gi], signature: sig,
         steps: steps, argTaints: argTaints, count: support))
   for i in 1 ..< result.len:

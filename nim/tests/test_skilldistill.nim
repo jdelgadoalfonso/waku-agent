@@ -719,6 +719,11 @@ suite "skill distillation subsequence alignment (S12)":
   proc aTool(name: string, args: JsonNode): JsonNode =
     %*{"type": "tool", "tool": name, "ok": true, "args": args}
 
+  proc aToolOut(name: string, args: JsonNode, output: string): JsonNode =
+    result = %*{"type": "tool", "tool": name, "ok": true,
+      "args": args}
+    result["output"] = %output
+
   proc aTurn(stamp: string, mid: seq[JsonNode]): seq[JsonNode] =
     result = @[%*{"type": "turn_start", "turn_id": "t",
       "user_message": "hi", "skills": [stamp]}]
@@ -987,6 +992,143 @@ suite "skill distillation subsequence alignment (S12)":
     assert majorityCount(@[runA, runB, runC, gmailRun]) == 0
     # Three of five (runB disqualified by the A1 rule): kept.
     assert majorityCount(@[runA, runB, runC, searchRun, gmailRun]) == 3
+
+  test "alignment: a unanimous message source templates from message, not previous out":
+    let runA = @[aTool("fetch_url", %*{"url": "u"}), llmEv(),
+      aTool("search_web", %*{"query": "cats-42"}), llmEv()]
+    let runC = @[aTool("gmail_search", %*{"query": "g"}), llmEv(),
+      aTool("search_web", %*{"query": "cats-42"}), llmEv()]
+    let execs = @[recOfS12("cats-42", runA),
+      recOfS12("cats-42", runC)]
+    var found: ConsensusCluster
+    var have = false
+    for c in alignedClusters(execs):
+      if c.signature == "llm>tool:search_web>llm":
+        found = c
+        have = true
+    assert have
+    assert found.count == 2
+    assert found.steps[1].provArgs.len == 1
+    assert found.steps[1].provArgs[0].src == psMessage
+    assert found.steps[1].provArgs[0].step == -1
+    let (ok, manifest, problems) = consensusToManifest(found)
+    assert ok, problems.join(" | ")
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 3
+    assert nodes[1].jget("args")["query"].getStr() == "{{message}}"
+    assert "message" in nodes[1].jget("inKeys").mapIt(it.getStr())
+
+  test "alignment: a unanimous bound-donor source templates from that donor outKey":
+    let runA = @[aTool("fetch_url", %*{"url": "u"}), llmEv(),
+      aToolOut("search_web", %*{"query": "dogs"}, "cats-42"),
+      llmEv(), aTool("gmail_read", %*{"id": "cats-42"})]
+    let runC = @[aTool("gmail_search", %*{"query": "g"}), llmEv(),
+      aToolOut("search_web", %*{"query": "dogs"}, "cats-42"),
+      llmEv(), aTool("gmail_read", %*{"id": "cats-42"})]
+    let execs = @[recOfS12("", runA), recOfS12("", runC)]
+    var found: ConsensusCluster
+    var have = false
+    for c in alignedClusters(execs):
+      if c.signature == "llm>tool:search_web>llm>tool:gmail_read":
+        found = c
+        have = true
+    assert have
+    assert found.count == 2
+    assert found.steps[3].provArgs.len == 1
+    assert found.steps[3].provArgs[0].src == psStepOutput
+    assert found.steps[3].provArgs[0].step == 1
+    assert found.steps[3].provArgs[0].exact
+    let (ok, manifest, problems) = consensusToManifest(found)
+    assert ok, problems.join(" | ")
+    let nodes = manifest.jget("nodes")
+    assert nodes.len == 4
+    let read = nodes[3]
+    assert read.jget("tool").getStr() == "gmail_read"
+    assert read.jget("args")["id"].getStr() == "{{out2}}"
+    assert "out2" in read.jget("inKeys").mapIt(it.getStr())
+
+  test "alignment: an unbound donor falls back to legacy templating":
+    let runA = @[aToolOut("fetch_url", %*{"url": "u"}, "cats-42"),
+      llmEv(), aTool("search_web", %*{"query": "cats-42"}), llmEv()]
+    let runC = @[aToolOut("gmail_search", %*{"query": "g"}, "cats-42"),
+      llmEv(), aTool("search_web", %*{"query": "cats-42"}), llmEv()]
+    let execs = @[recOfS12("", runA), recOfS12("", runC)]
+    var found: ConsensusCluster
+    var have = false
+    for c in alignedClusters(execs):
+      if c.signature == "llm>tool:search_web>llm":
+        found = c
+        have = true
+    assert have
+    assert found.count == 2
+    assert found.steps[1].provArgs.len == 0
+    let (ok, manifest, problems) = consensusToManifest(found)
+    assert ok, problems.join(" | ")
+    assert problems.len == 0
+    assert manifest.jget("nodes")[1].jget("args")["query"].getStr() ==
+      "{{out1}}"
+
+  test "alignment: a prior-arg source falls back to legacy templating":
+    let runA = @[aTool("fetch_url", %*{"url": "cats-42"}), llmEv(),
+      aTool("search_web", %*{"query": "cats-42"}), llmEv()]
+    let runC = @[aTool("gmail_search", %*{"query": "cats-42"}), llmEv(),
+      aTool("search_web", %*{"query": "cats-42"}), llmEv()]
+    let execs = @[recOfS12("", runA), recOfS12("", runC)]
+    var found: ConsensusCluster
+    var have = false
+    for c in alignedClusters(execs):
+      if c.signature == "llm>tool:search_web>llm":
+        found = c
+        have = true
+    assert have
+    assert found.count == 2
+    assert found.steps[1].provArgs.len == 0
+    let (ok, manifest, problems) = consensusToManifest(found)
+    assert ok, problems.join(" | ")
+    assert problems.len == 0
+    assert manifest.jget("nodes")[1].jget("args")["query"].getStr() ==
+      "{{out1}}"
+
+  test "alignment: occurrences differing only in translated provenance are ambiguous":
+    let message = "please find cats-42 now"
+    let ambiguous = @[llmEv(),
+      aTool("search_web", %*{"query": "cats-42"}),
+      aTool("search_web", %*{"query": "cats-42"})]
+    let cleanA = @[llmEv(),
+      aTool("search_web", %*{"query": "cats-42"}),
+      aTool("fetch_url", %*{"url": "u"})]
+    let cleanB = @[llmEv(),
+      aTool("search_web", %*{"query": "cats-42"}),
+      aTool("gmail_search", %*{"query": "g"})]
+    let ambRec = recOfS12(message, ambiguous)
+    assert ambRec.steps.len == 3
+    assert ambRec.steps[1].argKeys == ambRec.steps[2].argKeys
+    assert ambRec.steps[1].litArgs.len == 1
+    assert ambRec.steps[2].litArgs.len == 1
+    assert ambRec.steps[1].litArgs[0].key ==
+      ambRec.steps[2].litArgs[0].key
+    assert ambRec.steps[1].litArgs[0].value.getStr() ==
+      ambRec.steps[2].litArgs[0].value.getStr()
+    assert ambRec.steps[1].provArgs.len == 1
+    assert ambRec.steps[2].provArgs.len == 1
+    assert ambRec.steps[1].provArgs[0].key ==
+      ambRec.steps[2].provArgs[0].key
+    assert ambRec.steps[1].provArgs[0].src == psMessage
+    assert ambRec.steps[2].provArgs[0].src == psStepArg
+    assert ambRec.steps[1].provArgs[0].step == -1
+    assert ambRec.steps[2].provArgs[0].step == 1
+    let execs = @[ambRec, recOfS12(message, cleanA),
+      recOfS12(message, cleanB)]
+    var found: ConsensusCluster
+    var have = false
+    for c in alignedClusters(execs):
+      if c.signature == "llm>tool:search_web":
+        found = c
+        have = true
+    assert have
+    assert found.count == 2
+    assert found.steps[1].provArgs.len == 1
+    assert found.steps[1].provArgs[0].src == psMessage
 
 suite "skill distillation router induction (S13b)":
 
