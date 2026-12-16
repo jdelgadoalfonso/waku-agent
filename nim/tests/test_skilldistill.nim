@@ -1285,7 +1285,7 @@ suite "skill distillation router induction (S13b)":
     assert not ok
     assert "at least 2" in problems[0]
 
-  test "induction is capped at the top 4 branches":
+  test "every translatable branch becomes a route":
     let tools = ["search_web", "fetch_url", "gmail_search", "gmail_read"]
     let words = ["alpha", "bravo", "charlie", "delta", "echo"]
     var execs: seq[ExecutionRecord] = @[]
@@ -1298,7 +1298,41 @@ suite "skill distillation router induction (S13b)":
     assert clusters.len == 5
     let (ok, manifest, problems) = routerManifestFor(clusters, execs)
     assert ok, $problems
-    assert manifest.jget("nodes")[0].jget("routes").len == 4
+    let routes = manifest.jget("nodes")[0].jget("routes")
+    assert routes.len == 5
+    assert routes.mapIt(it.jget("label").getStr()) ==
+      @["b1", "b2", "b3", "b4", "b5"]
+    var seen: seq[string] = @[]
+    for route in routes:
+      seen.add(route.jget("when").jget("value").getStr())
+    for w in words:
+      assert w in seen
+    assert seen.len == 5
+    discard validateSkillGraph(manifest)
+
+  test "fifth-by-votes branch with longest token is declared first":
+    let tools = ["search_web", "fetch_url", "gmail_search", "gmail_read"]
+    let words = ["cat", "bear", "zebra", "monkey", "elephant"]
+    let votes = [6, 5, 4, 3, 2]
+    var execs: seq[ExecutionRecord] = @[]
+    for wi, w in words:
+      let run = if wi == 0: @[llmEv()]
+        else: @[llmEv(), rTool(tools[wi - 1], %*{"query": "x"}), llmEv()]
+      for vi in 0 ..< votes[wi]:
+        let msg = if vi mod 2 == 0: "please " & w & " now"
+          else: w & " again please"
+        execs.add(rRec(run, msg))
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 5
+    assert clusters[4].count == 2
+    let (ok, manifest, problems) = routerManifestFor(clusters, execs)
+    assert ok, $problems
+    let routes = manifest.jget("nodes")[0].jget("routes")
+    assert routes.len == 5
+    # Longest token ("elephant", 8 chars) wins despite the fifth vote rank.
+    assert routes[0].jget("when").jget("value").getStr() == "elephant"
+    assert routes[0].jget("label").getStr() == "b1"
+    assert routes[0].jget("dst").getStr() == "b1_llm1"
     discard validateSkillGraph(manifest)
 
   proc rTurn(msg: string, mid: seq[JsonNode]): seq[JsonNode] =

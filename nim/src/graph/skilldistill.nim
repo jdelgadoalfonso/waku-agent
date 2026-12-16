@@ -1095,22 +1095,23 @@ proc routerManifestFor*(clusters: seq[ConsensusCluster],
   ## each translate on their own: a `route` router first, then
   ## every branch's nodes renamed (`b<N>_` names, `b<N>out<K>`
   ## keys, `reply` preserved) and chained by explicit `next`
-  ## ending `END`. At most the top 4 clusters by vote become
-  ## branches. Route guards are induced tokens (see
-  ## `discriminatingToken`); a branch without one routes
-  ## unconditional. S2: token-carrying branches are declared by
-  ## descending token length (stable on ties by vote order), and
-  ## tokenless branches follow in their vote order, so the router's
-  ## first-match-wins semantics prefer the more specific guard. The
-  ## branch `b<N>` indices follow declaration order. Callers gate the
-  ## result on `skillGraphProblems` before serving it.
+  ## ending `END`. Every cluster passed in becomes a branch, in its
+  ## input (vote) order; there is no fixed branch cap. Route guards
+  ## are induced tokens (see `discriminatingToken`); a branch without
+  ## one routes unconditional. S2: token-carrying branches are
+  ## declared by descending token length (stable on ties by vote
+  ## order), and tokenless branches follow in their vote order, so
+  ## the router's first-match-wins semantics prefer the more specific
+  ## guard. The branch `b<N>` indices follow declaration order.
+  ## Callers pass only clusters that translate on their own (see
+  ## `distilledManifestFor`) and gate the result on
+  ## `skillGraphProblems` before serving it.
   if clusters.len < 2:
     return (false, newJObject(), @["router induction needs at " &
       "least 2 branches, got " & $clusters.len])
-  let branches = clusters[0 ..< min(4, clusters.len)]
   var branchManifests: seq[JsonNode] = @[]
   var branchTokens: seq[string] = @[]
-  for cluster in branches:
+  for cluster in clusters:
     let (okT, bManifest, problems) = consensusToManifest(cluster,
       tasks, prompts)
     if not okT:
@@ -1120,7 +1121,7 @@ proc routerManifestFor*(clusters: seq[ConsensusCluster],
     var otherMsgs: seq[string] = @[]
     for ex in executions:
       var inSelected = false
-      for bc in branches:
+      for bc in clusters:
         if bc.skill == ex.skill and bc.signature == ex.signature:
           inSelected = true
           break
@@ -1134,7 +1135,7 @@ proc routerManifestFor*(clusters: seq[ConsensusCluster],
   # S2: token branches first by token length desc (stable on ties:
   # vote order), then tokenless branches in their existing order.
   var tokenOrder: seq[int] = @[]
-  for i in 0 ..< branches.len:
+  for i in 0 ..< clusters.len:
     if branchTokens[i].len > 0:
       tokenOrder.add(i)
   for i in 1 ..< tokenOrder.len:
@@ -1146,7 +1147,7 @@ proc routerManifestFor*(clusters: seq[ConsensusCluster],
       dec j
     tokenOrder[j] = idx
   var order = tokenOrder
-  for i in 0 ..< branches.len:
+  for i in 0 ..< clusters.len:
     if branchTokens[i].len == 0:
       order.add(i)
   var nodes: seq[JsonNode] = @[]
@@ -1198,7 +1199,7 @@ proc routerManifestFor*(clusters: seq[ConsensusCluster],
     "inKeys": ["message"], "outKey": "", "needs": ["llm"],
     "routes": routes}]
   allNodes.add(nodes)
-  (true, %*{"name": branches[0].skill, "abi": skillAbiVersion,
+  (true, %*{"name": clusters[0].skill, "abi": skillAbiVersion,
     "tasks": tasks, "nodes": allNodes}, @[])
 
 proc distilledManifestFor*(events: seq[JsonNode], stampName,
