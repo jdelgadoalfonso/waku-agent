@@ -1098,20 +1098,63 @@ proc routerManifestFor*(clusters: seq[ConsensusCluster],
   ## ending `END`. At most the top 4 clusters by vote become
   ## branches. Route guards are induced tokens (see
   ## `discriminatingToken`); a branch without one routes
-  ## unconditional. Callers gate the result on
-  ## `skillGraphProblems` before serving it.
+  ## unconditional. S2: token-carrying branches are declared by
+  ## descending token length (stable on ties by vote order), and
+  ## tokenless branches follow in their vote order, so the router's
+  ## first-match-wins semantics prefer the more specific guard. The
+  ## branch `b<N>` indices follow declaration order. Callers gate the
+  ## result on `skillGraphProblems` before serving it.
   if clusters.len < 2:
     return (false, newJObject(), @["router induction needs at " &
       "least 2 branches, got " & $clusters.len])
   let branches = clusters[0 ..< min(4, clusters.len)]
-  var nodes: seq[JsonNode] = @[]
-  var routes: seq[JsonNode] = @[]
-  for bi, cluster in branches:
-    let prefix = "b" & $(bi + 1)
+  var branchManifests: seq[JsonNode] = @[]
+  var branchTokens: seq[string] = @[]
+  for cluster in branches:
     let (okT, bManifest, problems) = consensusToManifest(cluster,
       tasks, prompts)
     if not okT:
       return (false, newJObject(), problems)
+    branchManifests.add(bManifest)
+    var branchMsgs: seq[string] = @[]
+    var otherMsgs: seq[string] = @[]
+    for ex in executions:
+      var inSelected = false
+      for bc in branches:
+        if bc.skill == ex.skill and bc.signature == ex.signature:
+          inSelected = true
+          break
+      if not inSelected:
+        continue
+      if ex.signature == cluster.signature and ex.skill == cluster.skill:
+        branchMsgs.add(ex.message)
+      else:
+        otherMsgs.add(ex.message)
+    branchTokens.add(discriminatingToken(branchMsgs, otherMsgs))
+  # S2: token branches first by token length desc (stable on ties:
+  # vote order), then tokenless branches in their existing order.
+  var tokenOrder: seq[int] = @[]
+  for i in 0 ..< branches.len:
+    if branchTokens[i].len > 0:
+      tokenOrder.add(i)
+  for i in 1 ..< tokenOrder.len:
+    let idx = tokenOrder[i]
+    var j = i
+    while j > 0 and branchTokens[tokenOrder[j - 1]].len <
+        branchTokens[idx].len:
+      tokenOrder[j] = tokenOrder[j - 1]
+      dec j
+    tokenOrder[j] = idx
+  var order = tokenOrder
+  for i in 0 ..< branches.len:
+    if branchTokens[i].len == 0:
+      order.add(i)
+  var nodes: seq[JsonNode] = @[]
+  var routes: seq[JsonNode] = @[]
+  for declIdx, branchIdx in order:
+    let bManifest = branchManifests[branchIdx]
+    let token = branchTokens[branchIdx]
+    let prefix = "b" & $(declIdx + 1)
     let bNodes = bManifest.jget("nodes")
     var keyMap: seq[tuple[oldKey, newKey: string]] = @[]
     for n in bNodes:
@@ -1146,21 +1189,6 @@ proc routerManifestFor*(clusters: seq[ConsensusCluster],
       else:
         %"END"
       nodes.add(node)
-    var branchMsgs: seq[string] = @[]
-    var otherMsgs: seq[string] = @[]
-    for ex in executions:
-      var inSelected = false
-      for bc in branches:
-        if bc.skill == ex.skill and bc.signature == ex.signature:
-          inSelected = true
-          break
-      if not inSelected:
-        continue
-      if ex.signature == cluster.signature and ex.skill == cluster.skill:
-        branchMsgs.add(ex.message)
-      else:
-        otherMsgs.add(ex.message)
-    let token = discriminatingToken(branchMsgs, otherMsgs)
     var route = %*{"label": prefix, "dst": firstName}
     if token.len > 0:
       route["when"] = %*{"key": "message", "op": "contains",

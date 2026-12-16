@@ -13,6 +13,7 @@ import std/unittest
 
 import ../src/graph/skillgraph
 import ../src/graph/skillgen
+import ../src/graph/skilldistill
 import ../src/graph/plugins
 import ../src/worker_plugin
 import ../src/loop  # LlmClient
@@ -199,6 +200,70 @@ suite "skill Nim generator":
       endHostCall(handle)
       assert got["route"].getStr() == expected, $got
     assert routingCalls == 1
+    removeDir(dir)
+
+  test "induced router routes a both-token message to the longer guard":
+    # S2: routerManifestFor declares token branches by descending token
+    # length, and the generated router's first-match-wins routing picks
+    # the longer guard when a message contains both "cat" and "cats".
+    proc tokenToolEvent(name: string, args: JsonNode): JsonNode =
+      %*{"type": "tool", "tool": name, "ok": true, "args": args}
+    let catRun = @[%*{"type": "llm"},
+      tokenToolEvent("search_web", %*{"query": "x"}), %*{"type": "llm"}]
+    let catsRun = @[%*{"type": "llm"},
+      tokenToolEvent("fetch_url", %*{"url": "u"}), %*{"type": "llm"}]
+    var execs: seq[ExecutionRecord] = @[]
+    for msg in ["my cat naps", "a cat runs", "the cat sits"]:
+      let (ok, r) = executionRecord("greeter", catRun, replied = true,
+        message = msg)
+      assert ok
+      execs.add(r)
+    for msg in ["cats are fluffy", "tell me about cats"]:
+      let (ok, r) = executionRecord("greeter", catsRun, replied = true,
+        message = msg)
+      assert ok
+      execs.add(r)
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 2
+    let (okM, manifest, problems) = routerManifestFor(clusters, execs)
+    assert okM, $problems
+    let routes = manifest.jget("nodes")[0].jget("routes")
+    assert routes.len == 2
+    var expectedCatsLabel = ""
+    for route in routes:
+      if route.jget("when").jget("value").getStr() == "cats":
+        expectedCatsLabel = route.jget("label").getStr()
+    assert expectedCatsLabel.len > 0
+    let graph = validateSkillGraph(manifest)
+    let dir = getTempDir() / "waku-skillgen-tokenorder"
+    createDir(dir)
+    let nimFile = dir / "tokenorder.nim"
+    writeFile(nimFile, generateSkillNim(graph))
+    let nim = findExe("nim")
+    assert nim.len > 0, "nim must be on PATH"
+    let soFile = dir / "tokenorder.so"
+    let (output, code) = execCmdEx(nim &
+      " c --app:lib --panics:off --hints:off -o:" & soFile & " " & nimFile)
+    assert code == 0, "token-order skill failed to compile: " & output
+    var routingCalls = 0
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      inc routingCalls
+      %*{"stop_reason": "end_turn", "usage": {"in": 1, "out": 1},
+         "content": [{"type": "text", "text": "other"}]},
+      stream: nil)
+    let table = newHostTable(client, ToolRegistry(), "m")
+    let plugin = loadPlugin(soFile, addr table[])
+    var needs: seq[string] = @[]
+    for decl in plugin.nodes:
+      if decl.kind == "router":
+        needs = decl.needs
+    let handle = nextHostHandle()
+    beginHostCall(handle, %*{"message": "cat and cats"}, needs)
+    let got = callPlugin(plugin, "route", %*{"message": "cat and cats"},
+      handle)
+    endHostCall(handle)
+    assert got["route"].getStr() == expectedCatsLabel, $got
+    assert routingCalls == 0
     removeDir(dir)
 
   test "generates LLM fallback that validates the label":

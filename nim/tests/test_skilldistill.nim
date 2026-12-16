@@ -1189,6 +1189,84 @@ suite "skill distillation router induction (S13b)":
     assert nodes[4].jget("next").getStr() == "b2_tool_search_web_2"
     assert nodes[6].jget("next").getStr() == "END"
 
+  test "longer-token branch is declared before a shorter-token higher-vote one":
+    let catToolRun = catsRun
+    let catsToolRun = dogsRun
+    var execs: seq[ExecutionRecord] = @[]
+    for msg in ["my cat naps", "a cat runs", "the cat sits"]:
+      execs.add(rRec(catToolRun, msg))
+    for msg in ["cats are fluffy", "tell me about cats"]:
+      execs.add(rRec(catsToolRun, msg))
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 2
+    # Vote order: search_web/cat (3) then fetch_url/cats (2).
+    let (ok, manifest, problems) = routerManifestFor(clusters, execs,
+      prompts = @["Plan.", "Answer."])
+    assert ok, $problems
+    discard validateSkillGraph(manifest)
+    let nodes = manifest.jget("nodes")
+    let routes = nodes[0].jget("routes")
+    assert routes.len == 2
+    # S2: longer token "cats" (4) precedes "cat" (3) despite fewer votes.
+    assert routes[0].jget("when").jget("value").getStr() == "cats"
+    assert routes[0].jget("label").getStr() == "b1"
+    assert routes[0].jget("dst").getStr() == "b1_llm1"
+    assert routes[1].jget("when").jget("value").getStr() == "cat"
+    assert routes[1].jget("label").getStr() == "b2"
+    assert routes[1].jget("dst").getStr() == "b2_llm1"
+    assert nodes[1].jget("name").getStr() == "b1_llm1"
+    assert nodes[2].jget("name").getStr() == "b1_tool_fetch_url_2"
+    assert nodes[4].jget("name").getStr() == "b2_llm1"
+    assert nodes[5].jget("name").getStr() == "b2_tool_search_web_2"
+
+  test "equal-length tokens keep vote order":
+    let zebraRun = catsRun
+    let alphaRun = dogsRun
+    var execs: seq[ExecutionRecord] = @[]
+    for msg in ["zebra runs", "a zebra jumps", "zebra here"]:
+      execs.add(rRec(zebraRun, msg))
+    for msg in ["alpha walks", "alpha slowly"]:
+      execs.add(rRec(alphaRun, msg))
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 2
+    let (ok, manifest, problems) = routerManifestFor(clusters, execs,
+      prompts = @["Plan.", "Answer."])
+    assert ok, $problems
+    discard validateSkillGraph(manifest)
+    let routes = manifest.jget("nodes")[0].jget("routes")
+    assert routes.len == 2
+    # Both tokens are 5 chars: the higher-vote branch stays first even
+    # though "zebra" sorts after "alpha".
+    assert routes[0].jget("when").jget("value").getStr() == "zebra"
+    assert routes[0].jget("label").getStr() == "b1"
+    assert routes[1].jget("when").jget("value").getStr() == "alpha"
+    assert routes[1].jget("label").getStr() == "b2"
+
+  test "tokenless branch stays after all token branches":
+    let plainRun = catsRun
+    let gammaRun = dogsRun
+    var execs: seq[ExecutionRecord] = @[]
+    for msg in ["alpha beta", "beta alpha", "alpha beta"]:
+      execs.add(rRec(plainRun, msg))
+    for msg in ["gamma alpha", "gamma beta"]:
+      execs.add(rRec(gammaRun, msg))
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 2
+    let (ok, manifest, problems) = routerManifestFor(clusters, execs,
+      prompts = @["Plan.", "Answer."])
+    assert ok, $problems
+    discard validateSkillGraph(manifest)
+    let routes = manifest.jget("nodes")[0].jget("routes")
+    assert routes.len == 2
+    # The higher-vote branch shares every word and has no token; the
+    # lower-vote branch's "gamma" guard is declared first.
+    assert routes[0].jget("when").jget("value").getStr() == "gamma"
+    assert routes[0].jget("label").getStr() == "b1"
+    assert routes[0].jget("dst").getStr() == "b1_llm1"
+    assert not routes[1].hasKey("when")
+    assert routes[1].jget("label").getStr() == "b2"
+    assert routes[1].jget("dst").getStr() == "b2_llm1"
+
   test "a branch with no discriminating token gets an unconditional route":
     let execs = @[
       rRec(@[llmEv()], "same words here"), rRec(@[llmEv()], "same words here"),
