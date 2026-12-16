@@ -859,6 +859,61 @@ suite "skill distillation subsequence alignment (S12)":
     assert manifest.jget("nodes")[1].jget("args")["query"].getStr() ==
       "cats"
 
+  test "alignment: a fold-distinct repeated tool makes the binding ambiguous":
+    let cleanP = @[llmEv(), aTool("search_web", %*{"query": "cats"}),
+      llmEv(), aTool("fetch_url", %*{"url": "u"})]
+    let cleanQ = @[llmEv(), aTool("search_web", %*{"query": "cats"}),
+      llmEv(), aTool("gmail_search", %*{"query": "g"})]
+    let ambA = @[llmEv(), aTool("search_web", %*{"query": "cats"}), llmEv(),
+      aTool("search_web", %*{"query": "alpha"}), llmEv()]
+    let ambB = @[llmEv(), aTool("search_web", %*{"query": "cats"}), llmEv(),
+      aTool("search_web", %*{"query": "beta"}), llmEv()]
+    let execs = @[recOfS12("unrelated words", cleanP),
+      recOfS12("unrelated words", cleanQ),
+      recOfS12("unrelated words", ambA),
+      recOfS12("unrelated words", ambB)]
+    var found: ConsensusCluster
+    var have = false
+    for c in alignedClusters(execs):
+      if c.signature == "llm>tool:search_web>llm":
+        found = c
+        have = true
+    assert have
+    # ambA/ambB bind greedily to the first (cats) search, but the
+    # second search (alpha/beta) is an equally clean embedding
+    # with a different fold: neither supports. The literal folds
+    # only from the two unambiguous executions.
+    assert found.count == 2
+    assert found.steps[1].litArgs.len == 1
+    assert found.steps[1].litArgs[0].key == "query"
+    assert found.steps[1].litArgs[0].value.getStr() == "cats"
+
+  test "alignment: an identical retry and a trailing repeat still support":
+    # "x1" is not provenance-distinctive, so the retry's second
+    # search folds exactly like the first (keys, literal, taint):
+    # interchangeable occurrences are not ambiguous.
+    let cleanP = @[llmEv(), aTool("search_web", %*{"query": "x1"}),
+      llmEv(), aTool("fetch_url", %*{"url": "u"})]
+    let cleanQ = @[llmEv(), aTool("search_web", %*{"query": "x1"}),
+      llmEv(), aTool("gmail_search", %*{"query": "g"})]
+    let retry = @[llmEv(), aTool("search_web", %*{"query": "x1"}), llmEv(),
+      aTool("search_web", %*{"query": "x1"}), llmEv()]
+    let trail = @[llmEv(), aTool("search_web", %*{"query": "x1"}), llmEv(),
+      aTool("fetch_url", %*{"url": "u"}),
+      aTool("search_web", %*{"query": "y2"})]
+    let execs = @[recOfS12("unrelated words", cleanP),
+      recOfS12("unrelated words", cleanQ),
+      recOfS12("unrelated words", retry),
+      recOfS12("unrelated words", trail)]
+    var found = 0
+    for c in alignedClusters(execs):
+      if c.signature == "llm>tool:search_web>llm":
+        found = c.count
+    # The retry's second search folds identically, and the
+    # trailing search cannot complete the candidate after it:
+    # neither makes the binding ambiguous.
+    assert found == 4
+
 suite "skill distillation router induction (S13b)":
 
   proc rTool(name: string, args: JsonNode): JsonNode =

@@ -695,6 +695,77 @@ proc embeddingPositions(candidate, execSteps: seq[StepDesc]): seq[int] =
     result.add(found)
     start = found + 1
 
+proc suffixEmbeds(candidate, execSteps: seq[StepDesc], ci, si: int): bool =
+  ## True when candidate[ci..<] still embeds as a subsequence in
+  ## execSteps[si..<]. Greedy earliest matching decides existence;
+  ## an alternative embedding needs no more than that.
+  var j = si
+  for i in ci ..< candidate.len:
+    var found = false
+    while j < execSteps.len:
+      if stepSignatureKey(execSteps[j]) ==
+          stepSignatureKey(candidate[i]):
+        found = true
+        inc j
+        break
+      inc j
+    if not found:
+      return false
+  result = true
+
+proc sameFoldLitArgs(a, b: seq[LitArg]): bool =
+  if a.len != b.len:
+    return false
+  for la in a:
+    var matched = false
+    for lb in b:
+      if lb.key == la.key and sameConstant(la.value, lb.value):
+        matched = true
+        break
+    if not matched:
+      return false
+  result = true
+
+proc sameFold(a, b: StepDesc): bool =
+  ## The fold triple support counting would consume if this step
+  ## were the bound occurrence: argKeys, literal candidates and
+  ## provenance taint keys. Two occurrences with the same fold
+  ## are interchangeable for support purposes (an identical
+  ## retry); any other fold difference is not.
+  proc sortedKeys(keys: seq[string]): seq[string] =
+    result = keys
+    result.sort()
+  sortedKeys(a.argKeys) == sortedKeys(b.argKeys) and
+    sameFoldLitArgs(a.litArgs, b.litArgs) and
+    sortedKeys(provKeysOf(a)) == sortedKeys(provKeysOf(b))
+
+proc hasAmbiguousBinding(candidate, execSteps: seq[StepDesc],
+    emb: seq[int]): bool =
+  ## True when a bound tool/delegation step could equally be a
+  ## later occurrence of the same tool whose fold differs, with
+  ## the remaining candidate steps still embedding after it: the
+  ## greedy binding then silently picks which occurrence's args
+  ## fold, and an ambiguous execution must not support. Llm steps
+  ## are exempt — their folds are empty and a repeated llm step
+  ## (trailing replies) changes nothing downstream. A repeat
+  ## whose fold matches the bound step, or after which the rest
+  ## of the candidate no longer embeds, stays benign.
+  for pos in 0 ..< candidate.len:
+    if candidate[pos].kind == skLlm:
+      continue
+    let prevBound = if pos > 0: emb[pos - 1] else: -1
+    for alt in prevBound + 1 ..< execSteps.len:
+      if alt == emb[pos]:
+        continue
+      if stepSignatureKey(execSteps[alt]) !=
+          stepSignatureKey(execSteps[emb[pos]]):
+        continue
+      if sameFold(execSteps[alt], execSteps[emb[pos]]):
+        continue
+      if suffixEmbeds(candidate, execSteps, pos + 1, alt + 1):
+        return true
+  result = false
+
 proc alignedClusters*(executions: seq[ExecutionRecord]):
     seq[ConsensusCluster] =
   ## S12: shared subsequences across executions of one skill.
@@ -706,6 +777,12 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
   ## execution that detours around an interior tool does not
   ## support the candidate, because emission would template the
   ## later steps as if they followed the earlier ones directly.
+  ## Support also requires the greedy embedding to be
+  ## unambiguous at every tool/delegation step: when another
+  ## occurrence of the same tool could take that step (the
+  ## remaining candidate still embeds after it) with a different
+  ## fold, the greedy pick would silently choose which
+  ## occurrence's args fold, so the execution does not support.
   ## Ranked by support descending, length descending, tool-step
   ## count descending (the more specific procedure wins ties over
   ## a bare llm chain), then skill/signature ascending. Arg keys
@@ -799,6 +876,8 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
           if interiorOmission:
             break
         if interiorOmission:
+          continue
+        if hasAmbiguousBinding(cand, ex.steps, emb):
           continue
         inc support
         if first:
