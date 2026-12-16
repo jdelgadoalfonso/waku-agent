@@ -131,7 +131,75 @@ suite "skill Nim generator":
     assert source.contains(".len > 120")
     assert source.contains(".len < 10")
     assert source.contains("== \"yes\"")
-    assert source.contains(".toLowerAscii.contains(\"error\".toLowerAscii)")
+    assert source.contains("proc containsWord(text, word: string): bool")
+    assert source.contains(
+      "containsWord(state{\"reply\"}.getStr(\"\").toLowerAscii, \"error\".toLowerAscii)")
+    assert not source.contains(".toLowerAscii.contains(")
+
+  test "compiled router contains matches whole words only":
+    # S2: `contains` guards match a whole [a-z0-9]+ word, not a
+    # substring. "education" must not take the "cat" branch;
+    # "my cat naps" hits "cat" and "CATS." hits "cats"
+    # (case-insensitivity preserved).
+    let graph = validateSkillGraph(%*{
+      "name": "wordfx",
+      "abi": 1,
+      "nodes": [
+        {"name": "route", "kind": "router", "inKeys": ["message"],
+         "outKey": "", "needs": ["llm"],
+         "routes": [
+           {"label": "cat", "dst": "answer",
+            "when": {"key": "message", "op": "contains",
+                     "value": "cat"}},
+           {"label": "cats", "dst": "answer",
+            "when": {"key": "message", "op": "contains",
+                     "value": "cats"}},
+           {"label": "other", "dst": "answer"}]},
+        {"name": "answer", "kind": "llm", "inKeys": ["message"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Answer: {{message}}"}
+      ]
+    })
+    let dir = getTempDir() / "waku-skillgen-wordboundary"
+    createDir(dir)
+    let nimFile = dir / "wordfx.nim"
+    writeFile(nimFile, generateSkillNim(graph))
+    let nim = findExe("nim")
+    assert nim.len > 0, "nim must be on PATH"
+    let soFile = dir / "wordfx.so"
+    let (output, code) = execCmdEx(nim &
+      " c --app:lib --panics:off --hints:off -o:" & soFile & " " & nimFile)
+    assert code == 0, "word-boundary skill failed to compile: " & output
+    var routingCalls = 0
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      inc routingCalls
+      %*{"stop_reason": "end_turn", "usage": {"in": 1, "out": 1},
+         "content": [{"type": "text", "text": "other"}]},
+      stream: nil)
+    let table = newHostTable(client, ToolRegistry(), "m")
+    let plugin = loadPlugin(soFile, addr table[])
+    assert plugin.name == "wordfx"
+    var needs: seq[string] = @[]
+    for decl in plugin.nodes:
+      if decl.kind == "router":
+        needs = decl.needs
+    assert needs == @["llm"]
+
+    let missHandle = nextHostHandle()
+    beginHostCall(missHandle, %*{"message": "education"}, needs)
+    let miss = callPlugin(plugin, "route", %*{"message": "education"},
+      missHandle)
+    endHostCall(missHandle)
+    assert miss["route"].getStr() == "other"
+    assert routingCalls == 1
+    for (msg, expected) in [("my cat naps", "cat"), ("CATS.", "cats")]:
+      let handle = nextHostHandle()
+      beginHostCall(handle, %*{"message": msg}, needs)
+      let got = callPlugin(plugin, "route", %*{"message": msg}, handle)
+      endHostCall(handle)
+      assert got["route"].getStr() == expected, $got
+    assert routingCalls == 1
+    removeDir(dir)
 
   test "generates LLM fallback that validates the label":
     let graph = validateSkillGraph(%*{

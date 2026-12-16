@@ -120,15 +120,16 @@ suite "skill compile cache":
 
   test "cache hash folds in the skill template version":
     # Golden pin: FNV-1a 64 of the canonical manifest with
-    # "\ntemplate:5" (skillTemplateVersion) folded into the hashed
+    # "\ntemplate:6" (skillTemplateVersion) folded into the hashed
     # material. Changing this string means the hash material changed —
     # a template version bump changes it on purpose, so no stale .so
     # is ever served for a new template. (v3: S15 bounded reasoning.
     # v4: OCR slice 1 — every generated literal escaped, fixed
     # header comment with no raw graph name. v5: router `contains`
-    # conditions lowered on both sides at generation.)
-    check skillTemplateVersion == 5
-    check skillCacheHash(manifest()) == "A6103E460D75F2BB"
+    # conditions lowered on both sides at generation. v6: router
+    # `contains` matches whole [a-z0-9]+ words, not substrings.)
+    check skillTemplateVersion == 6
+    check skillCacheHash(manifest()) == "A6103F460D75F46E"
 
   test "cache path lives under home/skills-compiled and ends in .so":
     let path = skillCachePath("/tmp/home", manifest())

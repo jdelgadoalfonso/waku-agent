@@ -176,16 +176,16 @@ proc routeEnvelope(label: string): string =
 
 proc genCondition(r: SkillRoute): string =
   ## The Nim boolean expression for one validated `when` condition.
-  ## `contains` matches case-insensitively (both sides lowered):
-  ## induction emits lowercase tokens while runtime messages keep
-  ## their case, so "CATS" must still hit token "cats". The other
-  ## ops stay exact.
+  ## `contains` matches case-insensitively (both sides lowered) and as
+  ## a whole word: maximal `[a-z0-9]+` runs compare for equality, so
+  ## "CATS." hits token "cats" while "education" never hits "cat".
+  ## The other ops stay exact.
   let val = "state{" & escapeNimString(r.condKey) & "}.getStr(\"\")"
   case r.condOp
   of "len_gt": val & ".len > " & $r.condInt
   of "len_lt": val & ".len < " & $r.condInt
   of "eq": val & " == " & escapeNimString(r.condStr)
-  of "contains": val & ".toLowerAscii.contains(" &
+  of "contains": "containsWord(" & val & ".toLowerAscii, " &
     escapeNimString(r.condStr) & ".toLowerAscii)"
   else: "false"  # unreachable: the validator gates the op catalog
 
@@ -245,7 +245,7 @@ proc genRouterNode(n: SkillNode): string =
     escapeNimString(n.name & " fallback returned unknown route label '") &
     " & label & \"'\")\n")
 
-const skillTemplateVersion* = 5
+const skillTemplateVersion* = 6
   ## Bump whenever the generated Nim template changes. The value lives
   ## beside the template it versions and is folded into the compile
   ## cache key (`skillCacheHash` in skillcache.nim), so a template
@@ -322,6 +322,22 @@ proc readEnvelope(raw: cstring): JsonNode =
   let text = $raw
   host().stringFree(raw)
   return parseJson(text)
+
+proc containsWord(text, word: string): bool =
+  ## Whole-word match on lowercase [a-z0-9]+ runs (S2): `contains`
+  ## guards match tokens, not substrings.
+  var i = 0
+  while i < text.len:
+    if text[i] in {'a' .. 'z', '0' .. '9'}:
+      var j = i
+      while j < text.len and text[j] in {'a' .. 'z', '0' .. '9'}:
+        inc j
+      if text[i ..< j] == word:
+        return true
+      i = j
+    else:
+      inc i
+  return false
 
 proc runNode(name: string, state: JsonNode, handle: uint64): cstring =
   let h = host()
