@@ -679,14 +679,14 @@ proc lcsSteps(a, b: seq[StepDesc]): seq[StepDesc] =
   for k in 0 ..< result.len div 2:
     swap(result[k], result[result.len - 1 - k])
 
-proc embeddingPositions(candidate, execSteps: seq[StepDesc]): seq[int] =
-  ## Greedy earliest embedding of `candidate` in one execution;
-  ## @[] when it is not a subsequence. Candidates here are always
-  ## length >= 2, so an empty result unambiguously means no match.
+proc greedyEmbed(candidate, execSteps: seq[StepDesc],
+    stop: int): seq[int] =
+  ## Greedy earliest embedding of `candidate` within
+  ## `execSteps[0..<stop]`; @[] when it does not fit.
   var start = 0
   for cs in candidate:
     var found = -1
-    for idx in start ..< execSteps.len:
+    for idx in start ..< stop:
       if stepSignatureKey(execSteps[idx]) == stepSignatureKey(cs):
         found = idx
         break
@@ -694,6 +694,33 @@ proc embeddingPositions(candidate, execSteps: seq[StepDesc]): seq[int] =
       return @[]
     result.add(found)
     start = found + 1
+
+proc embeddingPositions(candidate, execSteps: seq[StepDesc]): seq[int] =
+  ## Embed `candidate` in one execution. A candidate ending in an
+  ## llm step binds that final step to the execution's LAST llm
+  ## step (suffix binding): the candidate steps before it greedily
+  ## embed in `execSteps[0..<lastLlm]`, and @[] is returned when
+  ## that prefix cannot embed there — any tool/delegation sitting
+  ## between the bound prefix and the final llm is an interior
+  ## omission. Candidates ending in a tool/delegation step keep
+  ## pure greedy-earliest binding. Candidates here are always
+  ## length >= 2, so an empty result unambiguously means no match.
+  if candidate.len == 0:
+    return @[]
+  if candidate[^1].kind == skLlm:
+    var lastLlm = -1
+    for i in 0 ..< execSteps.len:
+      if execSteps[i].kind == skLlm:
+        lastLlm = i
+    if lastLlm < 0:
+      return @[]
+    result = greedyEmbed(candidate[0 ..< candidate.len - 1],
+      execSteps, lastLlm)
+    if result.len != candidate.len - 1:
+      return @[]
+    result.add(lastLlm)
+    return result
+  result = greedyEmbed(candidate, execSteps, execSteps.len)
 
 proc suffixEmbeds(candidate, execSteps: seq[StepDesc], ci, si: int): bool =
   ## True when candidate[ci..<] still embeds as a subsequence in
@@ -778,7 +805,12 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
   ## execution that detours around an interior tool does not
   ## support the candidate, because emission would template the
   ## later steps as if they followed the earlier ones directly.
-  ## Support also requires the greedy embedding to be
+  ## Binding follows `embeddingPositions`: a candidate ending in an
+  ## llm step binds that final llm to the execution's LAST llm (so
+  ## a tool/delegation between the bound prefix and that final llm
+  ## is an interior omission), while candidates ending in a
+  ## tool/delegation step greedily bind earliest.
+  ## Support also requires the bound embedding to be
   ## unambiguous at every tool/delegation step: when another
   ## occurrence of the same tool could take that step (the
   ## remaining candidate still embeds after it) with a different
@@ -787,8 +819,9 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
   ## Ranked by support descending, length descending, tool-step
   ## count descending (the more specific procedure wins ties over
   ## a bare llm chain), then skill/signature ascending. Arg keys
-  ## intersect across supporting executions at their greedy
-  ## earliest embeddings, and S17 constant candidates fold by
+  ## intersect across supporting executions at their bound
+  ## embedding positions (suffix binding for a final llm, greedy
+  ## earliest otherwise), and S17 constant candidates fold by
   ## the same intersection there (identical closed-shape value
   ## at the embedding in every supporting execution literalizes;
   ## anything else templates). Work is bounded: only the newest 48
