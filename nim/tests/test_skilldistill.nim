@@ -1267,17 +1267,55 @@ suite "skill distillation router induction (S13b)":
     assert routes[1].jget("label").getStr() == "b2"
     assert routes[1].jget("dst").getStr() == "b2_llm1"
 
-  test "a branch with no discriminating token gets an unconditional route":
+  test "two tokenless branches keep only the first and drop the rest":
+    # S2: no-when routes are unconditional returns at their declaration
+    # position, so only the first tokenless branch (vote order) can be
+    # emitted; later tokenless branches are shadowed and dropped.
+    let plainRun = @[llmEv()]
+    let sharedMsgs = ["shared words", "shared words"]
+    let tokenMsgs = ["zebra shared words", "zebra shared words"]
+    var execs: seq[ExecutionRecord] = @[]
+    for msg in sharedMsgs:
+      execs.add(rRec(plainRun, msg))
+    for msg in sharedMsgs:
+      execs.add(rRec(dogsRun, msg))
+    for msg in tokenMsgs:
+      execs.add(rRec(catsRun, msg))
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 3
+    # Vote order: llm-only, fetch_url, search_web.
+    assert clusters[0].signature == "llm"
+    assert clusters[1].signature == "llm>tool:fetch_url>llm"
+    assert clusters[2].signature == "llm>tool:search_web>llm"
+    let (ok, manifest, problems) = routerManifestFor(clusters, execs)
+    assert ok, $problems
+    discard validateSkillGraph(manifest)
+    let routes = manifest.jget("nodes")[0].jget("routes")
+    assert routes.len == 2
+    assert routes[0].jget("label").getStr() == "b1"
+    assert routes[0].jget("when").jget("value").getStr() == "zebra"
+    assert routes[1].jget("label").getStr() == "b2"
+    assert not routes[1].hasKey("when")
+    assert routes[1].jget("dst").getStr() == "b2_llm1"
+    var names: seq[string] = @[]
+    for n in manifest.jget("nodes"):
+      names.add(n.jget("name").getStr())
+    assert "b1_tool_search_web_2" in names
+    assert "b2_llm1" in names
+    for name in names:
+      assert not name.startsWith("b3"), $names
+    assert "fetch_url" notin $manifest
+
+  test "two tokenless branches alone refuse induction after dropping one":
     let execs = @[
       rRec(@[llmEv()], "same words here"), rRec(@[llmEv()], "same words here"),
       rRec(catsRun, "same words here"), rRec(catsRun, "same words here")]
     let clusters = consensusClusters(execs)
     assert clusters.len == 2
-    let (ok, manifest, problems) = routerManifestFor(clusters, execs)
-    assert ok, $problems
-    discard validateSkillGraph(manifest)
-    for route in manifest.jget("nodes")[0].jget("routes"):
-      assert not route.hasKey("when")
+    let (ok, _, problems) = routerManifestFor(clusters, execs)
+    assert not ok
+    assert problems.len > 0
+    assert "at least 2" in problems[0]
 
   test "router induction needs at least two branches":
     let execs = @[rRec(catsRun, catMsgs[0]), rRec(catsRun, catMsgs[1])]

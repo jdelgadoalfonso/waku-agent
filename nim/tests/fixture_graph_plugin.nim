@@ -168,7 +168,9 @@ const goodManifest = """{"name": "chainfx", "abi": 1, "nodes": [
      "inKeys": ["stage2"], "outKey": "reply", "needs": ["llm"]},
     {"name": "pick_branch", "kind": "router",
      "inKeys": ["pick"], "outKey": "", "needs": [],
-     "routes": [{"label": "left", "dst": "shout"},
+     "routes": [{"label": "left", "dst": "shout",
+                 "when": {"key": "pick", "op": "eq",
+                          "value": "left"}},
                 {"label": "right", "dst": "END"}]},
     {"name": "shout", "kind": "tool",
      "inKeys": ["stage2"], "outKey": "loud", "needs": []}
@@ -187,10 +189,14 @@ proc describeText(): string =
       pick = n
   doAssert not pick.isNil
   when routeFx == "dangling":
-    pick["routes"] = %*[{"label": "left", "dst": "shout"},
+    pick["routes"] = %*[{"label": "left", "dst": "shout",
+                         "when": {"key": "pick", "op": "eq",
+                                  "value": "left"}},
                         {"label": "right", "dst": "nope"}]
   elif routeFx == "duplabel":
-    pick["routes"] = %*[{"label": "left", "dst": "shout"},
+    pick["routes"] = %*[{"label": "left", "dst": "shout",
+                         "when": {"key": "pick", "op": "eq",
+                                  "value": "left"}},
                         {"label": "left", "dst": "END"}]
   elif routeFx == "noroutes":
     pick.delete("routes")

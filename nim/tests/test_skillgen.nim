@@ -137,9 +137,42 @@ suite "skill Nim generator":
       "containsWord(state{\"reply\"}.getStr(\"\").toLowerAscii, \"error\".toLowerAscii)")
     assert not source.contains(".toLowerAscii.contains(")
 
+  test "a no-when route emits an unconditional return at its position":
+    # S2: a route without `when` is a deterministic catch-all emitted
+    # as an unconditional return where it is declared, so first-match
+    # wins applies uniformly and the LLM fallback is never reached.
+    let graph = validateSkillGraph(%*{
+      "name": "catchall",
+      "abi": 1,
+      "nodes": [
+        {"name": "route", "kind": "router", "inKeys": ["message"],
+         "outKey": "", "needs": ["llm"],
+         "routes": [
+           {"label": "guarded", "dst": "answer",
+            "when": {"key": "message", "op": "contains",
+                     "value": "cat"}},
+           {"label": "fallback", "dst": "answer"}]},
+        {"name": "answer", "kind": "llm", "inKeys": ["message"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Answer: {{message}}"}
+      ]
+    })
+    let source = generateSkillNim(graph)
+    let guardedAt = source.find("\n    if containsWord(")
+    let unconditional = "\n    return okRoute(\"fallback\")\n"
+    let catchAt = source.find(unconditional)
+    assert guardedAt >= 0
+    assert catchAt > guardedAt,
+      "the no-when route is not an unconditional return after the guard"
+    # The memo/fallback hand-over still comes after the declarations.
+    let memoAt = source.find("if handle == routeMemoHandle")
+    assert memoAt > catchAt
+    assert source.contains("      return okRoute(\"guarded\")\n")
+
   test "compiled router contains matches whole words only":
     # S2: `contains` guards match a whole [a-z0-9]+ word, not a
-    # substring. "education" must not take the "cat" branch;
+    # substring. "education" must not take the "cat" branch and falls
+    # to the no-when catch-all "other" with no LLM routing call;
     # "my cat naps" hits "cat" and "CATS." hits "cats"
     # (case-insensitivity preserved).
     let graph = validateSkillGraph(%*{
@@ -192,14 +225,169 @@ suite "skill Nim generator":
       missHandle)
     endHostCall(missHandle)
     assert miss["route"].getStr() == "other"
-    assert routingCalls == 1
+    assert routingCalls == 0
     for (msg, expected) in [("my cat naps", "cat"), ("CATS.", "cats")]:
       let handle = nextHostHandle()
       beginHostCall(handle, %*{"message": msg}, needs)
       let got = callPlugin(plugin, "route", %*{"message": msg}, handle)
       endHostCall(handle)
       assert got["route"].getStr() == expected, $got
-    assert routingCalls == 1
+    assert routingCalls == 0
+    removeDir(dir)
+
+  test "compiled router takes tokenless branch as catch-all with zero fallback":
+    # S2: a route without `when` is an unconditional return at its
+    # declaration position. An unmatched message takes it directly
+    # (zero LLM fallback calls, both calls of one router visit agree),
+    # while a token-matched message still takes its guard branch.
+    let graph = validateSkillGraph(%*{
+      "name": "catchallfx",
+      "abi": 1,
+      "nodes": [
+        {"name": "route", "kind": "router", "inKeys": ["message"],
+         "outKey": "", "needs": ["llm"],
+         "routes": [
+           {"label": "cat", "dst": "answer",
+            "when": {"key": "message", "op": "contains",
+                     "value": "cat"}},
+           {"label": "other", "dst": "answer"}]},
+        {"name": "answer", "kind": "llm", "inKeys": ["message"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Answer: {{message}}"}
+      ]
+    })
+    let dir = getTempDir() / "waku-skillgen-catchall"
+    if dirExists(dir):
+      removeDir(dir)
+    createDir(dir)
+    let nimFile = dir / "catchallfx.nim"
+    writeFile(nimFile, generateSkillNim(graph))
+    let nim = findExe("nim")
+    assert nim.len > 0, "nim must be on PATH"
+    let soFile = dir / "catchallfx.so"
+    let (output, code) = execCmdEx(nim &
+      " c --app:lib --panics:off --hints:off -o:" & soFile & " " & nimFile)
+    assert code == 0, "catch-all skill failed to compile: " & output
+    var routingCalls = 0
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      inc routingCalls
+      %*{"stop_reason": "end_turn", "usage": {"in": 1, "out": 1},
+         "content": [{"type": "text", "text": "other"}]},
+      stream: nil)
+    let table = newHostTable(client, ToolRegistry(), "m")
+    let plugin = loadPlugin(soFile, addr table[])
+    assert plugin.name == "catchallfx"
+    var needs: seq[string] = @[]
+    for decl in plugin.nodes:
+      if decl.kind == "router":
+        needs = decl.needs
+    assert needs == @["llm"]
+
+    # Unmatched: catch-all wins without consulting the LLM, and the
+    # node-fn + route-fn double call inside one visit agrees.
+    let missHandle = nextHostHandle()
+    beginHostCall(missHandle, %*{"message": "dogs only"}, needs)
+    let missFirst = callPlugin(plugin, "route",
+      %*{"message": "dogs only"}, missHandle)
+    let missSecond = callPlugin(plugin, "route",
+      %*{"message": "dogs only"}, missHandle)
+    endHostCall(missHandle)
+    assert missFirst["route"].getStr() == "other", $missFirst
+    assert missSecond["route"].getStr() == "other", $missSecond
+    assert routingCalls == 0,
+      "the tokenless branch consulted the LLM fallback " &
+        $routingCalls & " times"
+
+    # Token-matched: the guard branch still wins, also with no LLM call.
+    let hitHandle = nextHostHandle()
+    beginHostCall(hitHandle, %*{"message": "my cat naps"}, needs)
+    let hit = callPlugin(plugin, "route", %*{"message": "my cat naps"},
+      hitHandle)
+    endHostCall(hitHandle)
+    assert hit["route"].getStr() == "cat", $hit
+    assert routingCalls == 0
+    removeDir(dir)
+
+  test "compiled induced router uses kept tokenless branch and drops shadowed":
+    # S2: routerManifestFor keeps only the first tokenless branch in
+    # vote order; a later tokenless branch is shadowed by that
+    # unconditional catch-all and its nodes never reach the manifest.
+    proc toolEvent(name: string, args: JsonNode): JsonNode =
+      %*{"type": "tool", "tool": name, "ok": true, "args": args}
+    let plainRun = @[%*{"type": "llm"}]
+    let dogsRun = @[%*{"type": "llm"},
+      toolEvent("fetch_url", %*{"url": "u"}), %*{"type": "llm"}]
+    let catsRun = @[%*{"type": "llm"},
+      toolEvent("search_web", %*{"query": "x"}), %*{"type": "llm"}]
+    var execs: seq[ExecutionRecord] = @[]
+    for msg in ["shared words", "shared words"]:
+      let (ok, r) = executionRecord("greeter", plainRun,
+        replied = true, message = msg)
+      assert ok
+      execs.add(r)
+    for msg in ["shared words", "shared words"]:
+      let (ok, r) = executionRecord("greeter", dogsRun,
+        replied = true, message = msg)
+      assert ok
+      execs.add(r)
+    for msg in ["zebra shared words", "zebra shared words"]:
+      let (ok, r) = executionRecord("greeter", catsRun,
+        replied = true, message = msg)
+      assert ok
+      execs.add(r)
+    let clusters = consensusClusters(execs)
+    assert clusters.len == 3
+    let (okM, manifest, problems) = routerManifestFor(clusters, execs)
+    assert okM, $problems
+    let graph = validateSkillGraph(manifest)
+    let dir = getTempDir() / "waku-skillgen-dropped-branch"
+    if dirExists(dir):
+      removeDir(dir)
+    createDir(dir)
+    let nimFile = dir / "greeter.nim"
+    writeFile(nimFile, generateSkillNim(graph))
+    let nim = findExe("nim")
+    assert nim.len > 0, "nim must be on PATH"
+    let soFile = dir / "greeter.so"
+    let (output, code) = execCmdEx(nim &
+      " c --app:lib --panics:off --hints:off -o:" & soFile & " " & nimFile)
+    assert code == 0, "induced catch-all skill failed to compile: " & output
+    var routingCalls = 0
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      inc routingCalls
+      %*{"stop_reason": "end_turn", "usage": {"in": 1, "out": 1},
+         "content": [{"type": "text", "text": "b2"}]},
+      stream: nil)
+    let table = newHostTable(client, ToolRegistry(), "m")
+    let plugin = loadPlugin(soFile, addr table[])
+    assert plugin.name == "greeter"
+    var needs: seq[string] = @[]
+    var names: seq[string] = @[]
+    for decl in plugin.nodes:
+      names.add(decl.name)
+      if decl.kind == "router":
+        needs = decl.needs
+    assert "b1_tool_search_web_2" in names
+    assert "b2_llm1" in names
+    for name in names:
+      assert not name.startsWith("b3"), $names
+    assert needs == @["llm"]
+
+    # Unmatched message takes the kept tokenless catch-all (b2), with
+    # zero LLM fallback calls; the dropped branch is unreachable.
+    let handle = nextHostHandle()
+    beginHostCall(handle, %*{"message": "no guard matches"}, needs)
+    let got = callPlugin(plugin, "route", %*{"message": "no guard matches"},
+      handle)
+    endHostCall(handle)
+    assert got["route"].getStr() == "b2", $got
+    assert routingCalls == 0
+    let hitHandle = nextHostHandle()
+    beginHostCall(hitHandle, %*{"message": "zebra"}, needs)
+    let hit = callPlugin(plugin, "route", %*{"message": "zebra"}, hitHandle)
+    endHostCall(hitHandle)
+    assert hit["route"].getStr() == "b1", $hit
+    assert routingCalls == 0
     removeDir(dir)
 
   test "induced router routes a both-token message to the longer guard":
@@ -275,8 +463,11 @@ suite "skill Nim generator":
          "outKey": "reply", "needs": ["llm"], "prompt": "A: {{message}}"},
         {"name": "route", "kind": "router", "inKeys": ["reply"],
          "needs": ["llm"],
-         "routes": [{"label": "long", "dst": "END"},
-                    {"label": "short", "dst": "END"}]}
+         "routes": [
+           {"label": "long", "dst": "END",
+            "when": {"key": "reply", "op": "len_gt", "value": 120}},
+           {"label": "short", "dst": "END",
+            "when": {"key": "reply", "op": "eq", "value": "never"}}]}
       ]
     })
     let source = generateSkillNim(graph)
@@ -423,6 +614,10 @@ suite "skill Nim generator":
     assert plugin.nodes[0].name == "summarize"
 
   test "hybrid router skill runs headless: condition path and fallback path":
+    # Both routes are guarded (`short`'s condition never matches) so the
+    # LLM fallback path stays reachable: a no-when route is now an
+    # unconditional catch-all at its declaration position (S2), pinned
+    # separately above.
     let graph = validateSkillGraph(%*{
       "name": "hybridfx",
       "abi": 1,
@@ -435,7 +630,9 @@ suite "skill Nim generator":
          "routes": [
            {"label": "long", "dst": "expand",
             "when": {"key": "summary", "op": "len_gt", "value": 120}},
-           {"label": "short", "dst": "END"}]},
+           {"label": "short", "dst": "END",
+            "when": {"key": "summary", "op": "eq",
+                     "value": "no-such-summary"}}]},
         {"name": "expand", "kind": "llm", "inKeys": ["summary"],
          "outKey": "reply", "needs": ["llm"],
          "prompt": "Expand: {{summary}}"}
@@ -522,7 +719,10 @@ suite "skill Nim generator":
     # the same handle. The fallback decision must be paid once per
     # (handle, node) and both calls must answer the same label; another run
     # (another handle) still decides for itself. Declarative `when`
-    # conditions stay first and authoritative on every call.
+    # conditions stay first and authoritative on every call. Both routes
+    # are guarded (`small`'s condition never matches) so the fallback-memo
+    # path stays reachable: a no-when route is now an unconditional catch-all
+    # at its declaration position (S2).
     let graph = validateSkillGraph(%*{
       "name": "routememo",
       "abi": 1,
@@ -536,7 +736,8 @@ suite "skill Nim generator":
          "routes": [
            {"label": "big", "dst": "END",
             "when": {"key": "x", "op": "len_gt", "value": 120}},
-           {"label": "small", "dst": "END"}]}
+           {"label": "small", "dst": "END",
+            "when": {"key": "x", "op": "eq", "value": "never"}}]}
       ]
     })
     let dir = getTempDir() / "waku-skillgen-routememo"
@@ -638,6 +839,8 @@ suite "S17 the router fallback is metered like any other model call":
     # carries the observer. So the routing call's tokens should appear in
     # the usage the headless run reports - this test exists to prove it,
     # not to assume it.
+    # Both routes are guarded and the prepare reply ("done") matches
+    # neither, so the LLM fallback decides and its tokens must be metered.
     let graph = validateSkillGraph(%*{
       "name": "metered",
       "abi": 1,
@@ -646,8 +849,11 @@ suite "S17 the router fallback is metered like any other model call":
          "outKey": "reply", "needs": ["llm"], "prompt": "Prepare: {{message}}"},
         {"name": "route", "kind": "router", "inKeys": ["reply"],
          "needs": ["llm"],
-         "routes": [{"label": "big", "dst": "END"},
-                    {"label": "small", "dst": "END"}]}
+         "routes": [
+           {"label": "big", "dst": "END",
+            "when": {"key": "reply", "op": "len_gt", "value": 120}},
+           {"label": "small", "dst": "END",
+            "when": {"key": "reply", "op": "eq", "value": "never"}}]}
       ]
     })
     let dir = getTempDir() / "waku-skillgen-metered"

@@ -354,6 +354,76 @@ suite "skill graph validator":
     assert g.nodes[1].routes[0].condStr == "yes"
     assert g.nodes[1].routes[1].condInt == 10
 
+  test "rejects two routes without when":
+    let graph = %*{
+      "name": "twocatchall",
+      "abi": 1,
+      "nodes": [
+        {"name": "summarize", "kind": "llm", "inKeys": ["message"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Summarize: {{message}}"},
+        {"name": "route", "kind": "router", "inKeys": ["reply"],
+         "needs": ["llm"],
+         "routes": [
+           {"label": "first", "dst": "END"},
+           {"label": "second", "dst": "END"}]}
+      ]
+    }
+    var msg = ""
+    try:
+      discard validateSkillGraph(graph)
+    except SkillGraphError as e:
+      msg = e.msg
+    check msg.len > 0
+    check msg.contains("'route'")
+    check msg.contains("'first'")
+    check msg.contains("'second'")
+
+  test "rejects a no-when route that is not last":
+    let graph = %*{
+      "name": "midcatchall",
+      "abi": 1,
+      "nodes": [
+        {"name": "summarize", "kind": "llm", "inKeys": ["message"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Summarize: {{message}}"},
+        {"name": "route", "kind": "router", "inKeys": ["reply"],
+         "needs": ["llm"],
+         "routes": [
+           {"label": "catchall", "dst": "END"},
+           {"label": "guarded", "dst": "END",
+            "when": {"key": "reply", "op": "eq", "value": "yes"}}]}
+      ]
+    }
+    var msg = ""
+    try:
+      discard validateSkillGraph(graph)
+    except SkillGraphError as e:
+      msg = e.msg
+    check msg.len > 0
+    check msg.contains("'route'")
+    check msg.contains("'catchall'")
+
+  test "accepts one trailing no-when route":
+    let graph = %*{
+      "name": "onecatchall",
+      "abi": 1,
+      "nodes": [
+        {"name": "summarize", "kind": "llm", "inKeys": ["message"],
+         "outKey": "reply", "needs": ["llm"],
+         "prompt": "Summarize: {{message}}"},
+        {"name": "route", "kind": "router", "inKeys": ["reply"],
+         "needs": ["llm"],
+         "routes": [
+           {"label": "guarded", "dst": "END",
+            "when": {"key": "reply", "op": "eq", "value": "yes"}},
+           {"label": "catchall", "dst": "END"}]}
+      ]
+    }
+    let g = validateSkillGraph(graph)
+    assert g.nodes[1].routes[0].hasWhen
+    assert not g.nodes[1].routes[1].hasWhen
+
   test "rejects router without llm need":
     let graph = %*{
       "name": "bad",
@@ -605,8 +675,12 @@ suite "skill graph validator":
          "outKey": "x", "needs": ["llm"], "prompt": "a"},
         {"name": "route", "kind": "router", "inKeys": ["x"],
          "needs": ["llm"],
-         "routes": [{"label": "left", "dst": "b"},
-                    {"label": "right", "dst": "c"}]},
+         "routes": [{"label": "left", "dst": "b",
+                      "when": {"key": "x", "op": "contains",
+                               "value": "left"}},
+                    {"label": "right", "dst": "c",
+                     "when": {"key": "x", "op": "contains",
+                              "value": "right"}}]},
         {"name": "b", "kind": "llm", "inKeys": ["message"],
          "outKey": "y", "needs": ["llm"], "prompt": "b"},
         {"name": "r2", "kind": "router", "inKeys": ["message"],

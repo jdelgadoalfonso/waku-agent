@@ -1019,7 +1019,9 @@ proc discriminatingToken(branchMsgs, otherMsgs: seq[string]): string =
   ## least half of its messages, absent from every message of the
   ## other selected branches. Ranked coverage desc, token asc.
   ## "" when no word discriminates (the route then goes
-  ## unconditional and the router's LLM fallback decides).
+  ## unconditional: it is emitted as a deterministic catch-all return
+  ## at its declaration position and the LLM fallback is not consulted
+  ## once it is reached).
   if branchMsgs.len == 0:
     return ""
   var otherWords: seq[string] = @[]
@@ -1096,11 +1098,19 @@ proc routerManifestFor*(clusters: seq[ConsensusCluster],
   ## every branch's nodes renamed (`b<N>_` names, `b<N>out<K>`
   ## keys, `reply` preserved) and chained by explicit `next`
   ## ending `END`. Every cluster passed in becomes a branch, in its
-  ## input (vote) order; there is no fixed branch cap. Route guards
+  ## input (vote) order, except later tokenless branches shadowed by
+  ## the first one (below); there is no fixed branch cap. Route guards
   ## are induced tokens (see `discriminatingToken`); a branch without
-  ## one routes unconditional. S2: token-carrying branches are
-  ## declared by descending token length (stable on ties by vote
-  ## order), and tokenless branches follow in their vote order, so
+  ## one routes unconditional — emitted as a deterministic catch-all
+  ## return at its declaration position, after the token guards, so
+  ## unmatched messages take it without the LLM fallback. Only the
+  ## first tokenless branch in declaration (vote) order is kept: a
+  ## later tokenless branch would be shadowed by that catch-all and is
+  ## dropped from the emitted routes and nodes; if fewer than 2 routes
+  ## remain, induction refuses so the caller falls through. S2:
+  ## token-carrying branches are declared by descending token length
+  ## (stable on ties by vote order), and the first tokenless branch
+  ## follows in its vote order, so
   ## the router's first-match-wins semantics prefer the more specific
   ## guard. The branch `b<N>` indices follow declaration order.
   ## Callers pass only clusters that translate on their own (see
@@ -1133,7 +1143,9 @@ proc routerManifestFor*(clusters: seq[ConsensusCluster],
         otherMsgs.add(ex.message)
     branchTokens.add(discriminatingToken(branchMsgs, otherMsgs))
   # S2: token branches first by token length desc (stable on ties:
-  # vote order), then tokenless branches in their existing order.
+  # vote order), then only the first tokenless branch in vote order.
+  # Any later tokenless branch would be shadowed by the unconditional
+  # catch-all at its declaration position, so it is dropped.
   var tokenOrder: seq[int] = @[]
   for i in 0 ..< clusters.len:
     if branchTokens[i].len > 0:
@@ -1147,9 +1159,15 @@ proc routerManifestFor*(clusters: seq[ConsensusCluster],
       dec j
     tokenOrder[j] = idx
   var order = tokenOrder
+  var keptTokenless = false
   for i in 0 ..< clusters.len:
-    if branchTokens[i].len == 0:
+    if branchTokens[i].len == 0 and not keptTokenless:
       order.add(i)
+      keptTokenless = true
+  if order.len < 2:
+    return (false, newJObject(), @["router induction needs at " &
+      "least 2 routes after dropping shadowed tokenless branches, got " &
+      $order.len])
   var nodes: seq[JsonNode] = @[]
   var routes: seq[JsonNode] = @[]
   for declIdx, branchIdx in order:

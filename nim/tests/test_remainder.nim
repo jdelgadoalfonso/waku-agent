@@ -60,7 +60,9 @@ proc convergingGraph(joinKey: string): JsonNode =
   %*{"name": "converge", "abi": 1, "nodes": [
     {"name": "route", "kind": "router", "inKeys": ["message"],
      "needs": ["llm"],
-     "routes": [{"label": "a", "dst": "a_first"},
+     "routes": [{"label": "a", "dst": "a_first",
+                 "when": {"key": "message", "op": "eq",
+                          "value": "a"}},
                 {"label": "b", "dst": "b_first"}]},
     {"name": "a_first", "kind": "llm", "inKeys": ["message"],
      "outKey": "aonly", "needs": ["llm"],

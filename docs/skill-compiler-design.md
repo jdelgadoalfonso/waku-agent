@@ -254,13 +254,17 @@ text mode can be found.
 
 A route carries an optional `when` condition with a key, an op and a value. The
 catalog is closed: `len_gt` and `len_lt` compare the key's string length with an
-integer, and `eq` and `contains` compare the string with a string. The generated
-router evaluates the conditions in declaration order, and the first match wins.
+integer, and `eq` and `contains` compare the string with a string (`contains`
+matches a whole word, case-insensitively). The generated router evaluates
+the conditions in declaration order, and the first match wins.
 
-When no condition matches, the router asks the model to answer exactly one
-declared label, with `max_tokens: 32`. An answer outside the declared set becomes
-an error envelope that names the label it received, never a silent default. A
-route without `when` is reachable only through that fallback.
+When no condition matches and no unconditional route exists, the router asks
+the model to answer exactly one declared label, with `max_tokens: 32`. An
+answer outside the declared set becomes an error envelope that names the label
+it received, never a silent default. A route without `when` is an unconditional
+catch-all: emitted as a deterministic return at its declaration position (the
+validator allows at most one, and only last), so a message matching no earlier
+route takes it without any model call.
 
 Because the fallback is a model call, every router declares `needs: ["llm"]`, and
 the validator refuses a router without it. The host refuses `llmComplete` for a

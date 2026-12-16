@@ -93,10 +93,14 @@ An llm node flows to the next node in the array. A router branches and
 must carry a non-empty "routes" array of {"label", "dst"} objects: the
 label is unique inside the node, the dst is a node name or "END". A route
 may add "when": {"key", "op", "value"} with op one of "len_gt",
-"len_lt" (integer value), "eq", "contains" (string value). Routes are
-tried in declaration order and the first match wins; when none matches, a
-model call picks one of the declared labels — which is why the router
-needs "llm".
+"len_lt" (integer value), "eq", "contains" (string value;
+contains matches a whole word, case-insensitively). Routes are
+tried in declaration order and the first match wins. A route may omit
+"when" only as the single last route: it is then an
+unconditional catch-all — a message matching no earlier route takes it
+deterministically and no model call is consulted. When every route
+carries a "when" and none matches, a model call picks one of the
+declared labels — which is why the router needs "llm".
 
 "message" (what the user typed) and "mem_text" (recalled memory) are
 always readable. Every other key a node reads must be the outKey of a node

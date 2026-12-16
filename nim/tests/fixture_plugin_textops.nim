@@ -146,7 +146,9 @@ proc waku_plugin_describe(): cstring
      "inKeys": ["upper"], "outKey": "summary", "needs": ["llm"]},
     {"name": "pick_long", "kind": "router",
      "inKeys": ["summary"], "outKey": "", "needs": [],
-     "routes": [{"label": "long", "dst": "expand"},
+     "routes": [{"label": "long", "dst": "expand",
+                 "when": {"key": "summary", "op": "len_gt",
+                          "value": 120}},
                 {"label": "short", "dst": "END"}]},
     {"name": "expand", "kind": "tool",
      "inKeys": ["summary"], "outKey": "expanded", "needs": []}

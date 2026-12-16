@@ -3515,6 +3515,11 @@ suite "T7a the graph draft and its prompt":
     assert "self_inventory" in skillToolNames
     for toolName in skillToolNames:
       assert "\"" & toolName & "\"" in skillGraphDraftPrompt(), toolName
+    # Catch-all honesty: a no-when route is a deterministic
+    # unconditional catch-all, not a silent LLM-fallback label.
+    assert "unconditional catch-all" in skillGraphDraftPrompt()
+    assert "single last route" in skillGraphDraftPrompt()
+    assert "when none matches, a" notin skillGraphDraftPrompt()
 
 suite "T7a2 the dashboard's own draft backend":
   test "a configured provider wires a draft that is a model call":

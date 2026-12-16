@@ -17,8 +17,9 @@
 ## The generated router therefore keeps its chosen fallback label in a
 ## per-plugin memo keyed by (handle, node), and the second call hands that
 ## label over instead of paying for a second model call that could also
-## disagree with the first. Declarative `when` conditions still run first on
-## every call: they are cheap and authoritative. One handle slot bounds the
+## disagree with the first. Declarative `when` conditions and
+## unconditional no-`when` routes still run first on every call: they
+## are cheap and authoritative. One handle slot bounds the
 ## memo — handles are monotonic per run, so a different handle is a
 ## different run and drops what the previous one decided.
 
@@ -192,8 +193,12 @@ proc genCondition(r: SkillRoute): string =
 proc genRouterNode(n: SkillNode): string =
   ## Generate the case branch for a router node — the hybrid model:
   ## declarative `when` conditions in declaration order (first match
-  ## wins); if none matches, an LLM call picks one declared label and
-  ## an answer outside the set is a loud error, never a silent default.
+  ## wins); a route without `when` is an unconditional return at its
+  ## declaration position, so it becomes a deterministic catch-all and
+  ## the LLM fallback is never consulted once it is reached. If no
+  ## condition matches and no unconditional route exists, an LLM call
+  ## picks one declared label and an answer outside the set is a loud
+  ## error, never a silent default.
   result = "  of " & escapeNimString(n.name) & ":\n"
   if n.routes.len == 0:
     return result & "    return errEnvelope(\"router has no routes\")\n"
@@ -201,9 +206,15 @@ proc genRouterNode(n: SkillNode): string =
     if r.hasWhen:
       result.add("    if " & genCondition(r) & ":\n")
       result.add(routeEnvelope(r.label))
+    else:
+      # No condition: deterministic catch-all at its declaration
+      # position. Routes after it are unreachable (first-match-wins
+      # applies uniformly).
+      result.add("    return okRoute(" & escapeNimString(r.label) & ")\n")
   # One fallback decision per (handle, node): this same function runs twice
   # for one router visit (node fn, then route fn), so the second call hands
-  # the decision over. Conditions above stay first and authoritative.
+  # the decision over. Conditions and unconditional routes above stay first
+  # and authoritative.
   result.add("    if handle == routeMemoHandle and routeMemo.hasKey(" &
     escapeNimString(n.name) & "):\n")
   result.add("      return okRoute(routeMemo[" &
@@ -245,7 +256,7 @@ proc genRouterNode(n: SkillNode): string =
     escapeNimString(n.name & " fallback returned unknown route label '") &
     " & label & \"'\")\n")
 
-const skillTemplateVersion* = 6
+const skillTemplateVersion* = 7
   ## Bump whenever the generated Nim template changes. The value lives
   ## beside the template it versions and is folded into the compile
   ## cache key (`skillCacheHash` in skillcache.nim), so a template

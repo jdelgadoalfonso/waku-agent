@@ -96,8 +96,9 @@ type
 
   SkillRoute* = object
     ## One validated route. `hasWhen` false means the route carries no
-    ## condition — in the hybrid model the LAST unconditional route is
-    ## still reached only through the LLM fallback, never by default.
+    ## condition: it emits an unconditional return at its declaration
+    ## position (a deterministic catch-all for induced routers, where
+    ## tokenless branches are declared last), never the LLM fallback.
     label*: string
     dst*: string
     hasWhen*: bool
@@ -229,6 +230,8 @@ proc parseRoutes(def: JsonNode, nodeName: string,
                  nodeNames: seq[string]): seq[SkillRoute] =
   ## Validate routes: array of {label, dst, when?}, labels unique,
   ## dst ∈ {END, manifest nodes}, conditions from the closed catalog.
+  ## A no-`when` route is an unconditional return at its declaration
+  ## position, so at most one is allowed and it must be last.
   let arr = def.jget("routes")
   if arr.kind == JNull or arr.kind != JArray or arr.len == 0:
     raise newException(SkillGraphError,
@@ -256,6 +259,22 @@ proc parseRoutes(def: JsonNode, nodeName: string,
     route.label = label.getStr()
     route.dst = dst.getStr()
     result.add(route)
+  # A no-`when` route returns unconditionally where it is declared, so
+  # every route after it would be shadowed. Keep first-match-wins honest
+  # with the validator: at most one unconditional route, and only last.
+  var noWhenLabels: seq[string] = @[]
+  for r in result:
+    if not r.hasWhen:
+      noWhenLabels.add(r.label)
+  if noWhenLabels.len > 1:
+    raise newException(SkillGraphError,
+      "skill graph node '" & nodeName & "': routes '" &
+      noWhenLabels.join("', '") &
+      "' without when; only the last route may omit when")
+  if noWhenLabels.len == 1 and result[^1].hasWhen:
+    raise newException(SkillGraphError,
+      "skill graph node '" & nodeName & "': route '" & noWhenLabels[0] &
+      "' without when must be the last route")
 
 proc buildAdjacency(nodes: seq[SkillNode]): Table[string, seq[string]] =
   ## The one edge model, shared with `buildPluginGraph` (S13a):
