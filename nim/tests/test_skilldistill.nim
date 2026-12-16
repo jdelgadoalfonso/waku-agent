@@ -779,8 +779,17 @@ suite "skill distillation subsequence alignment (S12)":
 
   test "aligned rescues when the exact cluster is loop-only":
     let loopRun = @[llmEv(), toolEv("run_graph"), llmEv()]
+    # Two more clean supporters with unique signatures (copies of
+    # runA would form a translatable exact cluster and preempt
+    # the aligned rescue): 4 supporters of 7 run window.
+    let tailRun = @[llmEv(), aTool("search_web", %*{"query": "t"}), llmEv(),
+      aTool("fetch_url", %*{"url": "u"}),
+      aTool("fetch_url", %*{"url": "v"}), llmEv()]
+    let longRun = @[llmEv(), aTool("search_web", %*{"query": "l"}), llmEv(),
+      aTool("fetch_url", %*{"url": "u"}), llmEv(),
+      aTool("gmail_search", %*{"query": "g"}), llmEv()]
     let (ok, manifest, problems) = distilledManifestFor(
-      aEvents(@[loopRun, loopRun, runA, runB, runC]),
+      aEvents(@[loopRun, loopRun, runA, runB, runC, tailRun, longRun]),
       stampName = "greeter", manifestName = "greeter", bodyHash = "abc123")
     assert ok, $problems
     assert manifest.jget("nodes").len == 3
@@ -866,12 +875,9 @@ suite "skill distillation subsequence alignment (S12)":
       llmEv(), aTool("gmail_search", %*{"query": "g"})]
     let ambA = @[llmEv(), aTool("search_web", %*{"query": "cats"}), llmEv(),
       aTool("search_web", %*{"query": "alpha"}), llmEv()]
-    let ambB = @[llmEv(), aTool("search_web", %*{"query": "cats"}), llmEv(),
-      aTool("search_web", %*{"query": "beta"}), llmEv()]
     let execs = @[recOfS12("unrelated words", cleanP),
       recOfS12("unrelated words", cleanQ),
-      recOfS12("unrelated words", ambA),
-      recOfS12("unrelated words", ambB)]
+      recOfS12("unrelated words", ambA)]
     var found: ConsensusCluster
     var have = false
     for c in alignedClusters(execs):
@@ -879,10 +885,11 @@ suite "skill distillation subsequence alignment (S12)":
         found = c
         have = true
     assert have
-    # ambA/ambB bind greedily to the first (cats) search, but the
-    # second search (alpha/beta) is an equally clean embedding
-    # with a different fold: neither supports. The literal folds
-    # only from the two unambiguous executions.
+    # ambA binds greedily to the first (cats) search, but the
+    # second search (alpha) is an equally clean embedding with a
+    # different fold: it does not support. The literal folds only
+    # from the two unambiguous executions (2 of the 3-execution
+    # window: still a strict majority).
     assert found.count == 2
     assert found.steps[1].litArgs.len == 1
     assert found.steps[1].litArgs[0].key == "query"
@@ -913,6 +920,30 @@ suite "skill distillation subsequence alignment (S12)":
     # trailing search cannot complete the candidate after it:
     # neither makes the binding ambiguous.
     assert found == 4
+
+  test "alignment: support must be a strict majority of the window":
+    proc majorityCount(runs: seq[seq[JsonNode]]): int =
+      var execs: seq[ExecutionRecord] = @[]
+      for run in runs:
+        let (ok, r) = executionRecord("greeter", run, replied = true)
+        assert ok
+        execs.add(r)
+      for c in alignedClusters(execs):
+        if c.signature == "llm>tool:search_web>llm":
+          return c.count
+      0
+    let gmailRun = @[llmEv(), aTool("gmail_search", %*{"query": "g"}),
+      llmEv()]
+    let fetchRun = @[llmEv(), aTool("fetch_url", %*{"url": "u"}), llmEv()]
+    let searchRun = @[llmEv(), aTool("search_web", %*{"query": "e"}),
+      llmEv(), aTool("fetch_url", %*{"url": "u"}), llmEv()]
+    # Two clean supporters (runA/runC; runB generates the
+    # candidate but is A1-disqualified) out of five: a minority.
+    assert majorityCount(@[runA, runB, runC, gmailRun, fetchRun]) == 0
+    # Two of four is exactly half: not a majority either.
+    assert majorityCount(@[runA, runB, runC, gmailRun]) == 0
+    # Three of five (runB disqualified by the A1 rule): kept.
+    assert majorityCount(@[runA, runB, runC, searchRun, gmailRun]) == 3
 
 suite "skill distillation router induction (S13b)":
 

@@ -771,8 +771,9 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
   ## S12: shared subsequences across executions of one skill.
   ## Candidates are the pairwise LCS results (length >= 2, never an
   ## exact execution signature — exact clusters are tried first),
-  ## kept when at least 2 executions carry them as a subsequence
-  ## with no tool/delegation step omitted between consecutive
+  ## kept when a strict majority of the windowed executions
+  ## carry them as a subsequence with no tool/delegation step
+  ## omitted between consecutive
   ## embedded candidate steps (llm steps may intervene): an
   ## execution that detours around an interior tool does not
   ## support the candidate, because emission would template the
@@ -894,7 +895,10 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
               ex.steps[emb[pos]].litArgs)
             argTaints[pos] = unionKeys(argTaints[pos],
               provKeysOf(ex.steps[emb[pos]]))
-      if support < 2:
+      # Strict majority of the windowed group: a minority
+      # subsequence is a detour some executions took, not the
+      # procedure. (Exact clusters keep their own >=2 rule.)
+      if support * 2 <= group.len:
         continue
       var steps = cand
       for pos in 0 ..< cand.len:
