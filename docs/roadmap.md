@@ -31,9 +31,9 @@ The full pi transcript lands in `.waku/outbox/delegate-*.log`; tune the budget
 with `WAKU_DELEGATE_TIMEOUT` (default 300s). The pi walkthrough is in
 [lab/pi-agent/](../lab/pi-agent/README.md).
 
-The rest are still deliberate **skeletons**: the intent is drawn so the diagram
-maps to something, but nothing is over-promised. They report "coming soon",
-and the dashboard's **Tools** tab lists them under **Coming soon**:
+Every box in the table below is live. The three tools behind
+`WAKU_EXPERIMENTAL` stay off until a person sets that switch, and the table
+names the switch for each tool:
 
 | Whiteboard box | Tool | Status |
 |---|---|---|

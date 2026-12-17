@@ -6,7 +6,7 @@
 Read this before opening a PR or filing an issue: most of what is already
 known-broken is below, and half of it already has a fix in flight.
 
-**Last updated:** 2026-12-10
+**Last updated:** 2026-12-17
 
 ---
 
@@ -82,17 +82,16 @@ things that *might* work.
 ## What is deliberately not built
 
 Not a framework, not multi-agent, not production — true of `waku/`, see
-[architecture.md](architecture.md). `hosted/` runs that same code as a
-deployment instead; spec 001 designs it, and none of it exists in this repo yet.
+[architecture.md](architecture.md). [`hosted/`](../hosted/README.md) runs the stock
+dashboard for many tenants on one Linux VM. Spec 001 group C does not exist yet:
+nobody has written the tenant firewall rules in `deploy/firewall.sh`.
 
 - **No Windows CI.** The Windows bugs so far (#140, #141, both fixed) were
   found by contributors, not by us. Every Windows claim in this repo is
   untested.
-- **The Nim port's live Google calls need a TLS build.** `gmail.nim`
-  (search/read/send behind `WAKU_GMAIL`/`WAKU_GMAIL_SEND`) and
-  `google_calendar.nim` (`list_events`) read their own `~/.waku/` token
-  via `google_auth.nim`. That build is `nimble buildTls`; a default build
-  has no TLS context, so `https://` is refused before any byte goes out.
+- **Live Google calls need a TLS-enabled build.** `make nim-build` builds with `-d:ssl -d:wakuTls`, so its binary can reach `https://` endpoints. A bare
+  `nimble build` inside `nim/` has no TLS context and refuses every `https://` call before any byte goes out. `gmail.nim` (search/read/send behind
+  `WAKU_GMAIL`/`WAKU_GMAIL_SEND`) and `google_calendar.nim` (`list_events`) read their own `~/.waku/` token via `google_auth.nim`.
 
 - **The judge evals are not in CI.** `make gate` runs deterministic evals at
   100% plus a judge threshold, and CI runs only the first half. The judge tier
@@ -102,12 +101,13 @@ deployment instead; spec 001 designs it, and none of it exists in this repo yet.
 
 ## Open questions
 
-1. **Where the memory pillar ends and Waku Memory begins.** This repo's
-   memory is local and yours; Waku Memory is the same memory across agents,
-   a paid hosted service. The README does not yet say either plainly.
-   Hosted waku adds a third case (tenant memory on the operator's VM, still
-   that tenant's own directory); what it keeps is unwritten until spec 001
-   records it.
+1. **What hosted waku keeps after a tenant leaves.** The
+   [README](../README.md#connect-waku-memory) states the first boundary plainly:
+   this repository stores memory locally, and Waku Memory stores the memory a
+   person shares across agents. [`hosted/`](../hosted/README.md) stores a tenant's
+   memory in the tenant's own directory on the operator's VM. Spec 001 does not
+   yet record what the operator keeps after a tenant leaves, and task C of
+   spec 001 does not yet free the tenant's disk on deletion.
 
 ## Not in the repo
 
