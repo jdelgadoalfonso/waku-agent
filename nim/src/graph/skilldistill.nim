@@ -522,6 +522,13 @@ proc consensusToManifest*(cluster: ConsensusCluster,
   if cluster.steps.len == 0:
     return (false, newJObject(), @["consensus cluster for skill '" &
       cluster.skill & "' has no steps to emit"])
+  ## Prior-arg refusal lives here, at emission, on folded provenance:
+  ## unanimity across the cluster is the predicate, so a per-execution
+  ## support-level skip would decide before the fold exists and would
+  ## break exact/aligned parity. A cluster whose folded provenance
+  ## carries psStepArg refuses by name below; non-unanimous entries
+  ## drop out of the fold and template legacy with literalization
+  ## still vetoed by argTaints.
   for i, step in cluster.steps:
     case step.kind
     of skTool:
