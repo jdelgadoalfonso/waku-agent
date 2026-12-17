@@ -21,10 +21,11 @@
 ## When no exact-signature cluster translates, S12 subsequence
 ## alignment offers shared candidates (a step sequence at least 2
 ## executions carry with no tool/delegation omitted between its
-## steps and none after the last bound step; trailing llm steps,
-## the reply, are tolerated); steps outside the candidate are
-## divergent branch behavior, left for later router induction —
-## never silently claimed as covered.
+## bound steps, none before the first bound step, and none after
+## the last bound step; llm steps outside the bound steps are
+## tolerated anywhere); steps outside the candidate are divergent
+## branch behavior, left for later router induction — never
+## silently claimed as covered.
 ##
 ## Honest limits of the current trace shape: llm response text is
 ## recorded only as a bounded excerpt (<=1000 runes, flagged
@@ -839,12 +840,14 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
   ## Candidates are the pairwise LCS results (length >= 2, never an
   ## exact execution signature — exact clusters are tried first),
   ## kept when a strict majority of the windowed executions
-  ## carry them as a subsequence with no tool/delegation step
-  ## omitted between consecutive
-  ## embedded candidate steps (llm steps may intervene): an
-  ## execution that detours around an interior tool does not
-  ## support the candidate, because emission would template the
-  ## later steps as if they followed the earlier ones directly.
+  ## carry them as a subsequence with full coverage: no
+  ## tool/delegation step omitted between its bound steps, none
+  ## before the first bound step, and none after the last bound
+  ## step; llm steps outside the bound steps are tolerated anywhere.
+  ## An execution that detours around an interior, prefix or
+  ## trailing tool does not support the candidate, because emission
+  ## would template the bound steps as if they followed each other
+  ## directly.
   ## Binding follows `embeddingPositions`: a candidate ending in an
   ## llm step binds that final llm to the execution's LAST llm (so
   ## a tool/delegation between the bound prefix and that final llm
@@ -857,6 +860,10 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
   ## suffix binding already binds the last llm, so only tools after
   ## that last llm trigger; for tool/delegation-ending candidates
   ## any later tool round triggers.
+  ## Support also requires the embedding to start at the execution
+  ## start modulo llm steps: any tool/delegation step before the
+  ## first bound embedding position (`emb[0]`) disqualifies. Llm
+  ## steps before it (preamble iterations) are tolerated.
   ## Support also requires the bound embedding to be
   ## unambiguous at every tool/delegation step: when another
   ## occurrence of the same tool could take that step (the
@@ -966,6 +973,13 @@ proc alignedClusters*(executions: seq[ExecutionRecord]):
           if interiorOmission:
             break
         if interiorOmission:
+          continue
+        var prefixTool = false
+        for k in 0 ..< emb[0]:
+          if ex.steps[k].kind in {skTool, skDelegate}:
+            prefixTool = true
+            break
+        if prefixTool:
           continue
         var trailingTool = false
         for k in emb[^1] + 1 ..< ex.steps.len:
