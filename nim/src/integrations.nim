@@ -51,9 +51,9 @@
 ##   from `data/providers.toml` plus the rows `data/integrations.toml` marks
 ##   for Python, which is why it names notion, treg and typesafe but never
 ##   obsidian). A per-port string would break that. The READ half IS ported: `google_calendar.nim` answers
-##   `list_events` from the signed-in primary calendar, so the sentence a
-##   Nim user reads on screen overstates the WRITE path only. See
-##   `nim/README.md` and `docs/integrations.md`.
+##   `list_events` from every signed-in Google calendar, primary first, so
+##   the sentence a Nim user reads on screen overstates the WRITE path only.
+##   See `nim/README.md` and `docs/integrations.md`.
 ##
 ## Name mapping for the underscored Python helpers: `_configured` is
 ## `fieldConfigured`, `_status` is `integrationStatus` and `_positive_int`

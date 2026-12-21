@@ -84,9 +84,9 @@ It runs through the normal harness, so it animates on the dashboard like any tur
 
 ## Mirror created events to Google Calendar
 
-**This is the frozen half's section.** The Nim binary reads the signed-in
-primary calendar and keeps every new event in its own local database; it does
-not write to Google Calendar. The local SQLite database and `calendar.ics` stay
+**This is the frozen half's section.** The Nim binary reads every signed-in
+Google calendar, primary first, and keeps every new event in its own local
+database; it does not write to Google Calendar. The local SQLite database and `calendar.ics` stay
 authoritative. To also write `create_event` results to Google Calendar, install
 the opt-in extra and configure
 [Application Default Credentials](https://cloud.google.com/docs/authentication/provide-credentials-adc):
