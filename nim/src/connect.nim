@@ -38,7 +38,14 @@ const
     ## What `waku connect` accepts, in registry order.
 
   googleScope* = "https://www.googleapis.com/auth/calendar.events.readonly"
-    ## The one read-only scope the calendar's client sources request.
+    ## The read-only scope that lets the calendar client read events on a
+    ## known calendar.
+
+  googleCalendarListScope* =
+    "https://www.googleapis.com/auth/calendar.readonly"
+    ## The metadata scope `calendarList.list` requires to enumerate the
+    ## user's calendars, so the read can cover all of them instead of only
+    ## the `primary` alias it already knows.
 
   gmailScopes* = @["https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.send"]
@@ -165,9 +172,11 @@ proc googleClient*(home: string): tuple[found: bool, client: JsonNode,
   return (false, newJNull(), "")
 
 proc googleConsentScopes*(): seq[string] =
-  ## What one consent asks for: the calendar's read scope plus Gmail's, so a
-  ## single click covers both capabilities.
-  @[googleScope] & gmailScopes
+  ## What one consent asks for: both calendar read scopes (events plus
+  ## calendar metadata) plus Gmail's, so a single click covers both
+  ## capabilities. A token minted before the metadata scope existed keeps
+  ## working through the `primary` fallback until the user reconnects.
+  @[googleScope, googleCalendarListScope] & gmailScopes
 
 
 proc googleAuthUrl*(client: JsonNode, redirectUri: string,

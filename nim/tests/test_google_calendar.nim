@@ -56,6 +56,15 @@ proc emptyAnswer(url: string): tuple[status: int, text: string] =
 proc itemsBody(entries: seq[JsonNode]): string =
   $ %*{"items": entries}
 
+proc withPrimaryCalendarList(events: Answer): Answer =
+  ## Route a one-calendar account: `calendarList` answers the primary
+  ## entry, every other URL goes to the events answer the test scripted.
+  result = proc(url: string): tuple[status: int, text: string] {.closure.} =
+    if "/users/me/calendarList" in url:
+      return (200, itemsBody(@[%*{"id": "ana@example.com",
+        "summary": "ana@example.com", "primary": true}]))
+    events(url)
+
 # 2026-10-28T10:38:12Z, the instant the port's own connect wrote in the
 # Gmail tests. Madrid is +01:00 then, so the local day is 2026-10-28 too.
 const nowUnix = 1793183892'i64
@@ -85,6 +94,17 @@ suite "google calendar: the window and the URL":
     assert "singleEvents=true" in url
     assert "orderBy=startTime" in url
     assert url.endsWith("maxResults=20")
+
+  test "a non-primary calendar ID is percent-encoded in the events path":
+    let url = eventsUrl("2026-10-28T00:00:00+01:00", "2026-10-29T00:00:00+01:00",
+      20, "team@example.com")
+    assert "/calendars/team%40example.com/events?" in url
+
+  test "calendarList asks for a full page and carries the page token encoded":
+    assert calendarListUrl() ==
+      "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=250"
+    # `encodeUrl` writes a query space as `+`, which decodes back to one.
+    assert calendarListUrl("next page").endsWith("&pageToken=next+page")
 
 suite "google calendar: the token refresh it shares with Gmail":
 
@@ -148,11 +168,15 @@ suite "google calendar: what each failure reads as":
   test "a signed-in calendar with nothing in it says which window was read":
     let (home, db) = freshHome("waku-gcal-empty")
     tokenFile(home, nowUnix + 3600)
-    let rec = newRecorder(emptyAnswer)
+    let rec = newRecorder(withPrimaryCalendarList(emptyAnswer))
     assert listGoogleEvents(rec.fetchOf(), home, nowUnix, "2026-10-28",
       "2026-10-28") == "No Google Calendar events between 2026-10-28 and 2026-10-28."
-    assert rec.calls[0].bearer == "access-1"
-    assert rec.calls[0].meth == "GET"
+    assert rec.calls.len == 2
+    assert "/users/me/calendarList" in rec.calls[0].url
+    assert rec.calls[1].bearer == "access-1"
+    assert rec.calls[1].meth == "GET"
+    assert "/calendars/ana@example.com/events" in
+      rec.calls[1].url.replace("%40", "@")
     db.close()
     removeDir(home)
 
@@ -176,10 +200,16 @@ suite "google calendar: what each failure reads as":
     let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
       if "oauth2" in url:
         return (200, """{"access_token": "access-2", "expires_in": 3600}""")
+      if "/users/me/calendarList" in url:
+        return (200, itemsBody(@[%*{"id": "ana@example.com",
+          "summary": "ana@example.com", "primary": true}]))
       (200, """{"items": []}"""))
     discard listGoogleEvents(rec.fetchOf(), home, nowUnix)
     assert "oauth2.googleapis.com/token" in rec.calls[0].url.replace("%2F", "/").replace("%3A", ":")
+    assert rec.calls.len == 3
+    assert "/users/me/calendarList" in rec.calls[1].url
     assert rec.calls[1].bearer == "access-2"
+    assert rec.calls[2].bearer == "access-2"
     let saved = parseJson(readFile(home / "google-token.json"))
     assert saved["token"].getStr() == "access-2"
     assert saved["expiry"].kind == JInt
@@ -238,9 +268,10 @@ suite "list_events: every connected source, labelled":
     let (home, db) = freshHome("waku-gcal-both")
     tokenFile(home, nowUnix + 3600)
     discard db.createEvent(home, "Dentist", "2026-10-28T09:00")
-    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
-      (200, itemsBody(@[%*{"summary": "Reunión",
-        "start": {"dateTime": "2026-10-28T20:00:00+01:00"}}])))
+    let rec = newRecorder(withPrimaryCalendarList(
+      proc(url: string): tuple[status: int, text: string] =
+        (200, itemsBody(@[%*{"summary": "Reunión",
+          "start": {"dateTime": "2026-10-28T20:00:00+01:00"}}]))))
     let text = listEventsComposed(db, home, rec.fetchOf(), nowUnix, "2026-10-28",
       "2026-10-28")
     assert text == "From Google Calendar:\n" &
@@ -254,9 +285,10 @@ suite "list_events: every connected source, labelled":
     let (home, db) = freshHome("waku-gcal-home")
     tokenFile(home, nowUnix + 3600)
     writeIcs(home, "Dentist", "2026-10-28T09:00", "2026-10-28T10:00", "")
-    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
-      (200, itemsBody(@[%*{"summary": "Reunión",
-        "start": {"dateTime": "2026-10-28T20:00:00+01:00"}}])))
+    let rec = newRecorder(withPrimaryCalendarList(
+      proc(url: string): tuple[status: int, text: string] =
+        (200, itemsBody(@[%*{"summary": "Reunión",
+          "start": {"dateTime": "2026-10-28T20:00:00+01:00"}}]))))
     let text = makeListEventsToolFromHome(home, rec.fetchOf(),
       proc(): int64 = nowUnix).fn(%*{"start": "2026-10-28",
         "end": "2026-10-28"})
@@ -272,12 +304,13 @@ suite "list_events: every connected source, labelled":
     ## Google was read, so "no events" is never mistaken for "not looked at".
     let (home, db) = freshHome("waku-gcal-checked")
     tokenFile(home, nowUnix + 3600)
-    let rec = newRecorder(emptyAnswer)
+    let rec = newRecorder(withPrimaryCalendarList(emptyAnswer))
     let text = listEventsComposed(db, home, rec.fetchOf(), nowUnix, "2026-10-28",
       "2026-10-28")
     assert text == "No events found between 2026-10-28 and 2026-10-28." &
       " Checked: Google Calendar, waku's local calendar."
-    assert rec.calls.len == 1
+    assert rec.calls.len == 2
+    assert "/users/me/calendarList" in rec.calls[0].url
     db.close()
     removeDir(home)
 
@@ -291,17 +324,127 @@ suite "list_events: every connected source, labelled":
     db.close()
     removeDir(home)
 
-  test "a Google failure is reported, never silently an empty day":
+  test "a Google failure is reported beside the local rows, never hidden":
     let (home, db) = freshHome("waku-gcal-fail")
     tokenFile(home, nowUnix + 3600)
+    discard db.createEvent(home, "Dentist", "2026-10-28T09:00")
     let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
       (401, """{"error": {"message": "Invalid Credentials"}}"""))
-    let text = listEventsComposed(db, home, rec.fetchOf(), nowUnix)
-    assert text == "No events found. Checked: Google Calendar, waku's local calendar."
-    # The section stays out (there are no rows to show), but the tool did look:
-    # a broken token must not read as a clear calendar, and the model can see
-    # the failure in the call's own reply only through this line's wording.
-    assert not text.contains("Reunión")
+    let text = listEventsComposed(db, home, rec.fetchOf(), nowUnix,
+      "2026-10-28", "2026-10-28")
+    assert text == "From Google Calendar:\n" &
+      "Google Calendar unavailable (HTTP 401: Invalid Credentials)\n\n" &
+      "From waku's local calendar (events waku created):\n" &
+      "- Dentist: 2026-10-28T09:00 → 2026-10-28T10:00"
+    # Two spent calls: the calendar list (refused) and the primary-alias
+    # fallback (refused the same way) — one unavailable line, not two.
+    assert rec.calls.len == 2
+    assert "/users/me/calendarList" in rec.calls[0].url
+    assert "/calendars/primary/events" in rec.calls[1].url
+    db.close()
+    removeDir(home)
+
+  test "every Google calendar is read, primary first and labelled":
+    let (home, db) = freshHome("waku-gcal-all-calendars")
+    tokenFile(home, nowUnix + 3600)
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      if "/users/me/calendarList" in url:
+        return (200, itemsBody(@[
+          %*{"id": "work@example.com", "summary": "Work"},
+          %*{"id": "ana@example.com", "summary": "ana@example.com",
+            "primary": true}]))
+      if "work" in url:
+        return (200, itemsBody(@[%*{"summary": "Sprint review",
+          "start": {"dateTime": "2026-10-28T18:00:00+01:00"}}]))
+      (200, itemsBody(@[%*{"summary": "Reunión",
+        "start": {"dateTime": "2026-10-28T20:00:00+01:00"}}])))
+    let text = listEventsComposed(db, home, rec.fetchOf(), nowUnix,
+      "2026-10-28", "2026-10-28")
+    assert text == "From Google Calendar:\n" &
+      "[Primary]\n" &
+      "Reunión | 2026-10-28T20:00:00+01:00\n\n" &
+      "[Work]\n" &
+      "Sprint review | 2026-10-28T18:00:00+01:00"
+    assert rec.calls.len == 3
+    assert "/users/me/calendarList" in rec.calls[0].url
+    assert "/calendars/ana@example.com/events" in
+      rec.calls[1].url.replace("%40", "@")
+    assert "/calendars/work@example.com/events" in
+      rec.calls[2].url.replace("%40", "@")
+    db.close()
+    removeDir(home)
+
+  test "calendarList pagination is followed before any events are read":
+    let (home, db) = freshHome("waku-gcal-paged")
+    tokenFile(home, nowUnix + 3600)
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      if "pageToken=next+page" in url:
+        return (200, itemsBody(@[%*{"id": "work@example.com",
+          "summary": "Work"}]))
+      if "/users/me/calendarList" in url:
+        return (200, $ %*{"items": @[%*{"id": "ana@example.com",
+          "summary": "ana@example.com", "primary": true}],
+          "nextPageToken": "next page"})
+      if "work" in url:
+        return (200, itemsBody(@[%*{"summary": "Sprint review",
+          "start": {"dateTime": "2026-10-28T18:00:00+01:00"}}]))
+      (200, itemsBody(@[%*{"summary": "Reunión",
+        "start": {"dateTime": "2026-10-28T20:00:00+01:00"}}])))
+    let text = listEventsComposed(db, home, rec.fetchOf(), nowUnix,
+      "2026-10-28", "2026-10-28")
+    assert text == "From Google Calendar:\n" &
+      "[Primary]\n" &
+      "Reunión | 2026-10-28T20:00:00+01:00\n\n" &
+      "[Work]\n" &
+      "Sprint review | 2026-10-28T18:00:00+01:00"
+    assert rec.calls.len == 4
+    assert "/users/me/calendarList?maxResults=250" in rec.calls[0].url
+    assert "pageToken=next+page" in rec.calls[1].url
+    db.close()
+    removeDir(home)
+
+  test "one calendar failing does not hide the calendars that answered":
+    let (home, db) = freshHome("waku-gcal-partial")
+    tokenFile(home, nowUnix + 3600)
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      if "/users/me/calendarList" in url:
+        return (200, itemsBody(@[
+          %*{"id": "work@example.com", "summary": "Work"},
+          %*{"id": "ana@example.com", "summary": "ana@example.com",
+            "primary": true}]))
+      if "work" in url:
+        return (403, """{"error": {"message": "No access to this calendar"}}""")
+      (200, itemsBody(@[%*{"summary": "Reunión",
+        "start": {"dateTime": "2026-10-28T20:00:00+01:00"}}])))
+    let text = listEventsComposed(db, home, rec.fetchOf(), nowUnix,
+      "2026-10-28", "2026-10-28")
+    assert text == "From Google Calendar:\n" &
+      "[Primary]\n" &
+      "Reunión | 2026-10-28T20:00:00+01:00\n\n" &
+      "[Work] Google Calendar unavailable (HTTP 403: No access to this calendar)"
+    assert rec.calls.len == 3
+    db.close()
+    removeDir(home)
+
+  test "a refused calendar list still reads primary, failure kept visible":
+    ## A token minted before the metadata scope existed cannot list
+    ## calendars. The known `primary` alias still reads, and the refusal
+    ## rides above its events instead of silently narrowing the account
+    ## to one calendar.
+    let (home, db) = freshHome("waku-gcal-fallback")
+    tokenFile(home, nowUnix + 3600)
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      if "/users/me/calendarList" in url:
+        return (403, """{"error": {"message": "Insufficient Permission"}}""")
+      (200, itemsBody(@[%*{"summary": "Reunión",
+        "start": {"dateTime": "2026-10-28T20:00:00+01:00"}}])))
+    let text = listEventsComposed(db, home, rec.fetchOf(), nowUnix,
+      "2026-10-28", "2026-10-28")
+    assert text == "From Google Calendar:\n" &
+      "Google Calendar unavailable (HTTP 403: Insufficient Permission)\n\n" &
+      "Reunión | 2026-10-28T20:00:00+01:00"
+    assert rec.calls.len == 2
+    assert "/calendars/primary/events" in rec.calls[1].url
     db.close()
     removeDir(home)
 
@@ -310,14 +453,16 @@ suite "list_events: the tool wiring":
   test "home decides whether Google is a candidate, and the clock is injected":
     let (home, db) = freshHome("waku-gcal-tool")
     tokenFile(home, nowUnix + 3600)
-    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
-      (200, itemsBody(@[%*{"summary": "Reunión",
-        "start": {"dateTime": "2026-10-28T20:00:00+01:00"}}])))
+    let rec = newRecorder(withPrimaryCalendarList(
+      proc(url: string): tuple[status: int, text: string] =
+        (200, itemsBody(@[%*{"summary": "Reunión",
+          "start": {"dateTime": "2026-10-28T20:00:00+01:00"}}]))))
     let tool = makeListEventsTool(db, home, rec.fetchOf(),
       proc(): int64 = nowUnix)
     let text = tool.fn(%*{"start": "2026-10-28", "end": "2026-10-28"})
     assert text.startsWith("From Google Calendar:\nReunión")
-    assert "timeMin=2026-10-28T00%3A00%3A00%2B01%3A00" in rec.calls[0].url
+    assert "/users/me/calendarList" in rec.calls[0].url
+    assert "timeMin=2026-10-28T00%3A00%3A00%2B01%3A00" in rec.calls[1].url
     db.close()
     removeDir(home)
 

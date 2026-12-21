@@ -332,9 +332,9 @@ proc listEventsComposedFromLocal*(local, home: string,
 proc listEventsComposed*(db: DbConn, home: string, googleFetch: GoogleHttpFn,
     nowUnix: int64, start = "", finish = "", limit = 20): string =
   ## Port of `list_events`: every connected source, labelled, plus the sentence
-  ## naming which ones were consulted. The Google section contributes only real
-  ## rows, so "No events found. Checked: ..." stays a true statement about
-  ## calendars that were actually read.
+  ## naming which ones were consulted. The Google section contributes real rows
+  ## or an explicit failure; only an empty Google day is folded into the
+  ## "No events found. Checked: ..." summary.
   listEventsComposedFromLocal(localEvents(db, start, finish, limit), home,
     googleFetch, nowUnix, start, finish, limit)
 
