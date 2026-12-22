@@ -231,7 +231,7 @@ Each tool card shows `cost_usd` and the provider when the result carries them
 not offer, and the system prompt says not to call them; hosted containers set
 it to treg's `balance` and `resources_list`, which the relay refuses.
 
-### Capability requests: local drafts and bounded duplicate checks
+### Capability requests: local drafts, duplicate checks and CLI publication
 
 The always-registered `capability_request` tool drafts a missing capability as
 one JSON document under `.waku/capability-requests/<request-id>.json` through
@@ -252,9 +252,28 @@ evidence. The store can mark a `draft` or `checked` request rejected and keeps
 the document. The bundled `capability-request` skill recognizes an explicit
 feature request or a concrete goal blocked by an absent tool, and it keeps
 transient failures, missing configuration and denied permissions out of
-drafts. The `waku capability-request list`, `show`, `reject` and `check`
-commands inspect, reject or check local drafts; GitHub publication is not
-built yet, and no publication action exists in the model registry.
+drafts.
+
+The shared publisher (`publishCapabilityRequest` in
+`nim/src/capability_requests.nim`) validates eligibility, applies a repository
+override atomically before preview and confirmation, writes the issue body to
+a private 0600 temp file, and calls `gh issue create` directly without a shell.
+A `checked` request with `new` or `related` needs only confirmation; `duplicate`
+needs `--allow-duplicate`; `draft` or `unknown` needs `--allow-unchecked`;
+`rejected` and `publish_unknown` refuse. A successful run records the URL,
+number, target, content hash, source and timestamp in `published`, and a later
+attempt returns that URL without starting `gh`. A failed run, unparseable
+success output or missing `gh` failure after start records `publish_unknown`
+and never retries automatically; a reload-and-compare freshness guard refuses
+to overwrite a request changed during the process call. `reconcile` searches
+the stored target for the hidden request id and accepts exactly one matching
+issue; `resolve` records a validated `https://github.com/<target>/issues/<n>`
+URL or returns the request to `draft` with `--not-created`. The CLI
+(`publish`, `reconcile`, `resolve`) shares this service; the `waku
+capability-request publish` command previews the exact repository, title, body
+and evidence, requires an interactive terminal, and never takes a bypass flag.
+No publication action exists in the model registry, and the dashboard
+publication panel is pending T6.
 
 ### A skill can compile to a plugin
 

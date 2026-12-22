@@ -65,5 +65,7 @@ whether to inspect, reject or publish a draft. A person can inspect local
 drafts with `waku capability-request list` and
 `waku capability-request show <request-id>`, check one with
 `waku capability-request check <request-id>`, and reject one with
-`waku capability-request reject <request-id>`. Tell the person the draft path
-and that nothing was published.
+`waku capability-request reject <request-id>`. A person can publish a
+reviewed request through the CLI with `waku capability-request publish
+<request-id>`, and reconcile or resolve an uncertain result with `reconcile`
+and `resolve`. Tell the person the draft path and that nothing was published.

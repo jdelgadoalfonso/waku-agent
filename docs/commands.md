@@ -33,6 +33,9 @@ From the repo root, write `./nim/waku <command>`; from inside `nim/`, write
 | `waku capability-request show <request-id>` | print one local capability request's metadata and issue body |
 | `waku capability-request reject <request-id>` | mark a local capability request rejected without deleting it |
 | `waku capability-request check <request-id>` | run the bounded read-only duplicate check (requires `WAKU_GH_TOOL=1` and a configured model; publishes nothing) |
+| `waku capability-request publish <request-id>` | show the exact repository, title, body and duplicate evidence, then publish after an interactive confirmation (requires `WAKU_GH_TOOL=1`; supports `--repo owner/name`, `--allow-unchecked` and `--allow-duplicate`) |
+| `waku capability-request reconcile <request-id>` | search the target repository for a `publish_unknown` request and record the one matching issue (requires `WAKU_GH_TOOL=1`) |
+| `waku capability-request resolve <request-id>` | manually record a `publish_unknown` result with `--url <issue-url>` or return it to draft with `--not-created` |
 
 In the dashboard chat, `/connect google` and `/connect waku-memory` do the same
 as their `waku connect` commands, and `/help` lists the graph workflows.

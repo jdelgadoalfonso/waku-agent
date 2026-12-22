@@ -30,6 +30,7 @@ import ../src/config
 import ../src/db
 import ../src/delegation
 import ../src/gateway
+import ../src/github
 import ../src/integrations
 import ../src/mcp
 import ../src/memory
@@ -595,6 +596,20 @@ proc captureRun(body: proc(): int): tuple[code: int, outText, errText: string] =
   result.errText = readFile(errPath)
   removeDir(dir)
 
+proc withNonTtyStdin(body: proc(): int): int =
+  ## Redirect fd 0 to /dev/null so `stdinIsTty` is false regardless of
+  ## how the test runner invoked this suite.
+  let savedIn = posix.dup(0)
+  let devNull = posix.open("/dev/null".cstring, O_RDONLY)
+  doAssert savedIn >= 0 and devNull >= 0
+  doAssert posix.dup2(devNull, 0) >= 0
+  discard posix.close(devNull)
+  try:
+    result = body()
+  finally:
+    discard posix.dup2(savedIn, 0)
+    discard posix.close(savedIn)
+
 proc fileHashes(home: string): seq[string] =
   for path in walkDirRec(home):
     if fileExists(path):
@@ -607,13 +622,17 @@ const
   capId2 = "cr_0000000000000002"
   capMissingId = "cr_0000000000000099"
   capGenericUsage =
-    "Usage: waku capability-request list|show <request-id>|reject <request-id>|check <request-id>"
+    "Usage: waku capability-request list|show <request-id>|reject <request-id>|check <request-id>|publish <request-id>|reconcile <request-id>|resolve <request-id>"
   capShowUsage = "Usage: waku capability-request show <request-id>"
   capRejectUsage = "Usage: waku capability-request reject <request-id>"
   capCheckUsage = "Usage: waku capability-request check <request-id>"
+  capPublishUsage = "Usage: waku capability-request publish <request-id> [--repo owner/name] [--allow-unchecked] [--allow-duplicate]"
+  capReconcileUsage = "Usage: waku capability-request reconcile <request-id>"
+  capResolveUsage = "Usage: waku capability-request resolve <request-id> --url <issue-url>|--not-created"
 
 proc seedCapabilityRequest(home, requestId, state, title: string,
-    target = "o/r", body = "Body.\n", publication: JsonNode = nil): string =
+    target = "o/r", body = "Body.\n", publication: JsonNode = nil,
+    dedupe: JsonNode = nil): string =
   let dir = home / "capability-requests"
   createDir(dir)
   result = dir / (requestId & ".json")
@@ -633,7 +652,7 @@ proc seedCapabilityRequest(home, requestId, state, title: string,
   doc["issue_body"] = %body
   doc["created_at"] = %"2000-01-01T00:00:00Z"
   doc["updated_at"] = %"2000-01-01T00:00:00Z"
-  doc["dedupe"] = newJNull()
+  doc["dedupe"] = if dedupe.isNil: newJNull() else: dedupe
   doc["publication"] = if publication.isNil: newJNull() else: publication
   writeFile(result, pretty(doc, 2) & "\n")
 
@@ -910,7 +929,7 @@ suite "Phase 1 capability-request CLI":
     check help.code == 0
     check help.errText == ""
     check "  capability-request\n" in help.outText
-    check "  waku capability-request list|show <request-id>|reject <request-id>|check <request-id>\n" in help.outText
+    check "  waku capability-request list|show <request-id>|reject <request-id>|check <request-id>|publish <request-id>|reconcile <request-id>|resolve <request-id>\n" in help.outText
     let mcp = captureRun(proc(): int = runCommand(@["mcp"], home))
     check mcp.code == 0
     check mcp.errText == ""
@@ -995,3 +1014,261 @@ suite "Phase 2 capability-request CLI":
     check run.code == 1
     check run.outText == ""
     check run.errText == capCheckUsage & "\n"
+
+suite "Phase 3 capability-request CLI":
+  test "confirmStreamsTty requires stdin and stdout ttys":
+    check confirmStreamsTty(true, true)
+    check not confirmStreamsTty(true, false)
+
+  test "publish with GitHub disabled prints exact refusal and keeps bytes":
+    let saved = scrubEnv(["WAKU_GH_TOOL", "WAKU_GH_REPO"])
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-publish-disabled")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    discard seedCapabilityRequest(home, capId1, "checked", "Add RSS",
+      dedupe = %*{"verdict": "new", "candidates": []})
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCommand(@["capability-request", "publish", capId1], home))
+    check run.code == 1
+    check run.outText == ""
+    check run.errText == "Publication unavailable: GitHub tool is " &
+      "disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved.\n"
+    check fileHashes(home) == before
+
+  test "publish missing overrides name the needed flag without calls or writes":
+    let home = freshHome("waku-cli-cap-publish-override")
+    defer: removeDir(home)
+    var calls = 0
+    let run: GhRunner = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      inc calls
+      (true, "https://github.com/o/r/issues/7")
+    let seams = CapabilityRequestSeams(ghEnabled: true, ghRun: run,
+      now: proc(): string {.closure.} = "2026-12-22T12:00:00Z")
+    discard seedCapabilityRequest(home, capId1, "draft", "Add RSS")
+    let before = fileHashes(home)
+    let unchecked = captureRun(proc(): int =
+      runCapabilityRequestCmd(home, @["publish", capId1], seams))
+    check unchecked.code == 1
+    check unchecked.outText == ""
+    check unchecked.errText == "Capability request '" & capId1 &
+      "' has no completed check or an unknown verdict; pass " &
+      "--allow-unchecked to publish it anyway. Nothing was sent.\n"
+    check calls == 0
+    check fileHashes(home) == before
+    discard seedCapabilityRequest(home, capId2, "checked", "Add PDF",
+      dedupe = %*{"verdict": "duplicate", "candidates": []})
+    let beforeDup = fileHashes(home)
+    let duplicate = captureRun(proc(): int =
+      runCapabilityRequestCmd(home, @["publish", capId2], seams))
+    check duplicate.code == 1
+    check duplicate.outText == ""
+    check duplicate.errText == "Capability request '" & capId2 &
+      "' has verdict duplicate; pass --allow-duplicate to publish it " &
+      "anyway. Nothing was sent.\n"
+    check calls == 0
+    check fileHashes(home) == beforeDup
+
+  test "publish reconcile and resolve reject unknown flags with usage":
+    let home = freshHome("waku-cli-cap-p3-usage")
+    defer: removeDir(home)
+    discard seedCapabilityRequest(home, capId1, "draft", "Add RSS")
+    let before = fileHashes(home)
+    let cases = @[
+      (@["publish"], capPublishUsage),
+      (@["publish", capId1, "--bogus"], capPublishUsage),
+      (@["publish", capId1, "--repo"], capPublishUsage),
+      (@["reconcile"], capReconcileUsage),
+      (@["reconcile", capId1, "extra"], capReconcileUsage),
+      (@["resolve"], capResolveUsage),
+      (@["resolve", capId1], capResolveUsage),
+      (@["resolve", capId1, "--url"], capResolveUsage),
+      (@["resolve", capId1, "--url", "https://github.com/o/r/issues/7",
+        "--not-created"], capResolveUsage)
+    ]
+    for (args, usage) in cases:
+      let run = captureRun(proc(): int =
+        runCapabilityRequestCmd(home, args))
+      check run.code == 1
+      check run.outText == ""
+      check run.errText == usage & "\n"
+    check fileHashes(home) == before
+
+  test "publish prints preview then accepts confirmation and records published":
+    let home = freshHome("waku-cli-cap-publish-ok")
+    defer: removeDir(home)
+    let path = seedCapabilityRequest(home, capId1, "checked", "Add RSS",
+      dedupe = %*{"verdict": "related", "candidates": [{
+        "number": 7, "url": "https://github.com/o/r/issues/7",
+        "state": "closed", "title": "Read RSS",
+        "reason": "overlaps on feeds"}]})
+    var calls: seq[seq[string]] = @[]
+    let runner: GhRunner = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      calls.add(argv)
+      (true, "https://github.com/o/r/issues/42")
+    let seams = CapabilityRequestSeams(
+      ghEnabled: true, ghRun: runner,
+      now: proc(): string {.closure.} = "2026-12-22T12:00:00Z",
+      confirm: proc(): bool {.closure.} = true)
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCapabilityRequestCmd(home, @["publish", capId1], seams))
+    check run.code == 0
+    check run.outText == "Repository: o/r\nTitle: Add RSS\n\nBody.\n\n" &
+      "Evidence: related (1 candidates)\n" &
+      "#7 [closed] Read RSS — overlaps on feeds\n" &
+      "  https://github.com/o/r/issues/7\n" &
+      "Published: https://github.com/o/r/issues/42\n"
+    check run.errText == ""
+    check calls.len == 1
+    check calls[0].len == 9
+    check calls[0][0 .. 7] == @["gh", "issue", "create", "--repo", "o/r",
+      "--title", "Add RSS", "--body-file"]
+    check calls[0][8].startsWith(home / "capability-requests" /
+      "publish-body-")
+    check calls[0][8].endsWith(".md")
+    check not fileExists(calls[0][8])
+    let stored = parseJson(readFile(path))
+    check stored["state"].getStr() == "published"
+    check stored["publication"]["url"].getStr() ==
+      "https://github.com/o/r/issues/42"
+    check stored["publication"]["number"].getInt() == 42
+    check stored["publication"]["target_repo"].getStr() == "o/r"
+    check stored["publication"]["source"].getStr() == "cli"
+    check stored["publication"]["published_at"].getStr() ==
+      "2026-12-22T12:00:00Z"
+    check stored["updated_at"].getStr() == "2026-12-22T12:00:00Z"
+    check fileHashes(home).len == before.len
+
+  test "publish dispatch leaves ghRun nil so PATH-empty refuses before tty":
+    let saved = scrubEnv(["WAKU_GH_TOOL", "WAKU_GH_REPO"])
+    let home = freshHome("waku-cli-cap-publish-nogh")
+    let savedPath = getEnv("PATH")
+    var run: tuple[code: int, outText, errText: string]
+    var before: seq[string] = @[]
+    var after: seq[string] = @[]
+    try:
+      putEnv("WAKU_HOME", home)
+      putEnv("WAKU_GH_TOOL", "1")
+      discard seedCapabilityRequest(home, capId1, "checked", "Add RSS",
+        dedupe = %*{"verdict": "new", "candidates": []})
+      before = fileHashes(home)
+      putEnv("PATH", "")
+      run = captureRun(proc(): int =
+        withNonTtyStdin(proc(): int =
+          runCommand(@["capability-request", "publish", capId1], home)))
+      after = fileHashes(home)
+    finally:
+      putEnv("PATH", savedPath)
+      restoreEnv(saved)
+      removeDir(home)
+    check run.code == 1
+    check run.outText == ""
+    check run.errText == "The gh CLI is not installed. Install it " &
+      "(brew install gh) and run `gh auth login`.\n"
+    check after == before
+
+  test "publish cancellation prints Cancelled and leaves bytes unchanged":
+    let home = freshHome("waku-cli-cap-publish-cancel")
+    defer: removeDir(home)
+    discard seedCapabilityRequest(home, capId1, "checked", "Add RSS",
+      dedupe = %*{"verdict": "new", "candidates": []})
+    var calls = 0
+    let runner: GhRunner = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      inc calls
+      (true, "https://github.com/o/r/issues/42")
+    let seams = CapabilityRequestSeams(
+      ghEnabled: true, ghRun: runner,
+      confirm: proc(): bool {.closure.} = false)
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCapabilityRequestCmd(home, @["publish", capId1], seams))
+    check run.code == 0
+    check run.outText == "Repository: o/r\nTitle: Add RSS\n\nBody.\n\n" &
+      "Evidence: new (0 candidates)\n" &
+      "Cancelled. No issue was created.\n"
+    check run.errText == ""
+    check calls == 0
+    check fileHashes(home) == before
+
+  test "reconcile and resolve update publish_unknown through the CLI":
+    let home = freshHome("waku-cli-cap-reconcile")
+    defer: removeDir(home)
+    let path = seedCapabilityRequest(home, capId1, "publish_unknown",
+      "Add RSS", publication = %*{"attempted_at":
+        "2026-12-22T11:00:00Z", "target_repo": "o/r",
+        "content_hash": "h", "source": "cli", "error": "network down"})
+    var seenArgv: seq[string] = @[]
+    let runner: GhRunner = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      seenArgv = argv
+      (true, "[{\"number\": 7, \"title\": \"Add RSS\", \"state\": \"OPEN\", \"author\": {\"login\": \"a\"}, \"updatedAt\": \"2026-12-20T00:00:00Z\", \"url\": \"https://github.com/o/r/issues/7\"}]")
+    let seams = CapabilityRequestSeams(ghEnabled: true, ghRun: runner,
+      now: proc(): string {.closure.} = "2026-12-22T12:00:00Z")
+    let run = captureRun(proc(): int =
+      runCapabilityRequestCmd(home, @["reconcile", capId1], seams))
+    check run.code == 0
+    check run.outText == "Reconciled capability request " & capId1 &
+      ": published https://github.com/o/r/issues/7\n"
+    check run.errText == ""
+    check seenArgv == @["gh", "issue", "list", "--search=" & capId1,
+      "--state", "all", "--repo", "o/r", "--limit", "50", "--json",
+      "number,title,state,author,updatedAt,url"]
+    let stored = parseJson(readFile(path))
+    check stored["state"].getStr() == "published"
+    check stored["publication"]["source"].getStr() == "reconcile"
+    check stored["publication"]["resolved_at"].getStr() ==
+      "2026-12-22T12:00:00Z"
+
+    let home2 = freshHome("waku-cli-cap-resolve")
+    defer: removeDir(home2)
+    let path2 = seedCapabilityRequest(home2, capId1, "publish_unknown",
+      "Add RSS", publication = %*{"attempted_at":
+        "2026-12-22T11:00:00Z", "target_repo": "o/r",
+        "content_hash": "h", "source": "cli", "error": "network down"})
+    let seams2 = CapabilityRequestSeams(
+      now: proc(): string {.closure.} = "2026-12-22T12:00:00Z")
+    let resolved = captureRun(proc(): int =
+      runCapabilityRequestCmd(home2, @["resolve", capId1, "--url",
+        "https://github.com/o/r/issues/9"], seams2))
+    check resolved.code == 0
+    check resolved.outText == "Resolved capability request " & capId1 &
+      ": published https://github.com/o/r/issues/9\n"
+    check resolved.errText == ""
+    let stored2 = parseJson(readFile(path2))
+    check stored2["state"].getStr() == "published"
+    check stored2["publication"]["number"].getInt() == 9
+    check stored2["publication"]["source"].getStr() == "manual"
+
+    let home3 = freshHome("waku-cli-cap-resolve-not-created")
+    defer: removeDir(home3)
+    let path3 = seedCapabilityRequest(home3, capId1, "publish_unknown",
+      "Add RSS", publication = %*{"attempted_at":
+        "2026-12-22T11:00:00Z", "target_repo": "o/r",
+        "content_hash": "h", "source": "cli", "error": "network down"})
+    let notCreated = captureRun(proc(): int =
+      runCapabilityRequestCmd(home3, @["resolve", capId1,
+        "--not-created"], seams2))
+    check notCreated.code == 0
+    check notCreated.outText == "Resolved capability request " & capId1 &
+      ": not created (state draft).\n"
+    check notCreated.errText == ""
+    let stored3 = parseJson(readFile(path3))
+    check stored3["state"].getStr() == "draft"
+    check stored3["publication"]["not_created"].getBool()
+    check stored3["publication"]["source"].getStr() == "manual"
+
+    let beforeBad = fileHashes(home3)
+    let badUrl = captureRun(proc(): int =
+      runCapabilityRequestCmd(home3, @["resolve", capId1, "--url",
+        "https://github.com/other/repo/issues/9"], seams2))
+    check badUrl.code == 1
+    check badUrl.outText == ""
+    check badUrl.errText == "Capability request '" & capId1 &
+      "' is in state 'draft' and cannot be resolved. Only " &
+      "publish_unknown requests can be resolved. Nothing was saved.\n"
+    check fileHashes(home3) == beforeBad

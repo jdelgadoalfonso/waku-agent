@@ -16,6 +16,9 @@ import std/syncio
 import std/sysrand
 import std/times
 
+when defined(posix):
+  import std/posix
+
 import ./atomicwrite
 import ./github
 import ./loop
@@ -36,6 +39,7 @@ type
   CapabilityRequestIdGen* = proc(): string {.closure.}
   CapabilityRequestClock* = proc(): string {.closure.}
   CapabilityRequestWrite* = proc(path, data: string) {.closure.}
+  CapabilityConfirm* = proc(): bool {.closure.}
   CapabilityRequestSeams* = object
     ## Nil fields use the production implementation. Tests inject the
     ## random id generator, the clock and the atomic-write boundary.
@@ -48,6 +52,7 @@ type
     model*: string
     clientError*: string
     observer*: Observer
+    confirm*: CapabilityConfirm
 
 proc nowUtcIso(): string =
   ## Same UTC ISO convention as `integrations.nim` (`...Z`, seconds).
@@ -804,8 +809,622 @@ proc checkCapabilityRequest*(home, requestId: string,
   result.doc = latest
 
 const
+  publishDisabledMessage =
+    "Publication unavailable: GitHub tool is disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved."
+  publishNeedsTerminalMessage =
+    "Publication requires an interactive terminal. Nothing was sent."
+  ghNotInstalledMessage =
+    "The gh CLI is not installed. Install it (brew install gh) and run `gh auth login`."
+
+type
+  CapabilityPublishOpts* = object
+    allowUnchecked*: bool
+    allowDuplicate*: bool
+    repoOverride*: string
+    source*: string
+
+  CapabilityPublishOutcome* = object
+    ok*: bool
+    ready*: bool
+    alreadyPublished*: bool
+    cancelled*: bool
+    publishUnknown*: bool
+    requestId*: string
+    url*: string
+    path*: string
+    error*: string
+    doc*: JsonNode
+
+  CapabilityReconcileOutcome* = object
+    ok*: bool
+    requestId*: string
+    url*: string
+    matches*: int
+    path*: string
+    error*: string
+    doc*: JsonNode
+
+  CapabilityResolveOutcome* = object
+    ok*: bool
+    requestId*: string
+    url*: string
+    path*: string
+    error*: string
+    doc*: JsonNode
+
+proc confirmStreamsTty*(stdinTty, stdoutTty: bool): bool =
+  stdinTty and stdoutTty
+
+proc stdinIsTty(): bool =
+  when defined(posix):
+    confirmStreamsTty(isatty(0) != 0, isatty(1) != 0)
+  else:
+    false
+
+proc publicationAttemptId(doc: JsonNode): string =
+  doc.jget("publication").jget("attempt_id").getStr()
+
+proc outcomeWriteError(path, detail: string): string =
+  "Could not save publication outcome at " & path & ": " & detail & ". The durable attempt blocks retries; run reconcile before trying again."
+
+proc publishSource(opts: CapabilityPublishOpts): string =
+  let source = opts.source.strip()
+  if source.len > 0: source else: "cli"
+
+proc parseIssueUrl(text, targetRepo: string): tuple[ok: bool, url: string, number: int] =
+  ## First stdout token that is the target repo's /issues/<positive int> URL.
+  let prefix = "https://github.com/" & targetRepo & "/issues/"
+  for token in text.splitWhitespace():
+    if not token.startsWith(prefix):
+      continue
+    let tail = token[prefix.len .. ^1]
+    if tail.len == 0:
+      continue
+    var digits = true
+    for c in tail:
+      if c notin {'0' .. '9'}:
+        digits = false
+        break
+    if not digits:
+      continue
+    var number = 0
+    try:
+      number = parseInt(tail)
+    except ValueError:
+      continue
+    if number <= 0:
+      continue
+    return (true, token, number)
+  (false, "", 0)
+
+proc prepareCapabilityPublish*(home, requestId: string,
+    opts: CapabilityPublishOpts,
+    seams: CapabilityRequestSeams = CapabilityRequestSeams()):
+    CapabilityPublishOutcome =
+  ## Eligibility, repository override and pre-spawn validation. This
+  ## proc never calls the runner; it applies a valid repository override
+  ## atomically before preview or confirmation and returns a ready plan.
+  result = CapabilityPublishOutcome(requestId: requestId, doc: newJNull())
+  if not isValidRequestId(requestId):
+    result.error = invalidIdError(requestId)
+    return
+  let loaded = loadCapabilityRequest(home, requestId)
+  result.path = loaded.path
+  if not loaded.ok:
+    result.error = loaded.error
+    return
+  var doc = loaded.doc
+  let storedTitle = doc.jget("title").getStr()
+  let storedBody = doc.jget("issue_body").getStr()
+  if storedTitle.len < 1 or storedTitle.len > capabilityRequestMaxTitleBytes or storedTitle.find('\n') >= 0 or storedTitle.find('\r') >= 0:
+    result.error = "Invalid stored capability request: title must be 1-120 UTF-8 bytes with no newline. Nothing was sent."; return
+  if storedBody.len == 0 or storedBody.len > capabilityRequestBodyMaxBytes:
+    result.error = "Invalid stored capability request: issue_body must be nonempty and at most 8000 bytes. Nothing was sent."; return
+  let overrideRepo = opts.repoOverride.strip()
+  if overrideRepo.len > 0 and not validRepo(overrideRepo):
+    result.error = "'" & overrideRepo & "' is not a valid repo — use the owner/name form, e.g. octocat/Hello-World. Nothing was sent."; return
+  let storedTarget = doc.jget("target_repo").getStr()
+  let overrideDiffers = overrideRepo.len > 0 and overrideRepo != storedTarget
+  let state = doc.jget("state").getStr("draft")
+  if state == "published":
+    if overrideDiffers:
+      result.error = "Capability request '" & requestId & "' is already published to " & storedTarget & "; repository override to " & overrideRepo & " does not apply. Nothing was sent."
+      return
+    let url = publishedUrl(doc)
+    if url.len > 0:
+      result.ok = true
+      result.alreadyPublished = true
+      result.url = url
+      result.doc = doc
+      return
+    result.error = "Capability request '" & requestId &
+      "' is published but has no recorded URL. Nothing was sent."
+    return
+  if state == "rejected":
+    result.error = "Capability request '" & requestId &
+      "' is rejected and cannot be published. Nothing was sent."
+    return
+  if state == "publish_unknown":
+    result.error = "Capability request '" & requestId &
+      "' has an uncertain publication result (publish_unknown); run " &
+      "reconcile before publishing again. Nothing was sent."
+    return
+  if state notin ["draft", "checked"]:
+    result.error = "Capability request '" & requestId & "' is in state '" &
+      state & "' and cannot be published. Nothing was sent."
+    return
+
+  if not seams.ghEnabled:
+    result.error = publishDisabledMessage
+    result.doc = doc
+    return
+  let targetRepo = if overrideDiffers: overrideRepo else: storedTarget
+  if not validRepo(targetRepo):
+    result.error = "'" & targetRepo &
+      "' is not a valid repo — use the owner/name form, e.g. " &
+      "octocat/Hello-World. Nothing was sent."
+    result.doc = doc
+    return
+  if seams.ghRun.isNil and findExe("gh").len == 0:
+    result.error = ghNotInstalledMessage
+    result.doc = doc
+    return
+
+  let currentState = if overrideDiffers: "draft" else: doc.jget("state").getStr("draft")
+  var verdict = ""
+  if currentState == "checked":
+    let dedupe = doc.jget("dedupe")
+    if dedupe.kind == JObject:
+      verdict = dedupe.jget("verdict").getStr()
+  if verdict == "duplicate":
+    if not opts.allowDuplicate:
+      result.error = "Capability request '" & requestId &
+        "' has verdict duplicate; pass --allow-duplicate to publish it " &
+        "anyway. Nothing was sent."
+      result.doc = doc
+      return
+  elif verdict notin ["new", "related"]:
+    if not opts.allowUnchecked:
+      result.error = "Capability request '" & requestId &
+        "' has no completed check or an unknown verdict; pass " &
+        "--allow-unchecked to publish it anyway. Nothing was sent."
+      result.doc = doc
+      return
+
+  if overrideDiffers:
+    doc["target_repo"] = %overrideRepo
+    doc["dedupe"] = newJNull()
+    doc["state"] = %"draft"
+    doc["updated_at"] = %nowStamp(seams)
+    try:
+      writeDoc(loaded.path, pretty(doc, 2) & "\n", seams)
+    except IOError, OSError:
+      result.error = writeFailure(loaded.path, getCurrentExceptionMsg())
+      return
+
+  result.ok = true
+  result.ready = true
+  result.doc = doc
+
+proc recordPublishUnknown(home, requestId, path: string, baseDoc: JsonNode,
+    targetRepo, hash, source, detail, stamp: string,
+    seams: CapabilityRequestSeams): CapabilityPublishOutcome =
+  result = CapabilityPublishOutcome(requestId: requestId, doc: baseDoc,
+    path: path, publishUnknown: true)
+  let safeDetail = if detail.strip().len > 0: detail.strip()
+                   else: "gh issue create failed"
+  var latest = baseDoc
+  latest["state"] = %"publish_unknown"
+  latest["publication"] = %*{
+    "attempted_at": stamp,
+    "target_repo": targetRepo,
+    "content_hash": hash,
+    "source": source,
+    "error": safeDetail
+  }
+  latest["updated_at"] = %stamp
+  try:
+    writeDoc(path, pretty(latest, 2) & "\n", seams)
+  except IOError, OSError:
+    result.error = outcomeWriteError(path, getCurrentExceptionMsg())
+    return
+  result.doc = latest
+  result.error = "Publication result is uncertain (publish_unknown): " &
+    ensureSentence(safeDetail) &
+    " Run reconcile to check whether the issue was created."
+
+proc executePublication(home, requestId: string, doc: JsonNode, path: string,
+    opts: CapabilityPublishOpts,
+    seams: CapabilityRequestSeams): CapabilityPublishOutcome =
+  result = CapabilityPublishOutcome(requestId: requestId, doc: doc,
+    path: path)
+  let targetRepo = doc.jget("target_repo").getStr()
+  let title = doc.jget("title").getStr()
+  let body = doc.jget("issue_body").getStr()
+  let source = publishSource(opts)
+  let hash = capabilityContentHash(doc)
+  let pre = loadCapabilityRequest(home, requestId)
+  if not pre.ok or pre.doc.jget("state").getStr() != doc.jget("state").getStr() or pre.doc.jget("updated_at").getStr() != doc.jget("updated_at").getStr() or capabilityContentHash(pre.doc) != hash:
+    result.error = "Capability request '" & requestId & "' changed before publication started. Nothing was sent."; return
+  let stamp = nowStamp(seams); let attemptId = newId(seams); var claimed = pre.doc
+  claimed["state"] = %"publish_unknown"
+  claimed["publication"] = %*{"attempt_id": attemptId, "attempted_at": stamp, "target_repo": targetRepo, "content_hash": hash, "source": source, "phase": "started"}
+  claimed["updated_at"] = %stamp
+  try: writeDoc(pre.path, pretty(claimed, 2) & "\n", seams)
+  except IOError, OSError: result.error = writeFailure(pre.path, getCurrentExceptionMsg()); return
+  let claimCheck = loadCapabilityRequest(home, requestId)
+  if not claimCheck.ok or publicationAttemptId(claimCheck.doc) != attemptId:
+    result.error = "Capability request '" & requestId & "' was claimed by another publication before this attempt started. Nothing was sent."; return
+  claimed = claimCheck.doc
+  var tempPath = ""
+  try:
+    tempPath = createPrivateTemp(capabilityRequestDir(home),
+      "publish-body-", ".md", body)
+  except IOError, OSError:
+    result.error = "Publication unavailable: could not create the private " &
+      "issue body file: " & getCurrentExceptionMsg() &
+      ". Nothing was sent."
+    return
+  let argv = @["gh", "issue", "create", "--repo", targetRepo,
+    "--title", title, "--body-file", tempPath]
+  var ok = false
+  var text = ""
+  try:
+    try:
+      if not seams.ghRun.isNil:
+        (ok, text) = seams.ghRun(argv)
+      else:
+        (ok, text) = liveGhRun(argv)
+    except CatchableError as exc:
+      ok = false
+      text = "gh issue create failed: " & errorText(exc)
+  finally:
+    discardStage(tempPath)
+
+  var parsed: tuple[ok: bool, url: string, number: int]
+  if ok:
+    parsed = parseIssueUrl(text, targetRepo)
+  let reloaded = loadCapabilityRequest(home, requestId)
+  if not reloaded.ok:
+    result.error = "Capability request '" & requestId &
+      "' changed while publication was running and could not be reloaded: " &
+      reloaded.error
+    return
+  if publicationAttemptId(reloaded.doc) != attemptId:
+    let url = publishedUrl(reloaded.doc)
+    result.error = if reloaded.doc.jget("state").getStr() == "published" and url.len > 0: "Capability request '" & requestId & "' changed while publication was running; another publication recorded " & url & ". Nothing was saved." else: "Capability request '" & requestId & "' changed while publication was running; another publication claimed the request. Nothing was saved."
+    return
+  let changed = reloaded.doc.jget("state").getStr() != claimed.jget("state").getStr() or reloaded.doc.jget("updated_at").getStr() != claimed.jget("updated_at").getStr() or capabilityContentHash(reloaded.doc) != hash
+  if changed:
+    if ok and parsed.ok:
+      var latest = reloaded.doc
+      latest["state"] = %"published"
+      latest["publication"] = %*{
+        "url": parsed.url,
+        "number": parsed.number,
+        "target_repo": targetRepo,
+        "content_hash": hash,
+        "source": source,
+        "published_at": stamp
+      }
+      try:
+        writeDoc(reloaded.path, pretty(latest, 2) & "\n", seams)
+      except IOError, OSError:
+        result.error = outcomeWriteError(reloaded.path, getCurrentExceptionMsg())
+        return
+      result.path = reloaded.path
+      result.doc = latest
+      result.url = parsed.url
+      result.error = "Capability request '" & requestId &
+        "' changed while publication was running. The issue was created; " &
+        "the publication record was saved and the other changes were kept."
+      return
+    let detail = if ok: "gh issue create returned no issue URL"
+                 elif text.strip().len > 0: text.strip()
+                 else: "gh issue create failed"
+    let safeDetail = if detail.strip().len > 0: detail.strip()
+                     else: "gh issue create failed"
+    var latest = reloaded.doc
+    latest["state"] = %"publish_unknown"
+    latest["publication"] = %*{
+      "attempted_at": stamp,
+      "target_repo": targetRepo,
+      "content_hash": hash,
+      "source": source,
+      "error": safeDetail
+    }
+    try:
+      writeDoc(reloaded.path, pretty(latest, 2) & "\n", seams)
+    except IOError, OSError:
+      result.error = outcomeWriteError(reloaded.path, getCurrentExceptionMsg())
+      return
+    result.path = reloaded.path
+    result.doc = latest
+    result.publishUnknown = true
+    result.error = "Capability request '" & requestId &
+      "' changed while publication was running. The publication result is " &
+      "uncertain (publish_unknown); the record was saved and the other " &
+      "changes were kept. Run reconcile to check whether the issue was created."
+    return
+
+  if ok:
+    if parsed.ok:
+      var latest = reloaded.doc
+      latest["state"] = %"published"
+      latest["publication"] = %*{
+        "url": parsed.url,
+        "number": parsed.number,
+        "target_repo": targetRepo,
+        "content_hash": hash,
+        "source": source,
+        "published_at": stamp
+      }
+      latest["updated_at"] = %stamp
+      try:
+        writeDoc(reloaded.path, pretty(latest, 2) & "\n", seams)
+      except IOError, OSError:
+        result.error = outcomeWriteError(reloaded.path, getCurrentExceptionMsg())
+        return
+      result.ok = true
+      result.url = parsed.url
+      result.doc = latest
+      result.path = reloaded.path
+      return
+    result = recordPublishUnknown(home, requestId, reloaded.path,
+      reloaded.doc, targetRepo, hash, source,
+      "gh issue create returned no issue URL", stamp, seams)
+    return
+
+  let detail = if text.strip().len > 0: text.strip()
+               else: "gh issue create failed"
+  result = recordPublishUnknown(home, requestId, reloaded.path, reloaded.doc,
+    targetRepo, hash, source, detail, stamp, seams)
+
+proc publishCapabilityRequest*(home, requestId: string,
+    opts: CapabilityPublishOpts = CapabilityPublishOpts(),
+    seams: CapabilityRequestSeams = CapabilityRequestSeams()):
+    CapabilityPublishOutcome =
+  ## Shared publisher used by the interactive CLI and the dashboard. It
+  ## validates eligibility, asks for confirmation through `seams.confirm`
+  ## (nil uses the production stdin prompt), writes the issue body to a
+  ## private 0600 temp file, calls `gh issue create` directly without a
+  ## shell, and records success or publish_unknown atomically.
+  result = CapabilityPublishOutcome(requestId: requestId, doc: newJNull())
+  let plan = prepareCapabilityPublish(home, requestId, opts, seams)
+  if not plan.ok or not plan.ready:
+    return plan
+
+  var accepted = false
+  if not seams.confirm.isNil:
+    try:
+      accepted = seams.confirm()
+    except CatchableError:
+      accepted = false
+  else:
+    if not stdinIsTty():
+      result.error = publishNeedsTerminalMessage
+      result.doc = plan.doc
+      result.path = plan.path
+      return
+    stdout.write("Publish to " &
+      plan.doc.jget("target_repo").getStr() & "? [y/N] ")
+    flushFile(stdout)
+    var line = ""
+    try:
+      line = stdin.readLine()
+    except CatchableError:
+      line = ""
+    let answer = line.strip().toLowerAscii()
+    accepted = answer == "y" or answer == "yes"
+  if not accepted:
+    result.ok = true
+    result.cancelled = true
+    result.requestId = requestId
+    result.doc = plan.doc
+    result.path = plan.path
+    return
+  result = executePublication(home, requestId, plan.doc, plan.path, opts,
+    seams)
+
+proc reconcileCapabilityRequest*(home, requestId: string,
+    seams: CapabilityRequestSeams = CapabilityRequestSeams()):
+    CapabilityReconcileOutcome =
+  ## Read-only GitHub search for a publish_unknown request. Exactly one
+  ## matching issue records published; zero, multiple, failed or
+  ## malformed results leave the stored bytes unchanged.
+  result = CapabilityReconcileOutcome(requestId: requestId, doc: newJNull())
+  if not isValidRequestId(requestId):
+    result.error = invalidIdError(requestId)
+    return
+  let loaded = loadCapabilityRequest(home, requestId)
+  result.path = loaded.path
+  if not loaded.ok:
+    result.error = loaded.error
+    return
+  let doc = loaded.doc
+  let attemptId = publicationAttemptId(doc)
+  let state = doc.jget("state").getStr("draft")
+  if state != "publish_unknown":
+    result.error = "Capability request '" & requestId & "' is in state '" &
+      state & "' and cannot be reconciled. Only publish_unknown requests " &
+      "can be reconciled. Nothing was saved."
+    return
+  if not seams.ghEnabled:
+    result.error = "Reconcile unavailable: GitHub tool is disabled (set " &
+      "WAKU_GH_TOOL=1 to enable it). Nothing was saved."
+    return
+  let targetRepo = doc.jget("target_repo").getStr()
+  if not validRepo(targetRepo):
+    result.error = "'" & targetRepo &
+      "' is not a valid repo — use the owner/name form, e.g. " &
+      "octocat/Hello-World. Nothing was saved."
+    return
+  let (argvOk, argv, refusal) = ghArgv("issue search", 0, targetRepo, 50,
+    query = requestId, state = "all")
+  if not argvOk:
+    result.error = refusal & " Nothing was saved."
+    return
+  var ok = false
+  var text = ""
+  try:
+    if not seams.ghRun.isNil:
+      (ok, text) = seams.ghRun(argv)
+    else:
+      (ok, text) = liveGhRun(argv)
+  except CatchableError as exc:
+    ok = false
+    text = errorText(exc)
+  if not ok:
+    let detail = if text.strip().len > 0: text.strip() else: "gh search failed"
+    result.error = "Reconcile unavailable: GitHub search failed: " &
+      ensureSentence(detail) &
+      " The request remains publish_unknown. Nothing was saved."
+    return
+  var rows: JsonNode
+  try:
+    rows = parseJson(if text.strip().len > 0: text else: "[]")
+  except JsonParsingError:
+    result.error = "Reconcile unavailable: GitHub returned malformed " &
+      "JSON. The request remains publish_unknown. Nothing was saved."
+    return
+  if rows.kind != JArray:
+    result.error = "Reconcile unavailable: GitHub returned malformed " &
+      "JSON. The request remains publish_unknown. Nothing was saved."
+    return
+  let fresh = loadCapabilityRequest(home, requestId)
+  if not fresh.ok or fresh.doc.jget("state").getStr() != "publish_unknown" or publicationAttemptId(fresh.doc) != attemptId or fresh.doc.jget("updated_at").getStr() != doc.jget("updated_at").getStr():
+    result.error = "Capability request '" & requestId & "' changed while reconciliation was running. Nothing was saved."; return
+  var matches: seq[tuple[url: string, number: int]] = @[]
+  let expectedUrlPrefix = "https://github.com/" & targetRepo & "/issues/"
+  for row in rows:
+    if row.kind != JObject:
+      continue
+    let numberNode = row.jget("number")
+    if numberNode.kind != JInt:
+      continue
+    let number = numberNode.getBiggestInt()
+    if number <= 0:
+      continue
+    let url = row.jget("url").getStr()
+    if not url.startsWith(expectedUrlPrefix):
+      continue
+    if not url.endsWith("/issues/" & $number):
+      continue
+    matches.add((url: url, number: int(number)))
+  result.matches = matches.len
+  if matches.len != 1:
+    result.error = "Reconcile found " & $matches.len &
+      " matching issues for capability request '" & requestId &
+      "'; expected exactly 1. The request remains publish_unknown. " &
+      "Nothing was saved."
+    return
+  let stamp = nowStamp(seams)
+  let match = matches[0]
+  var latest = fresh.doc
+  latest["state"] = %"published"
+  latest["publication"] = %*{
+    "url": match.url,
+    "number": match.number,
+    "source": "reconcile",
+    "resolved_at": stamp
+  }
+  latest["updated_at"] = %stamp
+  try:
+    writeDoc(loaded.path, pretty(latest, 2) & "\n", seams)
+  except IOError, OSError:
+    result.error = writeFailure(loaded.path, getCurrentExceptionMsg())
+    return
+  result.ok = true
+  result.url = match.url
+  result.doc = latest
+
+proc parseManualIssueUrl(url, targetRepo: string):
+    tuple[ok: bool, number: int] =
+  let prefix = "https://github.com/" & targetRepo & "/issues/"
+  if not url.startsWith(prefix):
+    return (false, 0)
+  let tail = url[prefix.len .. ^1]
+  if tail.len == 0:
+    return (false, 0)
+  for c in tail:
+    if c notin {'0' .. '9'}:
+      return (false, 0)
+  var number = 0
+  try:
+    number = parseInt(tail)
+  except ValueError:
+    return (false, 0)
+  if number <= 0:
+    return (false, 0)
+  (true, number)
+
+proc resolveCapabilityRequest*(home, requestId, url: string,
+    notCreated = false,
+    seams: CapabilityRequestSeams = CapabilityRequestSeams()):
+    CapabilityResolveOutcome =
+  ## Manual resolution for a publish_unknown request: either record the
+  ## exact issue URL in the stored target repository or return the
+  ## request to draft with a not-created assertion.
+  result = CapabilityResolveOutcome(requestId: requestId, doc: newJNull())
+  if not isValidRequestId(requestId):
+    result.error = invalidIdError(requestId)
+    return
+  let loaded = loadCapabilityRequest(home, requestId)
+  result.path = loaded.path
+  if not loaded.ok:
+    result.error = loaded.error
+    return
+  let doc = loaded.doc
+  let state = doc.jget("state").getStr("draft")
+  if state != "publish_unknown":
+    result.error = "Capability request '" & requestId & "' is in state '" &
+      state & "' and cannot be resolved. Only publish_unknown requests " &
+      "can be resolved. Nothing was saved."
+    return
+  if notCreated and url.strip().len > 0:
+    result.error = "Choose either --url or --not-created, not both. " &
+      "Nothing was saved."
+    return
+  let stamp = nowStamp(seams)
+  var latest = doc
+  if notCreated:
+    latest["state"] = %"draft"
+    latest["publication"] = %*{
+      "not_created": true,
+      "resolved_at": stamp,
+      "source": "manual"
+    }
+    latest["updated_at"] = %stamp
+  else:
+    let targetRepo = doc.jget("target_repo").getStr()
+    let parsed = parseManualIssueUrl(url, targetRepo)
+    if not parsed.ok:
+      result.error = "Invalid issue URL: expected https://github.com/" &
+        targetRepo & "/issues/<positive number>. Nothing was saved."
+      return
+    latest["state"] = %"published"
+    latest["publication"] = %*{
+      "url": url,
+      "number": parsed.number,
+      "source": "manual",
+      "resolved_at": stamp
+    }
+    latest["updated_at"] = %stamp
+  try:
+    writeDoc(loaded.path, pretty(latest, 2) & "\n", seams)
+  except IOError, OSError:
+    result.error = writeFailure(loaded.path, getCurrentExceptionMsg())
+    return
+  result.ok = true
+  result.doc = latest
+  if notCreated:
+    result.url = ""
+  else:
+    result.url = url
+
+const
   capabilityRequestCliUsage =
-    "Usage: waku capability-request list|show <request-id>|reject <request-id>|check <request-id>"
+    "Usage: waku capability-request list|show <request-id>|reject <request-id>|check <request-id>|publish <request-id>|reconcile <request-id>|resolve <request-id>"
 
 proc capabilityRequestListCmd(home: string): int =
   let listed = listCapabilityRequests(home)
@@ -880,12 +1499,159 @@ proc capabilityRequestCheckCmd(home: string, args: seq[string],
       stdout.writeLine("  " & c.jget("url").getStr())
   return 0
 
+proc printPublishPreview(doc: JsonNode) =
+  stdout.writeLine("Repository: " & doc.jget("target_repo").getStr())
+  stdout.writeLine("Title: " & doc.jget("title").getStr())
+  stdout.writeLine("")
+  let body = doc.jget("issue_body").getStr()
+  stdout.write(body)
+  if not body.endsWith("\n"):
+    stdout.writeLine("")
+  stdout.writeLine("")
+  var verdict = "unchecked"
+  var candidates: JsonNode = newJArray()
+  if doc.jget("state").getStr("draft") == "checked":
+    let dedupe = doc.jget("dedupe")
+    if dedupe.kind == JObject:
+      verdict = dedupe.jget("verdict").getStr()
+      if verdict.len == 0:
+        verdict = "unknown"
+      let stored = dedupe.jget("candidates")
+      if stored.kind == JArray:
+        candidates = stored
+    else:
+      verdict = "unknown"
+  stdout.writeLine("Evidence: " & verdict & " (" & $candidates.len &
+    " candidates)")
+  for c in candidates:
+    if c.kind == JObject:
+      stdout.writeLine("#" & $c.jget("number").getBiggestInt() & " [" &
+        c.jget("state").getStr() & "] " & c.jget("title").getStr() &
+        " — " & c.jget("reason").getStr())
+      stdout.writeLine("  " & c.jget("url").getStr())
+
+proc capabilityRequestPublishCmd(home: string, args: seq[string],
+    seams: CapabilityRequestSeams): int =
+  const usage = "Usage: waku capability-request publish <request-id> " &
+    "[--repo owner/name] [--allow-unchecked] [--allow-duplicate]"
+  var requestId = ""
+  var opts = CapabilityPublishOpts(source: "cli")
+  var i = 1
+  while i < args.len:
+    let arg = args[i]
+    case arg
+    of "--allow-unchecked":
+      opts.allowUnchecked = true
+    of "--allow-duplicate":
+      opts.allowDuplicate = true
+    of "--repo":
+      if i + 1 >= args.len or args[i + 1].startsWith("--") or
+          args[i + 1].strip().len == 0:
+        stderr.writeLine(usage)
+        return 1
+      inc i
+      opts.repoOverride = args[i]
+    else:
+      if arg.startsWith("-") or requestId.len > 0:
+        stderr.writeLine(usage)
+        return 1
+      requestId = arg
+    inc i
+  if requestId.len == 0:
+    stderr.writeLine(usage)
+    return 1
+  let plan = prepareCapabilityPublish(home, requestId, opts, seams)
+  if not plan.ok:
+    stderr.writeLine(plan.error)
+    return 1
+  if plan.alreadyPublished:
+    stdout.writeLine("Published: " & plan.url)
+    return 0
+  if not plan.ready:
+    stderr.writeLine("Publication unavailable. Nothing was sent.")
+    return 1
+  if seams.confirm.isNil and not stdinIsTty():
+    stderr.writeLine(publishNeedsTerminalMessage)
+    return 1
+  printPublishPreview(plan.doc)
+  let outcome = publishCapabilityRequest(home, requestId, opts, seams)
+  if outcome.cancelled:
+    stdout.writeLine("Cancelled. No issue was created.")
+    return 0
+  if not outcome.ok:
+    stderr.writeLine(outcome.error)
+    return 1
+  stdout.writeLine("Published: " & outcome.url)
+  return 0
+
+proc capabilityRequestReconcileCmd(home: string, args: seq[string],
+    seams: CapabilityRequestSeams): int =
+  if args.len != 2:
+    stderr.writeLine("Usage: waku capability-request reconcile <request-id>")
+    return 1
+  let outcome = reconcileCapabilityRequest(home, args[1], seams)
+  if not outcome.ok:
+    stderr.writeLine(outcome.error)
+    return 1
+  stdout.writeLine("Reconciled capability request " & outcome.requestId &
+    ": published " & outcome.url)
+  return 0
+
+proc capabilityRequestResolveCmd(home: string, args: seq[string],
+    seams: CapabilityRequestSeams): int =
+  const usage = "Usage: waku capability-request resolve <request-id> " &
+    "--url <issue-url>|--not-created"
+  if args.len < 2 or args[1].startsWith("-"):
+    stderr.writeLine(usage)
+    return 1
+  let requestId = args[1]
+  var url = ""
+  var hasUrl = false
+  var notCreated = false
+  var i = 2
+  while i < args.len:
+    let arg = args[i]
+    if arg == "--not-created":
+      if notCreated:
+        stderr.writeLine(usage)
+        return 1
+      notCreated = true
+    elif arg == "--url":
+      if hasUrl or i + 1 >= args.len or args[i + 1].startsWith("--"):
+        stderr.writeLine(usage)
+        return 1
+      inc i
+      url = args[i]
+      if url.strip().len == 0:
+        stderr.writeLine(usage)
+        return 1
+      hasUrl = true
+    else:
+      stderr.writeLine(usage)
+      return 1
+    inc i
+  if (hasUrl and notCreated) or (not hasUrl and not notCreated):
+    stderr.writeLine(usage)
+    return 1
+  let outcome = resolveCapabilityRequest(home, requestId, url, notCreated,
+    seams)
+  if not outcome.ok:
+    stderr.writeLine(outcome.error)
+    return 1
+  if notCreated:
+    stdout.writeLine("Resolved capability request " & requestId &
+      ": not created (state draft).")
+  else:
+    stdout.writeLine("Resolved capability request " & requestId &
+      ": published " & outcome.url)
+  return 0
+
 proc runCapabilityRequestCmd*(home: string, args: seq[string],
     seams: CapabilityRequestSeams = CapabilityRequestSeams()): int =
-  ## Human CLI for capability requests: list, show, reject and check.
-  ## List, show and reject read or update local artifacts only; check
-  ## runs the bounded read-only GitHub duplicate analyst and publishes
-  ## nothing.
+  ## Human CLI for capability requests: list, show, reject, check,
+  ## publish, reconcile and resolve. Local commands touch local artifacts
+  ## only; check is read-only; publish requires confirmation and calls
+  ## the shared publisher service.
   if args.len == 0:
     stderr.writeLine(capabilityRequestCliUsage)
     return 1
@@ -901,6 +1667,12 @@ proc runCapabilityRequestCmd*(home: string, args: seq[string],
     capabilityRequestRejectCmd(home, args)
   of "check":
     capabilityRequestCheckCmd(home, args, seams)
+  of "publish":
+    capabilityRequestPublishCmd(home, args, seams)
+  of "reconcile":
+    capabilityRequestReconcileCmd(home, args, seams)
+  of "resolve":
+    capabilityRequestResolveCmd(home, args, seams)
   else:
     stderr.writeLine(capabilityRequestCliUsage)
     return 1

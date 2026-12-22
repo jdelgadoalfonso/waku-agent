@@ -425,7 +425,15 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   verdict with its evidence, content hash and timestamp in `checked`; a
   failed read or malformed response leaves the draft unchanged. It carries no
   credentials and no publication action. The store also supports store-level
-  rejection for the CLI work, and the bundled `capability-request` skill
+  rejection and human-confirmed CLI publication: `publishCapabilityRequest`
+  re-validates the stored request and runs `gh issue create` without a shell;
+  the CLI previews the exact repository, title, body and evidence, requires an
+  interactive confirmation or explicit `--allow-unchecked`/`--allow-duplicate`
+  override, and records the publication. A failed or unparseable run records
+  `publish_unknown` and blocks retries; `reconcile` accepts exactly one
+  matching issue and `resolve` records a supplied issue URL or a not-created
+  assertion. The dashboard publication panel is pending T6, and the model tool
+  still carries no publication action. The bundled `capability-request` skill
   guides when to draft.
 - `src/gmail.nim` ports the Gmail tools: `gmail_search`, `gmail_read` and
   `gmail_send` behind `WAKU_GMAIL` and, for sending, `WAKU_GMAIL_SEND`. It reads

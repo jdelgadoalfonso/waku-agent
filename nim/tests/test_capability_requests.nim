@@ -1363,3 +1363,686 @@ suite "capability_request Phase 2 checks":
     assert parseFile(home, id1)["state"].getStr() == "rejected"
     assert parseFile(home, id1)["dedupe"].kind == JNull
     removeDir(home)
+
+proc publishOpts(allowUnchecked = false, allowDuplicate = false,
+    repoOverride = "", source = "cli"): CapabilityPublishOpts =
+  CapabilityPublishOpts(allowUnchecked: allowUnchecked,
+    allowDuplicate: allowDuplicate, repoOverride: repoOverride,
+    source: source)
+
+proc publishSeams(enabled = true, run: GhRunner = nil,
+    clock = "2026-12-22T12:00:00Z",
+    confirm: CapabilityConfirm = nil,
+    write: CapabilityRequestWrite = nil): CapabilityRequestSeams =
+  let nowFn: CapabilityRequestClock = proc(): string {.closure.} = clock
+  CapabilityRequestSeams(ghEnabled: enabled, ghRun: run, now: nowFn,
+    write: write, confirm: confirm)
+
+proc seedChecked(home, verdict: string, target = "o/r", requestId = id1,
+    candidates: seq[JsonNode] = @[]): JsonNode =
+  discard seedDraft(home, target, requestId)
+  var doc = parseFile(home, requestId)
+  var cands = newJArray()
+  for c in candidates:
+    cands.add(c)
+  doc["state"] = %"checked"
+  doc["dedupe"] = %*{
+    "verdict": verdict,
+    "candidates": cands,
+    "content_hash": expectedContentHash(doc),
+    "checked_at": "2026-12-22T11:00:00Z",
+    "target_repo": target
+  }
+  writeDocFile(home, requestId, doc)
+  doc
+
+proc seedPublishUnknown(home: string, target = "o/r", requestId = id1): JsonNode =
+  discard seedDraft(home, target, requestId)
+  var doc = parseFile(home, requestId)
+  doc["state"] = %"publish_unknown"
+  doc["publication"] = %*{
+    "attempted_at": "2026-12-22T11:30:00Z",
+    "target_repo": target,
+    "content_hash": expectedContentHash(doc),
+    "source": "cli",
+    "error": "network down"
+  }
+  writeDocFile(home, requestId, doc)
+  doc
+
+suite "capability_request Phase 3 publication":
+  test "publish eligibility matrix gates runner calls and override flags":
+    let cases = @[
+      (name: "draft-no-override", state: "draft", verdict: "",
+       allowU: false, allowD: false, expectRun: false,
+       errPart: "--allow-unchecked"),
+      (name: "draft-allow-unchecked", state: "draft", verdict: "",
+       allowU: true, allowD: false, expectRun: true, errPart: ""),
+      (name: "checked-new", state: "checked", verdict: "new",
+       allowU: false, allowD: false, expectRun: true, errPart: ""),
+      (name: "checked-related", state: "checked", verdict: "related",
+       allowU: false, allowD: false, expectRun: true, errPart: ""),
+      (name: "checked-duplicate-refused", state: "checked",
+       verdict: "duplicate", allowU: false, allowD: false,
+       expectRun: false, errPart: "--allow-duplicate"),
+      (name: "checked-duplicate-unchecked-only", state: "checked",
+       verdict: "duplicate", allowU: true, allowD: false,
+       expectRun: false, errPart: "--allow-duplicate"),
+      (name: "checked-duplicate-allowed", state: "checked",
+       verdict: "duplicate", allowU: false, allowD: true,
+       expectRun: true, errPart: ""),
+      (name: "checked-unknown-refused", state: "checked",
+       verdict: "unknown", allowU: false, allowD: false,
+       expectRun: false, errPart: "--allow-unchecked"),
+      (name: "checked-unknown-allowed", state: "checked",
+       verdict: "unknown", allowU: true, allowD: false,
+       expectRun: true, errPart: ""),
+      (name: "rejected-refused", state: "rejected", verdict: "",
+       allowU: true, allowD: true, expectRun: false,
+       errPart: "rejected"),
+      (name: "publish-unknown-refused", state: "publish_unknown",
+       verdict: "", allowU: true, allowD: true, expectRun: false,
+       errPart: "reconcile")
+    ]
+    for i, c in cases:
+      let home = freshHome("waku-cap-publish-matrix-" & $i)
+      if c.state == "draft":
+        discard seedDraft(home)
+      elif c.state == "checked":
+        discard seedChecked(home, c.verdict, "o/r", id1)
+      else:
+        discard seedDraft(home)
+        var doc = parseFile(home, id1)
+        doc["state"] = %c.state
+        writeDocFile(home, id1, doc)
+      let before = rawFile(home, id1)
+      let runner = RunnerState(ok: true,
+        output: "https://github.com/o/r/issues/42")
+      let seams = publishSeams(true, recordingGh(runner),
+        confirm = proc(): bool {.closure.} = true)
+      let outcome = publishCapabilityRequest(home, id1,
+        publishOpts(allowUnchecked = c.allowU,
+          allowDuplicate = c.allowD), seams)
+      if c.expectRun:
+        assert outcome.ok, c.name & ": " & outcome.error
+        assert runner.calls.len == 1, c.name
+        assert parseFile(home, id1)["state"].getStr() == "published"
+      else:
+        assert not outcome.ok, c.name
+        assert runner.calls.len == 0, c.name
+        assert c.errPart in outcome.error, c.name & ": " & outcome.error
+        assert rawFile(home, id1) == before, c.name
+      removeDir(home)
+
+  test "published returns recorded URL with zero calls and repeat publish is idempotent":
+    let home = freshHome("waku-cap-publish-already")
+    discard seedDraft(home)
+    var doc = parseFile(home, id1)
+    doc["state"] = %"published"
+    doc["publication"] = %*{"url": "https://github.com/o/r/issues/7"}
+    writeDocFile(home, id1, doc)
+    let before = rawFile(home, id1)
+    let runner = RunnerState(ok: true,
+      output: "https://github.com/o/r/issues/99")
+    let seams = publishSeams(true, recordingGh(runner),
+      confirm = proc(): bool {.closure.} = true)
+    let outcome = publishCapabilityRequest(home, id1, publishOpts(), seams)
+    assert outcome.ok
+    assert outcome.alreadyPublished
+    assert outcome.url == "https://github.com/o/r/issues/7"
+    assert runner.calls.len == 0
+    assert rawFile(home, id1) == before
+    let badRepo = publishCapabilityRequest(home, id1, publishOpts(repoOverride = "not a repo"), seams); assert not badRepo.ok and badRepo.error == "'not a repo' is not a valid repo — use the owner/name form, e.g. octocat/Hello-World. Nothing was sent."
+    let diffRepo = publishCapabilityRequest(home, id1, publishOpts(repoOverride = "new/repo"), seams); assert not diffRepo.ok and diffRepo.error == "Capability request '" & id1 & "' is already published to o/r; repository override to new/repo does not apply. Nothing was sent." and runner.calls.len == 0
+    let sameRepo = publishCapabilityRequest(home, id1, publishOpts(repoOverride = "o/r"), seams); assert sameRepo.ok and sameRepo.alreadyPublished and sameRepo.url == "https://github.com/o/r/issues/7" and rawFile(home, id1) == before
+    removeDir(home)
+
+    let home2 = freshHome("waku-cap-publish-repeat")
+    discard seedChecked(home2, "new")
+    let runner2 = RunnerState(ok: true,
+      output: "https://github.com/o/r/issues/42")
+    let seams2 = publishSeams(true, recordingGh(runner2),
+      confirm = proc(): bool {.closure.} = true)
+    let first = publishCapabilityRequest(home2, id1, publishOpts(), seams2)
+    assert first.ok and first.url == "https://github.com/o/r/issues/42"
+    assert runner2.calls.len == 1
+    let afterFirst = rawFile(home2, id1)
+    let second = publishCapabilityRequest(home2, id1, publishOpts(), seams2)
+    assert second.ok and second.alreadyPublished
+    assert second.url == "https://github.com/o/r/issues/42"
+    assert runner2.calls.len == 1
+    assert rawFile(home2, id1) == afterFirst
+    removeDir(home2)
+
+  test "repo override invalidates checks before confirmation and invalid writes nothing":
+    let home = freshHome("waku-cap-publish-override")
+    discard seedChecked(home, "duplicate", "o/r")
+    let runner = RunnerState(ok: true,
+      output: "https://github.com/new/repo/issues/9")
+    var seenAtConfirm = ""
+    var callsAtConfirm = -1
+    let confirm: CapabilityConfirm = proc(): bool {.closure.} =
+      let doc = parseFile(home, id1)
+      seenAtConfirm = doc["target_repo"].getStr() & "|" &
+        doc["state"].getStr() & "|" & $doc["dedupe"].kind
+      callsAtConfirm = runner.calls.len
+      true
+    let seams = publishSeams(true, recordingGh(runner), confirm = confirm)
+    let outcome = publishCapabilityRequest(home, id1,
+      publishOpts(allowUnchecked = true, repoOverride = "new/repo"), seams)
+    assert outcome.ok, outcome.error
+    assert seenAtConfirm == "new/repo|draft|JNull", seenAtConfirm
+    assert callsAtConfirm == 0
+    assert runner.calls.len == 1
+    assert runner.calls[0][4] == "new/repo"
+    let doc = parseFile(home, id1)
+    assert doc["target_repo"].getStr() == "new/repo"
+    assert doc["state"].getStr() == "published"
+    assert doc["publication"]["target_repo"].getStr() == "new/repo"
+    removeDir(home)
+
+    let home2 = freshHome("waku-cap-publish-override-needs-flag")
+    discard seedChecked(home2, "new", "o/r")
+    let runner2 = RunnerState(ok: true,
+      output: "https://github.com/new/repo/issues/9")
+    let seams2 = publishSeams(true, recordingGh(runner2),
+      confirm = proc(): bool {.closure.} = true)
+    let before2 = rawFile(home2, id1)
+    let outcome2 = publishCapabilityRequest(home2, id1, publishOpts(repoOverride = "new/repo"), seams2)
+    assert not outcome2.ok and "--allow-unchecked" in outcome2.error and runner2.calls.len == 0 and rawFile(home2, id1) == before2
+    let doc2 = parseFile(home2, id1)
+    assert doc2["target_repo"].getStr() == "o/r" and doc2["state"].getStr() == "checked" and doc2["dedupe"].kind == JObject and doc2["updated_at"].getStr() == "2026-12-22T10:00:00Z"
+    removeDir(home2)
+
+    let home3 = freshHome("waku-cap-publish-override-invalid")
+    discard seedChecked(home3, "new")
+    let before3 = rawFile(home3, id1)
+    let runner3 = RunnerState(ok: true, output: "https://x/1")
+    var writeCalls = 0
+    let write: CapabilityRequestWrite =
+      proc(path, data: string) {.closure.} =
+        inc writeCalls
+        raise newException(IOError, "must not write")
+    let seams3 = publishSeams(true, recordingGh(runner3),
+      confirm = proc(): bool {.closure.} = true, write = write)
+    let outcome3 = publishCapabilityRequest(home3, id1,
+      publishOpts(allowUnchecked = true, repoOverride = "not a repo"),
+      seams3)
+    assert not outcome3.ok
+    assert "not a valid repo" in outcome3.error
+    assert runner3.calls.len == 0
+    assert writeCalls == 0
+    assert rawFile(home3, id1) == before3
+    removeDir(home3)
+
+    let home4 = freshHome("waku-cap-publish-override-same")
+    discard seedChecked(home4, "new", "o/r")
+    let before4 = rawFile(home4, id1)
+    let runner4 = RunnerState(ok: true,
+      output: "https://github.com/o/r/issues/9")
+    var writeCalls4 = 0
+    let write4: CapabilityRequestWrite =
+      proc(path, data: string) {.closure.} =
+        inc writeCalls4
+        raise newException(IOError, "must not write")
+    let seams4 = publishSeams(true, recordingGh(runner4),
+      confirm = proc(): bool {.closure.} = false, write = write4)
+    let outcome4 = publishCapabilityRequest(home4, id1,
+      publishOpts(repoOverride = "o/r"), seams4)
+    assert outcome4.ok and outcome4.cancelled
+    assert writeCalls4 == 0
+    assert runner4.calls.len == 0
+    assert rawFile(home4, id1) == before4
+    assert parseFile(home4, id1)["updated_at"].getStr() ==
+      "2026-12-22T10:00:00Z"
+    removeDir(home4)
+
+    let home5 = freshHome("waku-cap-publish-override-disabled"); discard seedChecked(home5, "new", "o/r"); let before5 = rawFile(home5, id1)
+    let outcome5 = publishCapabilityRequest(home5, id1, publishOpts(allowUnchecked = true, repoOverride = "new/repo"), publishSeams(false, nil, confirm = proc(): bool {.closure.} = true))
+    assert not outcome5.ok and "Publication unavailable" in outcome5.error and rawFile(home5, id1) == before5; removeDir(home5)
+
+  test "publish passes exact argv and private body file then removes it":
+    for variant in 0 .. 1:
+      let home = freshHome("waku-cap-publish-argv-" & $variant)
+      discard seedDraft(home)
+      var doc = parseFile(home, id1)
+      doc["title"] = %"-flag-like"
+      doc["issue_body"] = %"--repo evil\nbody\n"
+      writeDocFile(home, id1, doc)
+      let expectedBody = "--repo evil\nbody\n"
+      var seenArgv: seq[string] = @[]
+      var seenPath = ""
+      var seenBytes = ""
+      var seenPerm: set[FilePermission] = {}
+      let runner: GhRunner = proc(argv: seq[string]): tuple[ok: bool,
+          text: string] {.closure.} =
+        seenArgv = argv
+        seenPath = argv[^1]
+        assert argv.len == 9, $argv
+        assert argv[0 .. 7] == @["gh", "issue", "create", "--repo",
+          "o/r", "--title", "-flag-like", "--body-file"]
+        assert fileExists(seenPath)
+        assert seenPath.startsWith(capabilityRequestDir(home) /
+          "publish-body-")
+        assert seenPath.endsWith(".md")
+        seenBytes = readFile(seenPath)
+        seenPerm = getFilePermissions(seenPath)
+        if variant == 0:
+          (true, "https://github.com/o/r/issues/55")
+        else:
+          (false, "network down")
+      let seams = publishSeams(true, runner,
+        confirm = proc(): bool {.closure.} = true)
+      let outcome = publishCapabilityRequest(home, id1,
+        publishOpts(allowUnchecked = true), seams)
+      assert seenArgv.len == 9
+      assert seenBytes == expectedBody
+      assert seenPerm == {fpUserRead, fpUserWrite}, $seenPerm
+      assert not fileExists(seenPath)
+      if variant == 0:
+        assert outcome.ok
+        assert outcome.url == "https://github.com/o/r/issues/55"
+      else:
+        assert not outcome.ok
+        assert "publish_unknown" in outcome.error
+      removeDir(home)
+
+  test "publish re-validates stored title and issue_body before override or runner":
+    let home = freshHome("waku-cap-publish-tampered-title")
+    discard seedDraft(home)
+    var doc = parseFile(home, id1)
+    doc["title"] = %"Bad\ntitle"
+    writeDocFile(home, id1, doc)
+    let before = rawFile(home, id1)
+    let runner = RunnerState(ok: true,
+      output: "https://github.com/new/repo/issues/42")
+    let seams = publishSeams(true, recordingGh(runner),
+      confirm = proc(): bool {.closure.} = true)
+    let outcome = publishCapabilityRequest(home, id1,
+      publishOpts(allowUnchecked = true, repoOverride = "new/repo"), seams)
+    assert not outcome.ok
+    assert outcome.error == "Invalid stored capability request: title must " &
+      "be 1-120 UTF-8 bytes with no newline. Nothing was sent."
+    assert runner.calls.len == 0
+    assert rawFile(home, id1) == before
+    removeDir(home)
+
+    for body in ["", "x".repeat(8001)]:
+      let h = freshHome("waku-cap-publish-tampered-body-" & $body.len)
+      discard seedDraft(h)
+      var d = parseFile(h, id1)
+      d["issue_body"] = %body
+      writeDocFile(h, id1, d)
+      let beforeBody = rawFile(h, id1)
+      let runnerBody = RunnerState(ok: true,
+        output: "https://github.com/new/repo/issues/42")
+      let seamsBody = publishSeams(true, recordingGh(runnerBody),
+        confirm = proc(): bool {.closure.} = true)
+      let outcomeBody = publishCapabilityRequest(h, id1,
+        publishOpts(allowUnchecked = true, repoOverride = "new/repo"),
+        seamsBody)
+      assert not outcomeBody.ok
+      assert outcomeBody.error == "Invalid stored capability request: " &
+        "issue_body must be nonempty and at most 8000 bytes. Nothing was sent."
+      assert runnerBody.calls.len == 0
+      assert rawFile(h, id1) == beforeBody
+      removeDir(h)
+
+  test "publish success records publication fields and first URL token":
+    let home = freshHome("waku-cap-publish-fields")
+    discard seedChecked(home, "new", "o/r")
+    let runner = RunnerState(ok: true,
+      output: "Creating issue...\nhttps://github.com/o/r/issues/42\n" &
+        "https://github.com/o/r/issues/43\n")
+    let seams = publishSeams(true, recordingGh(runner),
+      confirm = proc(): bool {.closure.} = true)
+    let outcome = publishCapabilityRequest(home, id1,
+      publishOpts(source = "cli"), seams)
+    assert outcome.ok, outcome.error
+    assert outcome.url == "https://github.com/o/r/issues/42"
+    assert runner.calls.len == 1
+    let doc = parseFile(home, id1)
+    assert doc["state"].getStr() == "published"
+    let publication = doc["publication"]
+    assert publication["url"].getStr() ==
+      "https://github.com/o/r/issues/42"
+    assert publication["number"].getInt() == 42
+    assert publication["target_repo"].getStr() == "o/r"
+    assert publication["content_hash"].getStr() == expectedContentHash(doc)
+    assert publication["source"].getStr() == "cli"
+    assert publication["published_at"].getStr() ==
+      "2026-12-22T12:00:00Z"
+    assert doc["updated_at"].getStr() == "2026-12-22T12:00:00Z"
+    assert jsonFiles(home).len == 1
+    removeDir(home)
+
+  test "runner failure and missing success URL enter publish_unknown and block retries":
+    let cases = @[
+      (ok: false, output: "network down", detailPart: "network down"),
+      (ok: true, output: "Created without a link",
+       detailPart: "no issue URL")
+    ]
+    for i, c in cases:
+      let home = freshHome("waku-cap-publish-unknown-" & $i)
+      discard seedChecked(home, "new")
+      let runner = RunnerState(ok: c.ok, output: c.output)
+      let seams = publishSeams(true, recordingGh(runner),
+        confirm = proc(): bool {.closure.} = true)
+      let outcome = publishCapabilityRequest(home, id1, publishOpts(), seams)
+      assert not outcome.ok
+      assert "publish_unknown" in outcome.error
+      assert "reconcile" in outcome.error
+      let doc = parseFile(home, id1)
+      assert doc["state"].getStr() == "publish_unknown"
+      let publication = doc["publication"]
+      assert publication["attempted_at"].getStr() ==
+        "2026-12-22T12:00:00Z"
+      assert publication["target_repo"].getStr() == "o/r"
+      assert publication["content_hash"].getStr() ==
+        expectedContentHash(doc)
+      assert publication["source"].getStr() == "cli"
+      assert c.detailPart in publication["error"].getStr()
+      assert doc["updated_at"].getStr() == "2026-12-22T12:00:00Z"
+      let beforeRetry = rawFile(home, id1)
+      let runner2 = RunnerState(ok: true,
+        output: "https://github.com/o/r/issues/42")
+      let seams2 = publishSeams(true, recordingGh(runner2),
+        confirm = proc(): bool {.closure.} = true)
+      let retry = publishCapabilityRequest(home, id1,
+        publishOpts(allowUnchecked = true, allowDuplicate = true), seams2)
+      assert not retry.ok
+      assert "reconcile" in retry.error
+      assert runner2.calls.len == 0
+      assert rawFile(home, id1) == beforeRetry
+      removeDir(home)
+
+  test "publish conflict keeps mutator fields and records factual outcome":
+    let home = freshHome("waku-cap-publish-mutated")
+    discard seedChecked(home, "new")
+    let originalHash = expectedContentHash(parseFile(home, id1))
+    var seenPath = ""
+    let runner: GhRunner = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      seenPath = argv[^1]
+      var doc = parseFile(home, id1)
+      doc["title"] = %"Mutated title"
+      doc["state"] = %"rejected"
+      doc["updated_at"] = %"2026-12-22T12:30:00Z"
+      writeDocFile(home, id1, doc)
+      (true, "https://github.com/o/r/issues/77")
+    let seams = publishSeams(true, runner,
+      confirm = proc(): bool {.closure.} = true)
+    let outcome = publishCapabilityRequest(home, id1, publishOpts(), seams)
+    assert not outcome.ok
+    assert outcome.error == "Capability request '" & id1 &
+      "' changed while publication was running. The issue was created; " &
+      "the publication record was saved and the other changes were kept."
+    let doc = parseFile(home, id1)
+    assert doc["title"].getStr() == "Mutated title"
+    assert doc["state"].getStr() == "published"
+    assert doc["updated_at"].getStr() == "2026-12-22T12:30:00Z"
+    assert doc["publication"]["url"].getStr() ==
+      "https://github.com/o/r/issues/77"
+    assert doc["publication"]["number"].getInt() == 77
+    assert doc["publication"]["target_repo"].getStr() == "o/r"
+    assert doc["publication"]["content_hash"].getStr() == originalHash
+    assert doc["publication"]["source"].getStr() == "cli"
+    assert doc["publication"]["published_at"].getStr() ==
+      "2026-12-22T12:00:00Z"
+    assert not fileExists(seenPath)
+    removeDir(home)
+
+    let home2 = freshHome("waku-cap-publish-mutated-fail")
+    discard seedChecked(home2, "new")
+    let originalHash2 = expectedContentHash(parseFile(home2, id1))
+    let runner2: GhRunner = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      var doc = parseFile(home2, id1)
+      doc["title"] = %"Mutated fail"
+      doc["state"] = %"rejected"
+      doc["updated_at"] = %"2026-12-22T12:30:00Z"
+      writeDocFile(home2, id1, doc)
+      (false, "network down")
+    let seams2 = publishSeams(true, runner2,
+      confirm = proc(): bool {.closure.} = true)
+    let outcome2 = publishCapabilityRequest(home2, id1, publishOpts(), seams2)
+    assert not outcome2.ok
+    assert outcome2.error == "Capability request '" & id1 &
+      "' changed while publication was running. The publication result " &
+      "is uncertain (publish_unknown); the record was saved and the other " &
+      "changes were kept. Run reconcile to check whether the issue was created."
+    let doc2 = parseFile(home2, id1)
+    assert doc2["title"].getStr() == "Mutated fail"
+    assert doc2["state"].getStr() == "publish_unknown"
+    assert doc2["updated_at"].getStr() == "2026-12-22T12:30:00Z"
+    assert doc2["publication"]["attempted_at"].getStr() ==
+      "2026-12-22T12:00:00Z"
+    assert doc2["publication"]["target_repo"].getStr() == "o/r"
+    assert doc2["publication"]["content_hash"].getStr() == originalHash2
+    assert doc2["publication"]["source"].getStr() == "cli"
+    assert doc2["publication"]["error"].getStr() == "network down"
+    let reconcileRunner = RunnerState(ok: true,
+      output: "[{\"number\": 7, \"title\": \"Add RSS\", \"state\": \"OPEN\", \"author\": {\"login\": \"a\"}, \"updatedAt\": \"2026-12-20T00:00:00Z\", \"url\": \"https://github.com/o/r/issues/7\"}]")
+    let reconciled = reconcileCapabilityRequest(home2, id1,
+      publishSeams(true, recordingGh(reconcileRunner)))
+    assert reconciled.ok, reconciled.error
+    let doc2After = parseFile(home2, id1)
+    assert doc2After["state"].getStr() == "published"
+    assert doc2After["title"].getStr() == "Mutated fail"
+    assert doc2After["publication"]["source"].getStr() == "reconcile"
+    removeDir(home2)
+
+    let home3 = freshHome("waku-cap-publish-mutated-resolve")
+    discard seedChecked(home3, "new")
+    let runner3: GhRunner = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      var doc = parseFile(home3, id1)
+      doc["title"] = %"Mutated resolve"
+      doc["state"] = %"rejected"
+      doc["updated_at"] = %"2026-12-22T12:30:00Z"
+      writeDocFile(home3, id1, doc)
+      (true, "not a url")
+    let seams3 = publishSeams(true, runner3,
+      confirm = proc(): bool {.closure.} = true)
+    let outcome3 = publishCapabilityRequest(home3, id1, publishOpts(), seams3)
+    assert not outcome3.ok
+    assert "publish_unknown" in outcome3.error
+    let resolved = resolveCapabilityRequest(home3, id1,
+      "https://github.com/o/r/issues/88", false, publishSeams(true))
+    assert resolved.ok, resolved.error
+    let doc3 = parseFile(home3, id1)
+    assert doc3["state"].getStr() == "published"
+    assert doc3["title"].getStr() == "Mutated resolve"
+    assert doc3["publication"]["source"].getStr() == "manual"
+    removeDir(home3)
+
+  test "publish writes a durable attempt and refuses pre-spawn mutation or outcome write failure":
+    let home = freshHome("waku-cap-publish-attempt"); discard seedChecked(home, "new")
+    var seenAttempt = false
+    let runner: GhRunner = proc(argv: seq[string]): tuple[ok: bool, text: string] {.closure.} =
+      let during = parseFile(home, id1); seenAttempt = during["state"].getStr() == "publish_unknown" and during["publication"]["attempt_id"].getStr().len > 0 and during["publication"]["phase"].getStr() == "started"; (true, "https://github.com/o/r/issues/42")
+    let ok = publishCapabilityRequest(home, id1, publishOpts(), publishSeams(true, runner, confirm = proc(): bool {.closure.} = true)); assert ok.ok and seenAttempt; removeDir(home)
+    let home2 = freshHome("waku-cap-publish-outcome-fail"); discard seedChecked(home2, "new"); var writes = 0
+    let failWrite: CapabilityRequestWrite = proc(path, data: string) {.closure.} =
+      inc writes; if writes == 1: writeFile(path, data) else: raise newException(IOError, "disk full")
+    let runner2: GhRunner = proc(argv: seq[string]): tuple[ok: bool, text: string] {.closure.} = (true, "https://github.com/o/r/issues/43")
+    let failed = publishCapabilityRequest(home2, id1, publishOpts(), publishSeams(true, runner2, confirm = proc(): bool {.closure.} = true, write = failWrite))
+    let during2 = parseFile(home2, id1); assert not failed.ok and "reconcile" in failed.error and during2["state"].getStr() == "publish_unknown" and during2["publication"]["phase"].getStr() == "started"
+    let reconcileRunner = RunnerState(ok: true, output: "[{\"number\": 43, \"title\": \"Add RSS\", \"state\": \"OPEN\", \"author\": {\"login\": \"a\"}, \"updatedAt\": \"2026-12-20T00:00:00Z\", \"url\": \"https://github.com/o/r/issues/43\"}]")
+    assert reconcileCapabilityRequest(home2, id1, publishSeams(true, recordingGh(reconcileRunner))).ok and parseFile(home2, id1)["state"].getStr() == "published"; removeDir(home2)
+    let home3 = freshHome("waku-cap-publish-confirm-mutate"); discard seedChecked(home3, "new"); var calls = 0
+    let runner3: GhRunner = proc(argv: seq[string]): tuple[ok: bool, text: string] {.closure.} =
+      inc calls; (true, "https://github.com/o/r/issues/42")
+    let seams3 = publishSeams(true, runner3, confirm = proc(): bool {.closure.} =
+      discard rejectCapabilityRequest(home3, id1, publishSeams(true)); true)
+    let refused = publishCapabilityRequest(home3, id1, publishOpts(), seams3)
+    assert not refused.ok and refused.error == "Capability request '" & id1 & "' changed before publication started. Nothing was sent." and calls == 0 and parseFile(home3, id1)["state"].getStr() == "rejected"; removeDir(home3)
+
+  test "reconcile refuses a request changed during its search":
+    let home = freshHome("waku-cap-reconcile-mutated"); discard seedPublishUnknown(home); var mutated = ""
+    let runner: GhRunner = proc(argv: seq[string]): tuple[ok: bool, text: string] {.closure.} =
+      discard resolveCapabilityRequest(home, id1, "https://github.com/o/r/issues/7", false, publishSeams(true)); mutated = rawFile(home, id1)
+      (true, "[{\"number\": 7, \"title\": \"Add RSS\", \"state\": \"OPEN\", \"author\": {\"login\": \"a\"}, \"updatedAt\": \"2026-12-20T00:00:00Z\", \"url\": \"https://github.com/o/r/issues/7\"}]")
+    let outcome = reconcileCapabilityRequest(home, id1, publishSeams(true, runner))
+    assert not outcome.ok and outcome.error == "Capability request '" & id1 & "' changed while reconciliation was running. Nothing was saved." and rawFile(home, id1) == mutated; removeDir(home)
+
+  test "reconcile accepts exactly one matching issue and records published":
+    let home = freshHome("waku-cap-reconcile-ok")
+    discard seedPublishUnknown(home)
+    var seenArgv: seq[string] = @[]
+    let runner: GhRunner = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      seenArgv = argv
+      (true, "[{\"number\": 7, \"title\": \"Add RSS\", \"state\": \"OPEN\", \"author\": {\"login\": \"a\"}, \"updatedAt\": \"2026-12-20T00:00:00Z\", \"url\": \"https://github.com/o/r/issues/7\"}, {\"number\": 8, \"title\": \"Other\", \"state\": \"OPEN\", \"author\": {\"login\": \"a\"}, \"updatedAt\": \"2026-12-20T00:00:00Z\", \"url\": \"https://github.com/o/r/issues/8x\"}, {\"number\": 9, \"title\": \"Foreign\", \"state\": \"OPEN\", \"author\": {\"login\": \"a\"}, \"updatedAt\": \"2026-12-20T00:00:00Z\", \"url\": \"https://github.com/other/repo/issues/9\"}]")
+    let seams = publishSeams(true, runner)
+    let outcome = reconcileCapabilityRequest(home, id1, seams)
+    assert outcome.ok, outcome.error
+    assert outcome.url == "https://github.com/o/r/issues/7"
+    assert seenArgv == @["gh", "issue", "list", "--search=" & id1,
+      "--state", "all", "--repo", "o/r", "--limit", "50", "--json",
+      "number,title,state,author,updatedAt,url"]
+    let doc = parseFile(home, id1)
+    assert doc["state"].getStr() == "published"
+    assert doc["publication"]["url"].getStr() ==
+      "https://github.com/o/r/issues/7"
+    assert doc["publication"]["number"].getInt() == 7
+    assert doc["publication"]["source"].getStr() == "reconcile"
+    assert doc["publication"]["resolved_at"].getStr() ==
+      "2026-12-22T12:00:00Z"
+    assert doc["updated_at"].getStr() == "2026-12-22T12:00:00Z"
+    removeDir(home)
+
+  test "publish timeout records publish_unknown with the gh timeout sentence":
+    let home = freshHome("waku-cap-publish-timeout")
+    discard seedChecked(home, "new")
+    let timeout = "gh timed out after 20s — GitHub or the network is " &
+      "slow. Try again, or check status.github.com."
+    let runner = RunnerState(ok: false, output: timeout)
+    let seams = publishSeams(true, recordingGh(runner),
+      confirm = proc(): bool {.closure.} = true)
+    let outcome = publishCapabilityRequest(home, id1, publishOpts(), seams)
+    assert not outcome.ok
+    assert "publish_unknown" in outcome.error
+    let doc = parseFile(home, id1)
+    assert doc["state"].getStr() == "publish_unknown"
+    assert doc["publication"]["error"].getStr() == timeout
+    removeDir(home)
+
+  test "reconcile refuses ambiguous zero/two and failed searches without writes":
+    let twoRows = "[{\"number\": 7, \"title\": \"A\", \"state\": \"OPEN\", \"author\": {\"login\": \"a\"}, \"updatedAt\": \"2026-12-20T00:00:00Z\", \"url\": \"https://github.com/o/r/issues/7\"}, {\"number\": 8, \"title\": \"B\", \"state\": \"OPEN\", \"author\": {\"login\": \"a\"}, \"updatedAt\": \"2026-12-20T00:00:00Z\", \"url\": \"https://github.com/o/r/issues/8\"}]"
+    let cases = @[
+      (ok: true, output: "[]", errPart: "0 matching issues"),
+      (ok: true, output: twoRows, errPart: "2 matching issues"),
+      (ok: false, output: "gh down", errPart: "GitHub search failed"),
+      (ok: true, output: "not json", errPart: "malformed JSON")
+    ]
+    for i, c in cases:
+      let home = freshHome("waku-cap-reconcile-bad-" & $i)
+      discard seedPublishUnknown(home)
+      let before = rawFile(home, id1)
+      let runner = RunnerState(ok: c.ok, output: c.output)
+      let seams = publishSeams(true, recordingGh(runner))
+      let outcome = reconcileCapabilityRequest(home, id1, seams)
+      assert not outcome.ok, c.errPart
+      assert c.errPart in outcome.error, outcome.error
+      assert runner.calls.len == 1
+      assert rawFile(home, id1) == before
+      assert parseFile(home, id1)["state"].getStr() == "publish_unknown"
+      removeDir(home)
+
+  test "manual resolve records a validated issue URL or not-created assertion":
+    let home = freshHome("waku-cap-resolve-url")
+    discard seedPublishUnknown(home, "o/r")
+    let seams = publishSeams(true)
+    let outcome = resolveCapabilityRequest(home, id1,
+      "https://github.com/o/r/issues/12", false, seams)
+    assert outcome.ok, outcome.error
+    let doc = parseFile(home, id1)
+    assert doc["state"].getStr() == "published"
+    assert doc["publication"]["url"].getStr() ==
+      "https://github.com/o/r/issues/12"
+    assert doc["publication"]["number"].getInt() == 12
+    assert doc["publication"]["source"].getStr() == "manual"
+    assert doc["publication"]["resolved_at"].getStr() ==
+      "2026-12-22T12:00:00Z"
+    removeDir(home)
+
+    let badUrls = @[
+      "http://github.com/o/r/issues/12",
+      "https://github.com/other/repo/issues/12",
+      "https://github.com/o/r/issues/0",
+      "https://github.com/o/r/issues/12/extra",
+      "https://github.com/o/r/pull/12"
+    ]
+    for i, url in badUrls:
+      let h = freshHome("waku-cap-resolve-bad-" & $i)
+      discard seedPublishUnknown(h, "o/r")
+      let before = rawFile(h, id1)
+      let bad = resolveCapabilityRequest(h, id1, url, false, seams)
+      assert not bad.ok
+      assert "Invalid issue URL" in bad.error
+      assert rawFile(h, id1) == before
+      removeDir(h)
+
+    let home2 = freshHome("waku-cap-resolve-not-created")
+    discard seedPublishUnknown(home2, "o/r")
+    let notCreated = resolveCapabilityRequest(home2, id1, "", true, seams)
+    assert notCreated.ok, notCreated.error
+    let doc2 = parseFile(home2, id1)
+    assert doc2["state"].getStr() == "draft"
+    assert doc2["publication"]["not_created"].getBool()
+    assert doc2["publication"]["source"].getStr() == "manual"
+    assert doc2["publication"]["resolved_at"].getStr() ==
+      "2026-12-22T12:00:00Z"
+    removeDir(home2)
+
+    let home3 = freshHome("waku-cap-resolve-wrong-state")
+    discard seedChecked(home3, "new")
+    let before3 = rawFile(home3, id1)
+    let wrong = resolveCapabilityRequest(home3, id1,
+      "https://github.com/o/r/issues/12", false, seams)
+    assert not wrong.ok
+    assert "cannot be resolved" in wrong.error
+    assert rawFile(home3, id1) == before3
+    let wrongReconcile = reconcileCapabilityRequest(home3, id1, seams)
+    assert not wrongReconcile.ok
+    assert "cannot be reconciled" in wrongReconcile.error
+    assert rawFile(home3, id1) == before3
+    removeDir(home3)
+
+  test "pre-spawn missing gh refuses and runner exceptions become publish_unknown":
+    let home = freshHome("waku-cap-publish-prespawn")
+    discard seedChecked(home, "new")
+    let before = rawFile(home, id1)
+    let savedPath = getEnv("PATH")
+    var outcome: CapabilityPublishOutcome
+    try:
+      putEnv("PATH", "")
+      let seams = publishSeams(true, nil,
+        confirm = proc(): bool {.closure.} = true)
+      outcome = publishCapabilityRequest(home, id1, publishOpts(), seams)
+    finally:
+      putEnv("PATH", savedPath)
+    assert not outcome.ok
+    assert outcome.error == "The gh CLI is not installed. Install it " &
+      "(brew install gh) and run `gh auth login`."
+    assert rawFile(home, id1) == before
+    removeDir(home)
+
+    let home2 = freshHome("waku-cap-publish-raise")
+    discard seedChecked(home2, "new")
+    var seenPath = ""
+    let runner: GhRunner = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      seenPath = argv[^1]
+      raise newException(IOError, "spawn failed")
+    let seams2 = publishSeams(true, runner,
+      confirm = proc(): bool {.closure.} = true)
+    let outcome2 = publishCapabilityRequest(home2, id1, publishOpts(), seams2)
+    assert not outcome2.ok
+    assert "publish_unknown" in outcome2.error
+    let doc = parseFile(home2, id1)
+    assert doc["state"].getStr() == "publish_unknown"
+    assert "spawn failed" in doc["publication"]["error"].getStr()
+    assert not fileExists(seenPath)
+    removeDir(home2)

@@ -325,7 +325,7 @@ suite "phase 9c black-box process pins":
       assert run.code == 0, "exit " & $run.code & ", stdout: " & run.outText
       assert "Usage: waku <command>" in run.outText, run.outText
       assert "  capability-request\n" in run.outText, run.outText
-      assert "  waku capability-request list|show <request-id>|reject <request-id>|check <request-id>\n" in run.outText,
+      assert "  waku capability-request list|show <request-id>|reject <request-id>|check <request-id>|publish <request-id>|reconcile <request-id>|resolve <request-id>\n" in run.outText,
         run.outText
       assert "Run 'waku --version' for the port version." in run.outText,
         run.outText
@@ -637,6 +637,80 @@ suite "phase 9c black-box process pins":
         "disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved.\n",
         run.errText
       assert sha256Hex(readFile(path)) == beforeHash
+      assert treeSnapshot(home) == before
+      discardHome(home)
+
+  test "capability-request publish refuses when GitHub is disabled":
+    if not needBinary():
+      skip()
+    else:
+      let home = tmpHome("capability-publish-disabled")
+      let id = "cr_0000000000000001"
+      let path = home / "capability-requests" / (id & ".json")
+      createDir(home / "capability-requests")
+      var doc = newJObject()
+      doc["schema_version"] = %1
+      doc["request_id"] = %id
+      doc["fingerprint"] = %"fixture-fingerprint"
+      doc["state"] = %"checked"
+      doc["title"] = %"Add RSS"
+      doc["goal"] = %"Read RSS feeds"
+      doc["missing_capability"] = %"RSS reader"
+      doc["expected_outcome"] = %"Waku lists feed entries"
+      doc["attempted_tools"] = newJArray()
+      doc["acceptance_criteria"] = newJArray()
+      doc["footprint_rung"] = %""
+      doc["target_repo"] = %"o/r"
+      doc["issue_body"] = %"Body.\n"
+      doc["created_at"] = %"2000-01-01T00:00:00Z"
+      doc["updated_at"] = %"2000-01-01T00:00:00Z"
+      doc["dedupe"] = %*{"verdict": "new", "candidates": []}
+      doc["publication"] = newJNull()
+      writeFile(path, pretty(doc, 2) & "\n")
+      let before = treeSnapshot(home)
+      let run = runBinary(@["capability-request", "publish", id], home)
+      assert run.code == 1, "exit " & $run.code & ", stdout: " & run.outText
+      assert run.outText == "", run.outText
+      assert run.errText == "Publication unavailable: GitHub tool is " &
+        "disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved.\n",
+        run.errText
+      assert treeSnapshot(home) == before
+      discardHome(home)
+
+  test "capability-request publish refuses non-interactive stdin":
+    if not needBinary():
+      skip()
+    else:
+      let home = tmpHome("capability-publish-notty")
+      let id = "cr_0000000000000001"
+      let path = home / "capability-requests" / (id & ".json")
+      createDir(home / "capability-requests")
+      var doc = newJObject()
+      doc["schema_version"] = %1
+      doc["request_id"] = %id
+      doc["fingerprint"] = %"fixture-fingerprint"
+      doc["state"] = %"checked"
+      doc["title"] = %"Add RSS"
+      doc["goal"] = %"Read RSS feeds"
+      doc["missing_capability"] = %"RSS reader"
+      doc["expected_outcome"] = %"Waku lists feed entries"
+      doc["attempted_tools"] = newJArray()
+      doc["acceptance_criteria"] = newJArray()
+      doc["footprint_rung"] = %""
+      doc["target_repo"] = %"o/r"
+      doc["issue_body"] = %"Body.\n"
+      doc["created_at"] = %"2000-01-01T00:00:00Z"
+      doc["updated_at"] = %"2000-01-01T00:00:00Z"
+      doc["dedupe"] = %*{"verdict": "new", "candidates": []}
+      doc["publication"] = newJNull()
+      writeFile(path, pretty(doc, 2) & "\n")
+      let before = treeSnapshot(home)
+      let run = runBinary(@["capability-request", "publish", id], home,
+        extra = @[("WAKU_GH_TOOL", "1")])
+      assert run.code == 1, "exit " & $run.code & ", stdout: " & run.outText
+      assert run.outText == "", run.outText
+      assert run.errText == "Publication requires an interactive terminal. " &
+        "Nothing was sent.\n", run.errText
       assert treeSnapshot(home) == before
       discardHome(home)
 

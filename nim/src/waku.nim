@@ -215,7 +215,7 @@ proc writeHelp*() =
   echo "Commands:"
   for cmd in cliCommands:
     echo "  " & cmd
-  echo "  waku capability-request list|show <request-id>|reject <request-id>|check <request-id>"
+  echo "  waku capability-request list|show <request-id>|reject <request-id>|check <request-id>|publish <request-id>|reconcile <request-id>|resolve <request-id>"
   echo ""
   echo "Roles: no flag = orchestrator; `--role worker --agent <name>` = worker."
   echo ""
@@ -1199,23 +1199,25 @@ proc runCommand*(args: seq[string], dotenvStart = "",
     return runVoiceCmd(dotenvStart)
   if args[0] == "capability-request":
     let subArgs = if args.len > 1: args[1 .. ^1] else: @[]
-    if subArgs.len > 0 and subArgs[0] == "check":
+    if subArgs.len > 0 and subArgs[0] in
+        ["check", "publish", "reconcile", "resolve"]:
       discard loadDotenv(dotenvStart)
       var settings = loadSettings()
       var seams = CapabilityRequestSeams(
         ghEnabled: settings.ghTool,
-        model: settings.model,
-        ghRun: (proc(argv: seq[string]): tuple[ok: bool,
-            text: string] {.closure.} = liveGhRun(argv)))
-      if settings.ghTool:
-        try:
-          let setup = loadCliSetup(dotenvStart)
-          settings = setup.settings
-          seams.ghEnabled = setup.settings.ghTool
-          seams.model = setup.settings.model
-          seams.client = setup.client
-        except CatchableError as exc:
-          seams.clientError = exc.msg
+        model: settings.model)
+      if subArgs[0] == "check":
+        seams.ghRun = (proc(argv: seq[string]): tuple[ok: bool,
+            text: string] {.closure.} = liveGhRun(argv))
+        if settings.ghTool:
+          try:
+            let setup = loadCliSetup(dotenvStart)
+            settings = setup.settings
+            seams.ghEnabled = setup.settings.ghTool
+            seams.model = setup.settings.model
+            seams.client = setup.client
+          except CatchableError as exc:
+            seams.clientError = exc.msg
       return runCapabilityRequestCmd(settings.home, subArgs, seams)
     return runCapabilityRequestCmd(loadSettings().home, subArgs)
   writeUsage()  # unknown, like Python: usage + exit 1
