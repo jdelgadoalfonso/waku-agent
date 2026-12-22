@@ -11,9 +11,12 @@
 ## walk (now part of a gateway dispatch, as in Python's import-time
 ## `_load_env`) away from the repo checkout.
 
+import std/algorithm
 import std/json
 import std/os
+import std/posix
 import std/strutils
+import std/syncio
 import std/tables
 import std/unittest
 
@@ -554,6 +557,84 @@ suite "slice 9 headless worker":
     restoreEnv(saved)
     removeDir(home)
 
+var captureCounter = 0
+
+proc captureRun(body: proc(): int): tuple[code: int, outText, errText: string] =
+  ## Run one in-process command with stdout and stderr redirected to files.
+  ## The C streams keep their buffers; fd 1/2 are swapped under them so the
+  ## same `echo`/`stderr.writeLine` the binary uses is what gets pinned.
+  inc captureCounter
+  let dir = freshHome("waku-cli-capture-" & $getCurrentProcessId() & "-" &
+    $captureCounter)
+  let outPath = dir / "stdout"
+  let errPath = dir / "stderr"
+  flushFile(stdout)
+  flushFile(stderr)
+  let savedOut = posix.dup(1)
+  let savedErr = posix.dup(2)
+  let outFd = posix.open(outPath.cstring,
+    O_WRONLY or O_CREAT or O_TRUNC, 0o600)
+  let errFd = posix.open(errPath.cstring,
+    O_WRONLY or O_CREAT or O_TRUNC, 0o600)
+  doAssert savedOut >= 0 and savedErr >= 0 and outFd >= 0 and errFd >= 0
+  doAssert posix.dup2(outFd, 1) >= 0
+  doAssert posix.dup2(errFd, 2) >= 0
+  discard posix.close(outFd)
+  discard posix.close(errFd)
+  try:
+    result.code = body()
+  finally:
+    flushFile(stdout)
+    flushFile(stderr)
+    discard posix.dup2(savedOut, 1)
+    discard posix.dup2(savedErr, 2)
+    discard posix.close(savedOut)
+    discard posix.close(savedErr)
+  result.outText = readFile(outPath)
+  result.errText = readFile(errPath)
+  removeDir(dir)
+
+proc fileHashes(home: string): seq[string] =
+  for path in walkDirRec(home):
+    if fileExists(path):
+      result.add(relativePath(path, home) & "=" &
+        sha256Hex(readFile(path)))
+  result.sort()
+
+const
+  capId1 = "cr_0000000000000001"
+  capId2 = "cr_0000000000000002"
+  capMissingId = "cr_0000000000000099"
+  capGenericUsage =
+    "Usage: waku capability-request list|show <request-id>|reject <request-id>"
+  capShowUsage = "Usage: waku capability-request show <request-id>"
+  capRejectUsage = "Usage: waku capability-request reject <request-id>"
+
+proc seedCapabilityRequest(home, requestId, state, title: string,
+    target = "o/r", body = "Body.\n", publication: JsonNode = nil): string =
+  let dir = home / "capability-requests"
+  createDir(dir)
+  result = dir / (requestId & ".json")
+  var doc = newJObject()
+  doc["schema_version"] = %1
+  doc["request_id"] = %requestId
+  doc["fingerprint"] = %("fp-" & requestId)
+  doc["state"] = %state
+  doc["title"] = %title
+  doc["goal"] = %"goal"
+  doc["missing_capability"] = %"missing"
+  doc["expected_outcome"] = %"outcome"
+  doc["attempted_tools"] = newJArray()
+  doc["acceptance_criteria"] = newJArray()
+  doc["footprint_rung"] = %""
+  doc["target_repo"] = %target
+  doc["issue_body"] = %body
+  doc["created_at"] = %"2000-01-01T00:00:00Z"
+  doc["updated_at"] = %"2000-01-01T00:00:00Z"
+  doc["dedupe"] = newJNull()
+  doc["publication"] = if publication.isNil: newJNull() else: publication
+  writeFile(result, pretty(doc, 2) & "\n")
+
 proc a2aSocketExists(path: string): bool =
   ## Existence for a socket file: `fileExists` is false for one (it is
   ## not a regular file), so this is `getFileInfo` on a special file.
@@ -626,3 +707,211 @@ suite "T2 graph-builder a2a entrypoint":
     check served.bound
     check not served.terminal
     restoreEnv(saved)
+
+suite "Phase 1 capability-request CLI":
+  test "empty list prints the empty-store sentence and changes nothing":
+    let saved = scrubEnv()
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-empty")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCommand(@["capability-request", "list"], home))
+    check run.code == 0
+    check run.outText == "No capability requests.\n"
+    check run.errText == ""
+    check fileHashes(home) == before
+
+  test "list prints sorted rows and a recorded published URL":
+    let saved = scrubEnv()
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-list")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    discard seedCapabilityRequest(home, capId2, "published", "Add PDF",
+      "o/r2", publication = %*{"url": "https://github.com/o/r2/issues/7"})
+    discard seedCapabilityRequest(home, capId1, "draft", "Add RSS")
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCommand(@["capability-request", "list"], home))
+    check run.code == 0
+    check run.outText == capId1 & "  draft  Add RSS  o/r\n" &
+      capId2 & "  published  Add PDF  o/r2" &
+      "  https://github.com/o/r2/issues/7\n"
+    check run.errText == ""
+    check fileHashes(home) == before
+
+  test "show prints the metadata header then the issue body verbatim":
+    let saved = scrubEnv()
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-show")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    let body = "<!-- waku-capability-request: " & capId1 &
+      " -->\n\nBody line.\n"
+    discard seedCapabilityRequest(home, capId1, "draft", "Add RSS",
+      body = body)
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCommand(@["capability-request", "show", capId1], home))
+    check run.code == 0
+    check run.outText == "Request: " & capId1 &
+      "\nState: draft\nTarget: o/r\nTitle: Add RSS\n\n" & body
+    check run.errText == ""
+    check fileHashes(home) == before
+
+  test "show rejects unknown ids and bad arity on stderr without writes":
+    let saved = scrubEnv()
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-show-err")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    discard seedCapabilityRequest(home, capId1, "draft", "Add RSS")
+    let before = fileHashes(home)
+    let unknown = captureRun(proc(): int =
+      runCommand(@["capability-request", "show", capMissingId], home))
+    check unknown.code == 1
+    check unknown.outText == ""
+    check unknown.errText == "Capability request '" & capMissingId &
+      "' was not found. Nothing was saved.\n"
+    let missing = captureRun(proc(): int =
+      runCommand(@["capability-request", "show"], home))
+    check missing.code == 1
+    check missing.outText == ""
+    check missing.errText == capShowUsage & "\n"
+    let extra = captureRun(proc(): int =
+      runCommand(@["capability-request", "show", capId1, "extra"], home))
+    check extra.code == 1
+    check extra.outText == ""
+    check extra.errText == capShowUsage & "\n"
+    check fileHashes(home) == before
+
+  test "reject marks a draft rejected and keeps the rest of the file":
+    let saved = scrubEnv()
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-reject")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    let body = "<!-- waku-capability-request: " & capId1 &
+      " -->\n\nBody line.\n"
+    let path = seedCapabilityRequest(home, capId1, "draft", "Add RSS",
+      body = body)
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCommand(@["capability-request", "reject", capId1], home))
+    check run.code == 0
+    check run.outText == "Rejected " & capId1 & ".\n"
+    check run.errText == ""
+    let stored = parseJson(readFile(path))
+    check stored["state"].getStr() == "rejected"
+    check stored["title"].getStr() == "Add RSS"
+    check stored["goal"].getStr() == "goal"
+    check stored["issue_body"].getStr() == body
+    check stored["created_at"].getStr() == "2000-01-01T00:00:00Z"
+    check stored["updated_at"].getStr() != "2000-01-01T00:00:00Z"
+    check fileHashes(home).len == before.len
+
+  test "reject of an already rejected draft changes no file":
+    let saved = scrubEnv()
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-reject-again")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    discard seedCapabilityRequest(home, capId1, "rejected", "Add RSS")
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCommand(@["capability-request", "reject", capId1], home))
+    check run.code == 0
+    check run.outText == "Capability request '" & capId1 &
+      "' is already rejected.\n"
+    check run.errText == ""
+    check fileHashes(home) == before
+
+  test "reject refuses a published draft and bad ids without writes":
+    let saved = scrubEnv()
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-reject-err")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    discard seedCapabilityRequest(home, capId1, "published", "Add RSS",
+      publication = %*{"url": "https://github.com/o/r/issues/7"})
+    let before = fileHashes(home)
+    let published = captureRun(proc(): int =
+      runCommand(@["capability-request", "reject", capId1], home))
+    check published.code == 1
+    check published.outText == ""
+    check published.errText == "Capability request '" & capId1 &
+      "' is in state 'published' and cannot be rejected. " &
+      "Nothing was saved.\n"
+    let unknown = captureRun(proc(): int =
+      runCommand(@["capability-request", "reject", capMissingId], home))
+    check unknown.code == 1
+    check unknown.outText == ""
+    check unknown.errText == "Capability request '" & capMissingId &
+      "' was not found. Nothing was saved.\n"
+    let missing = captureRun(proc(): int =
+      runCommand(@["capability-request", "reject"], home))
+    check missing.code == 1
+    check missing.outText == ""
+    check missing.errText == capRejectUsage & "\n"
+    let extra = captureRun(proc(): int =
+      runCommand(@["capability-request", "reject", capId1, "extra"], home))
+    check extra.code == 1
+    check extra.outText == ""
+    check extra.errText == capRejectUsage & "\n"
+    check fileHashes(home) == before
+
+  test "unknown subcommand and list extra args print the generic usage":
+    let saved = scrubEnv()
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-generic")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    let before = fileHashes(home)
+    for args in @[
+        @["capability-request"],
+        @["capability-request", "bogus"],
+        @["capability-request", "list", "extra"]]:
+      let run = captureRun(proc(): int = runCommand(args, home))
+      check run.code == 1
+      check run.outText == ""
+      check run.errText == capGenericUsage & "\n"
+    check fileHashes(home) == before
+
+  test "list reports a scan error on stderr and changes no file":
+    let saved = scrubEnv()
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-scan")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    let dir = home / "capability-requests"
+    createDir(dir)
+    let corrupt = dir / (capId1 & ".json")
+    writeFile(corrupt, "{not json\n")
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCommand(@["capability-request", "list"], home))
+    check run.code == 1
+    check run.outText == ""
+    check run.errText == "Could not scan capability requests at " & corrupt &
+      ": invalid JSON. Nothing was saved.\n"
+    check fileHashes(home) == before
+
+  test "help names capability-request and mcp still dispatches identically":
+    let saved = scrubEnv()
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-help")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    let help = captureRun(proc(): int = runCommand(@["--help"], home))
+    check help.code == 0
+    check help.errText == ""
+    check "  capability-request\n" in help.outText
+    check "  waku capability-request list|show <request-id>|reject <request-id>\n" in help.outText
+    let mcp = captureRun(proc(): int = runCommand(@["mcp"], home))
+    check mcp.code == 0
+    check mcp.errText == ""
+    check mcp.outText.strip == "No MCP servers configured. See " &
+      "docs/integrations.md, or write " & (home / "mcp.json")
+    check fileHashes(home).len == 0

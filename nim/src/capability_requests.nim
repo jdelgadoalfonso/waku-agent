@@ -12,6 +12,7 @@ import std/algorithm
 import std/json
 import std/os
 import std/strutils
+import std/syncio
 import std/sysrand
 import std/times
 
@@ -439,6 +440,84 @@ proc rejectCapabilityRequest*(home, requestId: string,
     return (false, false, newJNull(),
       writeFailure(loaded.path, getCurrentExceptionMsg()))
   return (true, true, doc, "")
+
+const
+  capabilityRequestCliUsage =
+    "Usage: waku capability-request list|show <request-id>|reject <request-id>"
+
+proc capabilityRequestListCmd(home: string): int =
+  let listed = listCapabilityRequests(home)
+  if not listed.ok:
+    stderr.writeLine(listed.error)
+    return 1
+  if listed.docs.len == 0:
+    stdout.writeLine("No capability requests.")
+    return 0
+  for doc in listed.docs:
+    var line = doc.jget("request_id").getStr() & "  " &
+      doc.jget("state").getStr("draft") & "  " &
+      doc.jget("title").getStr() & "  " &
+      doc.jget("target_repo").getStr()
+    let url = publishedUrl(doc)
+    if url.len > 0:
+      line.add("  " & url)
+    stdout.writeLine(line)
+  return 0
+
+proc capabilityRequestShowCmd(home: string, args: seq[string]): int =
+  if args.len != 2:
+    stderr.writeLine("Usage: waku capability-request show <request-id>")
+    return 1
+  let requestId = args[1]
+  let loaded = loadCapabilityRequest(home, requestId)
+  if not loaded.ok:
+    stderr.writeLine(loaded.error)
+    return 1
+  let doc = loaded.doc
+  stdout.writeLine("Request: " & doc.jget("request_id").getStr(requestId))
+  stdout.writeLine("State: " & doc.jget("state").getStr("draft"))
+  stdout.writeLine("Target: " & doc.jget("target_repo").getStr())
+  stdout.writeLine("Title: " & doc.jget("title").getStr())
+  stdout.writeLine("")
+  stdout.write(doc.jget("issue_body").getStr())
+  return 0
+
+proc capabilityRequestRejectCmd(home: string, args: seq[string]): int =
+  if args.len != 2:
+    stderr.writeLine("Usage: waku capability-request reject <request-id>")
+    return 1
+  let requestId = args[1]
+  let outcome = rejectCapabilityRequest(home, requestId)
+  if not outcome.ok:
+    stderr.writeLine(outcome.error)
+    return 1
+  if not outcome.changed:
+    stdout.writeLine("Capability request '" & requestId &
+      "' is already rejected.")
+    return 0
+  stdout.writeLine("Rejected " & requestId & ".")
+  return 0
+
+proc runCapabilityRequestCmd*(home: string, args: seq[string]): int =
+  ## Human CLI for Phase 1 local requests: list, show and reject only.
+  ## It reads and rejects local JSON artifacts; no network, no model and
+  ## no publication action exist here.
+  if args.len == 0:
+    stderr.writeLine(capabilityRequestCliUsage)
+    return 1
+  case args[0]
+  of "list":
+    if args.len != 1:
+      stderr.writeLine(capabilityRequestCliUsage)
+      return 1
+    capabilityRequestListCmd(home)
+  of "show":
+    capabilityRequestShowCmd(home, args)
+  of "reject":
+    capabilityRequestRejectCmd(home, args)
+  else:
+    stderr.writeLine(capabilityRequestCliUsage)
+    return 1
 
 proc wrongTypeIdentityArg(args: JsonNode, key: string): bool =
   if args.isNil or args.kind != JObject or not args.hasKey(key):

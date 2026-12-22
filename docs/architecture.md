@@ -246,8 +246,9 @@ and publication evidence. The store can mark a `draft` or `checked` request
 rejected and keeps the document. The bundled `capability-request` skill
 recognizes an explicit feature request or a concrete goal blocked by an absent
 tool, and it keeps transient failures, missing configuration and denied
-permissions out of drafts. The CLI inspection commands, duplicate search and
-GitHub publication are not built yet.
+permissions out of drafts. The `waku capability-request list`, `show` and
+`reject` commands inspect and reject local drafts; duplicate search and GitHub
+publication are not built yet.
 
 ### A skill can compile to a plugin
 

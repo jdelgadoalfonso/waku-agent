@@ -57,4 +57,7 @@ failed attempt proves no possible capability exists.
 network call. `action: "check"` answers that duplicate search is unavailable
 in Phase 1. There is no publication action in the model's tools: nothing is
 sent, and a person decides later whether to inspect, reject or publish a
-draft. Tell the person the draft path and that nothing was sent.
+draft. A person can inspect local drafts with `waku capability-request list`
+and `waku capability-request show <request-id>`, and reject one with
+`waku capability-request reject <request-id>`. Tell the person the draft path
+and that nothing was sent.

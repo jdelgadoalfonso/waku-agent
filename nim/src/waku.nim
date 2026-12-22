@@ -43,6 +43,7 @@ when defined(wakuStyle):
 import ./a2a
 import ./apple
 import ./brief
+import ./capability_requests
 import ./cli
 import ./client
 import ./config
@@ -119,7 +120,7 @@ const
   cliCommands* = [
     "chat", "dashboard", "connections", "connect", "mcp", "voice",
     "telegram", "discord", "whatsapp", "brief", "gather", "skill",
-    "evals",
+    "evals", "capability-request",
   ]
 
   telegramMissingTokenLine = "Set TELEGRAM_BOT_TOKEN in .env " &
@@ -213,6 +214,7 @@ proc writeHelp*() =
   echo "Commands:"
   for cmd in cliCommands:
     echo "  " & cmd
+  echo "  waku capability-request list|show <request-id>|reject <request-id>"
   echo ""
   echo "Roles: no flag = orchestrator; `--role worker --agent <name>` = worker."
   echo ""
@@ -1192,6 +1194,9 @@ proc runCommand*(args: seq[string], dotenvStart = "",
     return runWhatsappCmd(dotenvStart)
   if args[0] == "voice":  # phase 7d2: the live voice session
     return runVoiceCmd(dotenvStart)
+  if args[0] == "capability-request":
+    return runCapabilityRequestCmd(loadSettings().home,
+      if args.len > 1: args[1 .. ^1] else: @[])
   writeUsage()  # unknown, like Python: usage + exit 1
   return 1
 

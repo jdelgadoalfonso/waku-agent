@@ -29,6 +29,9 @@ From the repo root, write `./nim/waku <command>`; from inside `nim/`, write
 | `waku mcp logout <name>` | forget a server's token |
 | `waku skill install <url>` | install a community skill from a GitHub or Gist link |
 | `waku skill export --to claude,codex` | copy Waku's skills to Claude Code and Codex (`--project` for `./.claude/skills`, `--force` to replace) |
+| `waku capability-request list` | list local capability request drafts with id, state, title, target and recorded URL |
+| `waku capability-request show <request-id>` | print one local capability request's metadata and issue body |
+| `waku capability-request reject <request-id>` | mark a local capability request rejected without deleting it |
 
 In the dashboard chat, `/connect google` and `/connect waku-memory` do the same
 as their `waku connect` commands, and `/help` lists the graph workflows.

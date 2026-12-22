@@ -182,12 +182,12 @@ suite "phase 0 dotenv parser":
       ("WAKU_URL", "http://x?a=b")
 
 suite "phase 0 CLI command table":
-  test "cliCommands contains all 13 command names":
+  test "cliCommands contains all 14 command names":
     let expected = [
       "chat", "dashboard", "connections", "connect", "mcp", "voice",
       "telegram", "discord", "whatsapp", "brief", "gather", "skill",
-      "evals",
+      "evals", "capability-request",
     ]
-    assert cliCommands.len == 13
+    assert cliCommands.len == 14
     for cmd in expected:
       assert cmd in cliCommands, "missing command: " & cmd

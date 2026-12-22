@@ -63,7 +63,7 @@ revoking it leaves the calendar alone.
 turn runs it headless instead of the loop. The Memory tab proposes, approves and
 forks skills home; a compiled skill skips streaming, the research reads and the MCP filter.
 
-**Capability requests stay local in Phase 1.** `capability_request` drafts one JSON file under `.waku/capability-requests/` and sends nothing; duplicate checks, CLI and publication are not built yet.
+**Capability requests stay local in Phase 1.** `capability_request` drafts one JSON file under `.waku/capability-requests/` and sends nothing; `waku capability-request list`, `show` and `reject` inspect and reject local drafts, while duplicate checks and publication are not built yet.
 
 ## Known broken
 
