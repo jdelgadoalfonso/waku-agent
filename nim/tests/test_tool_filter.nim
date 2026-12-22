@@ -67,6 +67,25 @@ suite "per-turn tool filter (§6)":
     let reg = filteredRegistry()
     assert names(reg.schemasFor(@[])) == names(reg.schemas())
 
+  test "a capability-tagged tool rides only the capability signal":
+    var reg: ToolRegistry
+    reg.register(Tool(
+      name: "capability_request", description: "Draft a capability request",
+      inputSchema: %*{"type": "object", "properties": {}},
+      fn: proc(args: JsonNode): string = "drafted",
+      tags: @["capability"]))
+    reg.register(Tool(
+      name: "gh_create_pr", description: "Create a GitHub pull request",
+      inputSchema: %*{"type": "object", "properties": {}},
+      fn: proc(args: JsonNode): string = "created",
+      tags: @["code"]))
+    assert names(reg.schemasFor(@["capability"])) == @["capability_request"]
+    assert names(reg.schemasFor(@["code"])) == @["gh_create_pr"]
+    assert names(reg.schemasFor(@[])) ==
+      @["capability_request", "gh_create_pr"]
+    # The registry keeps a filtered-out tool executable from history.
+    assert reg.execute("capability_request", %*{}) == "drafted"
+
 suite "mcp.json task declarations (§4.2/§4.3)":
   test "a server's tasks reach every tool it publishes":
     let specs = parseMcpConfig("""{"servers": [

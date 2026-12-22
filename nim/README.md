@@ -369,9 +369,9 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   `schemas`, `execute` with errors-as-text) plus JSON arg helpers and the
   shared subprocess runner with an explicit deadline.
 - `src/registry.nim` ports `build_registry` in the same order (calendar,
-  notes, messages, search, memory trio, experimental/apple/github/gitlab
-  opt-ins, connected MCP tools) — every side effect injected, like everywhere
-  else.
+  notes, messages, search, memory trio, always-on `capability_request`,
+  experimental/apple/github/gitlab opt-ins, connected MCP tools) — every side
+  effect injected, like everywhere else.
 - `src/search.nim` (`search_web`: Tavily when keyed, DuckDuckGo scrape
   otherwise), `src/github.nim` (`github_read` over the `gh` CLI allowlist),
   `src/gitlab.nim` (`gitlab_read` over the GitLab REST `/api/v4` allowlist,
@@ -413,6 +413,16 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   `triage` refused, tool/fetch plugins behind `WAKU_EXPERIMENTAL` —
   wired live only in the dashboard (`runGather` in-process, plugins
   via `pluginGraphTurn`); elsewhere it answers unavailable honestly.
+- `src/capability_requests.nim` is new, not a port: the Phase 1 local draft
+  store and the always-registered `capability_request` tool (tagged
+  `capability`). `draft` validates public fields, writes one atomic JSON
+  document under `.waku/capability-requests/<request-id>.json`, deduplicates
+  by a SHA-256 fingerprint over normalized target, goal and missing
+  capability, and returns the stored artifact without rewriting it. `check`
+  answers that duplicate search is unavailable in Phase 1; there are no
+  credentials, no network and no publication action. The store also supports
+  store-level rejection for the CLI work, and the bundled
+  `capability-request` skill guides when to draft.
 - `src/gmail.nim` ports the Gmail tools: `gmail_search`, `gmail_read` and
   `gmail_send` behind `WAKU_GMAIL` and, for sending, `WAKU_GMAIL_SEND`. It reads
   `.waku/gmail-token.json` (never the calendar's file), refreshes it without a

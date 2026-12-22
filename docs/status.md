@@ -6,7 +6,7 @@
 Read this before opening a PR or filing an issue: most of what is already
 known-broken is below, and half of it already has a fix in flight.
 
-**Last updated:** 2026-12-17
+**Last updated:** 2026-12-22
 
 ---
 
@@ -62,6 +62,8 @@ revoking it leaves the calendar alone.
 `skill_graph_approve` compiles it into `.waku/plugins/<name>.so`; a matching
 turn runs it headless instead of the loop. The Memory tab proposes, approves and
 forks skills home; a compiled skill skips streaming, the research reads and the MCP filter.
+
+**Capability requests stay local in Phase 1.** `capability_request` drafts one JSON file under `.waku/capability-requests/` and sends nothing; duplicate checks, CLI and publication are not built yet.
 
 ## Known broken
 

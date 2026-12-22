@@ -231,6 +231,24 @@ Each tool card shows `cost_usd` and the provider when the result carries them
 not offer, and the system prompt says not to call them; hosted containers set
 it to treg's `balance` and `resources_list`, which the relay refuses.
 
+### Capability requests stay local drafts in Phase 1
+
+The always-registered `capability_request` tool drafts a missing capability as
+one JSON document under `.waku/capability-requests/<request-id>.json` through
+the atomic-write helper (`nim/src/capability_requests.nim`). The tool carries
+the `capability` task tag, needs no credentials and makes no network call; its
+`check` action answers that duplicate search is unavailable in Phase 1, and no
+publication action exists in the model registry. A fingerprint over the
+normalized target repository, goal and missing capability makes an identical
+draft return the stored artifact without rewriting it, while a revision by
+`request_id` is allowed only in `draft` or `checked` and resets stored check
+and publication evidence. The store can mark a `draft` or `checked` request
+rejected and keeps the document. The bundled `capability-request` skill
+recognizes an explicit feature request or a concrete goal blocked by an absent
+tool, and it keeps transient failures, missing configuration and denied
+permissions out of drafts. The CLI inspection commands, duplicate search and
+GitHub publication are not built yet.
+
 ### A skill can compile to a plugin
 
 Skills are procedural memory: `matching_skills` copies a matched body into the

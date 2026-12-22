@@ -17,6 +17,7 @@ import db_connector/db_sqlite
 
 import ./apple
 import ./calendar
+import ./capability_requests
 import ./config
 import ./episodes
 import ./experimental
@@ -135,6 +136,7 @@ proc buildRegistry*(db: DbConn, home: string, settings: Settings,
     bundledSkillDirs()))
   result.register(makeRunGraphTool(listRunnable, runGraph,
     settings.experimental))
+  result.register(makeCapabilityRequestTool(home, settings.ghRepo))
   if settings.experimental:
     result.register(makeFetchTool(searchFetch))
     let bf = if browseFetch.isNil: adaptSearchFetch(searchFetch)

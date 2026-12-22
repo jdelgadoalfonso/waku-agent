@@ -73,7 +73,7 @@ proc toolNames(reg: ToolRegistry): seq[string] =
     result.add(t.name)
 
 suite "buildRegistry":
-  test "the always-on tools register in Python order":
+  test "the always-on tools register in stable order":
     let home = freshHome("waku-reg-base")
     let db = connectDb(home)
     let reg = buildRegistry(db, home, baseSettings(home), stubFetch,
@@ -81,7 +81,7 @@ suite "buildRegistry":
     db.close()
     assert toolNames(reg) == @["create_event", "list_events", "save_note",
       "send_message", "search_web", "manage_memory", "update_soul",
-      "create_skill", "self_inventory", "run_graph"]
+      "create_skill", "self_inventory", "run_graph", "capability_request"]
     removeDir(home)
 
   test "opt-ins stay off unless the flag says so":
@@ -444,4 +444,103 @@ suite "buildRegistry":
     let tools = mcpRegistryTools(home, initTable[string, string](),
       1700000000, nil, nil)
     assert tools.len == 0
+    removeDir(home)
+
+  test "capability_request is always registered, tagged and never publishes":
+    let home = freshHome("waku-reg-capability")
+    let db = connectDb(home)
+    var settings = baseSettings(home)
+    settings.ghTool = true
+    settings.ghRepo = "cfg/repo"
+    var ghCalls = 0
+    let ghMustNotRun: GhRunner =
+      proc(argv: seq[string]): tuple[ok: bool, text: string] {.closure.} =
+        inc ghCalls
+        (false, "gh must not run")
+    let reg = buildRegistry(db, home, settings, stubFetch, ghMustNotRun,
+      stubPi(), stubApple(), sqliteFactStore(db), sqliteEpisodeStore(db))
+    db.close()
+    var cap: Tool
+    var found = false
+    for t in reg.tools:
+      if t.name == "capability_request":
+        cap = t
+        found = true
+      assert t.name notin ["publish", "capability_request_publish",
+        "publish_capability_request"]
+    assert found
+    assert cap.tags == @["capability"]
+    assert cap.inputSchema["properties"]["action"]["enum"] ==
+      %*["draft", "check"]
+    let text = reg.execute("capability_request", %*{"action": "draft",
+      "title": "Add Spotify", "goal": "Play Spotify",
+      "missing_capability": "Spotify playback"})
+    assert "Nothing was sent." in text
+    var files: seq[string] = @[]
+    for f in walkFiles(home / "capability-requests" / "*.json"):
+      files.add(f)
+    assert files.len == 1
+    let doc = parseJson(readFile(files[0]))
+    assert doc["target_repo"].getStr() == "cfg/repo"
+    assert doc["state"].getStr() == "draft"
+    let before = readFile(files[0])
+    let checked = reg.execute("capability_request", %*{"action": "check",
+      "request_id": doc["request_id"].getStr()})
+    assert checked == "Capability request check is unavailable in Phase 1: duplicate search is not implemented yet. Nothing was sent."
+    assert readFile(files[0]) == before
+    let refused = reg.execute("capability_request", %*{"action": "publish",
+      "title": "x", "goal": "y", "missing_capability": "z"})
+    assert refused == "Unknown capability_request action 'publish'. Allowed actions: draft, check. Nothing was saved and nothing was sent."
+    var afterFiles: seq[string] = @[]
+    for f in walkFiles(home / "capability-requests" / "*.json"):
+      afterFiles.add(f)
+    assert afterFiles.len == 1
+    assert ghCalls == 0
+    removeDir(home)
+
+  test "capability_request repo precedence uses settings and explicit arg":
+    let home = freshHome("waku-reg-cap-repo")
+    let db = connectDb(home)
+    var settings = baseSettings(home)
+    settings.ghRepo = "cfg/repo"
+    let reg = buildRegistry(db, home, settings, stubFetch, stubGh,
+      stubPi(), stubApple(), sqliteFactStore(db), sqliteEpisodeStore(db))
+    db.close()
+    discard reg.execute("capability_request", %*{"action": "draft",
+      "title": "A", "goal": "Goal A", "missing_capability": "Gap A"})
+    discard reg.execute("capability_request", %*{"action": "draft",
+      "title": "B", "goal": "Goal B", "missing_capability": "Gap B",
+      "target_repo": "exp/repo"})
+    discard reg.execute("capability_request", %*{"action": "draft",
+      "title": "C", "goal": "Goal C", "missing_capability": "Gap C",
+      "target_repo": "   "})
+    var docs: seq[JsonNode] = @[]
+    for f in walkFiles(home / "capability-requests" / "*.json"):
+      docs.add(parseJson(readFile(f)))
+    assert docs.len == 3
+    var targets: seq[string] = @[]
+    var cfgCount = 0
+    for d in docs:
+      let target = d["target_repo"].getStr()
+      targets.add(target)
+      if target == "cfg/repo":
+        inc cfgCount
+    assert "exp/repo" in targets
+    assert cfgCount == 2
+    removeDir(home)
+
+  test "capability_request falls back to the upstream repo":
+    let home = freshHome("waku-reg-cap-default")
+    let db = connectDb(home)
+    let reg = buildRegistry(db, home, baseSettings(home), stubFetch,
+      stubGh, stubPi(), stubApple(), sqliteFactStore(db), sqliteEpisodeStore(db))
+    db.close()
+    discard reg.execute("capability_request", %*{"action": "draft",
+      "title": "A", "goal": "Goal A", "missing_capability": "Gap A"})
+    var files: seq[string] = @[]
+    for f in walkFiles(home / "capability-requests" / "*.json"):
+      files.add(f)
+    assert files.len == 1
+    let doc = parseJson(readFile(files[0]))
+    assert doc["target_repo"].getStr() == "ShenSeanChen/waku-agent"
     removeDir(home)
