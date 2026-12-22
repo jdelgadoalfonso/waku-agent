@@ -23,6 +23,7 @@ import std/unittest
 import db_connector/db_sqlite
 
 import ../src/a2a
+import ../src/capability_requests
 import ../src/cli
 import ../src/client
 import ../src/config
@@ -606,9 +607,10 @@ const
   capId2 = "cr_0000000000000002"
   capMissingId = "cr_0000000000000099"
   capGenericUsage =
-    "Usage: waku capability-request list|show <request-id>|reject <request-id>"
+    "Usage: waku capability-request list|show <request-id>|reject <request-id>|check <request-id>"
   capShowUsage = "Usage: waku capability-request show <request-id>"
   capRejectUsage = "Usage: waku capability-request reject <request-id>"
+  capCheckUsage = "Usage: waku capability-request check <request-id>"
 
 proc seedCapabilityRequest(home, requestId, state, title: string,
     target = "o/r", body = "Body.\n", publication: JsonNode = nil): string =
@@ -908,10 +910,88 @@ suite "Phase 1 capability-request CLI":
     check help.code == 0
     check help.errText == ""
     check "  capability-request\n" in help.outText
-    check "  waku capability-request list|show <request-id>|reject <request-id>\n" in help.outText
+    check "  waku capability-request list|show <request-id>|reject <request-id>|check <request-id>\n" in help.outText
     let mcp = captureRun(proc(): int = runCommand(@["mcp"], home))
     check mcp.code == 0
     check mcp.errText == ""
     check mcp.outText.strip == "No MCP servers configured. See " &
       "docs/integrations.md, or write " & (home / "mcp.json")
     check fileHashes(home).len == 0
+
+suite "Phase 2 capability-request CLI":
+  test "check with GitHub disabled prints exact refusal and keeps bytes":
+    let saved = scrubEnv(["WAKU_GH_TOOL", "WAKU_GH_REPO"])
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-check-disabled")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    discard seedCapabilityRequest(home, capId1, "draft", "Add RSS")
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCommand(@["capability-request", "check", capId1], home))
+    check run.code == 1
+    check run.outText == ""
+    check run.errText == "Duplicate check unavailable: GitHub tool is " &
+      "disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved.\n"
+    check fileHashes(home) == before
+
+  test "check handler prints verdict and evidence and records checked":
+    let home = freshHome("waku-cli-cap-check-ok")
+    defer: removeDir(home)
+    let path = seedCapabilityRequest(home, capId1, "draft", "Add RSS")
+    var calls = 0
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      inc calls
+      if calls == 1:
+        %*{"stop_reason": "tool_use", "usage": {"in": 1, "out": 1}, "content": [{"type": "tool_use", "id": "call_1", "name": "github_read", "input": {"command": "issue search", "query": "rss", "state": "all"}}]}
+      else:
+        %*{"stop_reason": "end_turn", "usage": {"in": 1, "out": 1}, "content": [{"type": "text", "text": "{\"verdict\":\"related\",\"candidates\":[{\"number\":7,\"url\":\"https://github.com/o/r/issues/7\",\"state\":\"closed\",\"title\":\"Read RSS\",\"reason\":\"overlaps on feeds\"}]}"}]})
+    let seams = CapabilityRequestSeams(
+      ghEnabled: true,
+      ghRun: proc(argv: seq[string]): tuple[ok: bool, text: string] {.closure.} = (true, "[{\"number\": 7, \"title\": \"Read RSS\", \"state\": \"CLOSED\", \"author\": {\"login\": \"ann\"}, \"updatedAt\": \"2026-12-20T00:00:00Z\", \"url\": \"https://github.com/o/r/issues/7\"}]"),
+      model: "test-model",
+      client: client,
+      now: proc(): string {.closure.} = "2026-12-22T12:00:00Z")
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCapabilityRequestCmd(home, @["check", capId1], seams))
+    check run.code == 0
+    check run.outText == "Checked capability request " & capId1 &
+      ": verdict related (1 candidates). Nothing was published.\n" &
+      "#7 [closed] Read RSS — overlaps on feeds\n" &
+      "  https://github.com/o/r/issues/7\n"
+    check run.errText == ""
+    let stored = parseJson(readFile(path))
+    check stored["state"].getStr() == "checked"
+    check stored["dedupe"]["verdict"].getStr() == "related"
+    check stored["updated_at"].getStr() == "2026-12-22T12:00:00Z"
+    check fileHashes(home).len == before.len
+
+  test "check surfaces the underlying CLI client config error":
+    let saved = scrubEnv(["WAKU_GH_TOOL", "WAKU_GH_REPO"])
+    defer: restoreEnv(saved)
+    let home = freshHome("waku-cli-cap-check-config")
+    defer: removeDir(home)
+    putEnv("WAKU_HOME", home)
+    putEnv("WAKU_GH_TOOL", "1")
+    putEnv("WAKU_PROVIDER", "bogus-provider")
+    discard seedCapabilityRequest(home, capId1, "draft", "Add RSS")
+    let before = fileHashes(home)
+    let run = captureRun(proc(): int =
+      runCommand(@["capability-request", "check", capId1], home))
+    check run.code == 1
+    check run.outText == ""
+    check run.errText.startsWith("Duplicate check unavailable: no model " &
+      "client is configured: ")
+    check "Unknown WAKU_PROVIDER 'bogus-provider'" in run.errText
+    check run.errText.endsWith(" Nothing was saved.\n")
+    check fileHashes(home) == before
+
+  test "check refuses bad arity with its usage line":
+    let home = freshHome("waku-cli-cap-check-arity")
+    defer: removeDir(home)
+    let run = captureRun(proc(): int =
+      runCapabilityRequestCmd(home, @["check"]))
+    check run.code == 1
+    check run.outText == ""
+    check run.errText == capCheckUsage & "\n"

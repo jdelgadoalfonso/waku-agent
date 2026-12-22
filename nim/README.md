@@ -413,16 +413,20 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   `triage` refused, tool/fetch plugins behind `WAKU_EXPERIMENTAL` —
   wired live only in the dashboard (`runGather` in-process, plugins
   via `pluginGraphTurn`); elsewhere it answers unavailable honestly.
-- `src/capability_requests.nim` is new, not a port: the Phase 1 local draft
-  store and the always-registered `capability_request` tool (tagged
-  `capability`). `draft` validates public fields, writes one atomic JSON
+- `src/capability_requests.nim` is new, not a port: the local draft store and
+  the always-registered `capability_request` tool (tagged `capability`).
+  `draft` validates public fields, writes one atomic JSON
   document under `.waku/capability-requests/<request-id>.json`, deduplicates
   by a SHA-256 fingerprint over normalized target, goal and missing
   capability, and returns the stored artifact without rewriting it. `check`
-  answers that duplicate search is unavailable in Phase 1; there are no
-  credentials, no network and no publication action. The store also supports
-  store-level rejection for the CLI work, and the bundled
-  `capability-request` skill guides when to draft.
+  runs one bounded read-only duplicate analyst with a scoped `github_read`
+  registry (at most 8 reads and 5 `issue view` calls), searches open and
+  closed issues in the stored target repository, and records a validated
+  verdict with its evidence, content hash and timestamp in `checked`; a
+  failed read or malformed response leaves the draft unchanged. It carries no
+  credentials and no publication action. The store also supports store-level
+  rejection for the CLI work, and the bundled `capability-request` skill
+  guides when to draft.
 - `src/gmail.nim` ports the Gmail tools: `gmail_search`, `gmail_read` and
   `gmail_send` behind `WAKU_GMAIL` and, for sending, `WAKU_GMAIL_SEND`. It reads
   `.waku/gmail-token.json` (never the calendar's file), refreshes it without a

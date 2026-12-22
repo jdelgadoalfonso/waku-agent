@@ -32,6 +32,7 @@ From the repo root, write `./nim/waku <command>`; from inside `nim/`, write
 | `waku capability-request list` | list local capability request drafts with id, state, title, target and recorded URL |
 | `waku capability-request show <request-id>` | print one local capability request's metadata and issue body |
 | `waku capability-request reject <request-id>` | mark a local capability request rejected without deleting it |
+| `waku capability-request check <request-id>` | run the bounded read-only duplicate check (requires `WAKU_GH_TOOL=1` and a configured model; publishes nothing) |
 
 In the dashboard chat, `/connect google` and `/connect waku-memory` do the same
 as their `waku connect` commands, and `/help` lists the graph workflows.

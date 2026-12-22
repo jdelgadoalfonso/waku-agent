@@ -231,24 +231,30 @@ Each tool card shows `cost_usd` and the provider when the result carries them
 not offer, and the system prompt says not to call them; hosted containers set
 it to treg's `balance` and `resources_list`, which the relay refuses.
 
-### Capability requests stay local drafts in Phase 1
+### Capability requests: local drafts and bounded duplicate checks
 
 The always-registered `capability_request` tool drafts a missing capability as
 one JSON document under `.waku/capability-requests/<request-id>.json` through
 the atomic-write helper (`nim/src/capability_requests.nim`). The tool carries
-the `capability` task tag, needs no credentials and makes no network call; its
-`check` action answers that duplicate search is unavailable in Phase 1, and no
-publication action exists in the model registry. A fingerprint over the
-normalized target repository, goal and missing capability makes an identical
-draft return the stored artifact without rewriting it, while a revision by
-`request_id` is allowed only in `draft` or `checked` and resets stored check
-and publication evidence. The store can mark a `draft` or `checked` request
-rejected and keeps the document. The bundled `capability-request` skill
-recognizes an explicit feature request or a concrete goal blocked by an absent
-tool, and it keeps transient failures, missing configuration and denied
-permissions out of drafts. The `waku capability-request list`, `show` and
-`reject` commands inspect and reject local drafts; duplicate search and GitHub
-publication are not built yet.
+the `capability` task tag; `draft` needs no credentials and sends nothing,
+while `check` runs one read-only agent with a scoped registry that contains
+only `github_read`, capped at eight reads and five `issue view` calls. Issue
+search covers open and closed issues in the stored `target_repo`. A valid
+verdict (`duplicate`, `related`, `new` or `unknown`) enters `checked` with its
+candidates, content hash, timestamp and target; a failed read, malformed JSON
+or an invalid verdict leaves the stored bytes unchanged. The dashboard's
+`capability_check` action on `POST /api/session` runs the same check via
+optional deps seams and publishes nothing. A fingerprint over the normalized
+target repository, goal and missing capability makes an identical draft return
+the stored artifact without rewriting it, while a revision by `request_id` is
+allowed only in `draft` or `checked` and resets stored check and publication
+evidence. The store can mark a `draft` or `checked` request rejected and keeps
+the document. The bundled `capability-request` skill recognizes an explicit
+feature request or a concrete goal blocked by an absent tool, and it keeps
+transient failures, missing configuration and denied permissions out of
+drafts. The `waku capability-request list`, `show`, `reject` and `check`
+commands inspect, reject or check local drafts; GitHub publication is not
+built yet, and no publication action exists in the model registry.
 
 ### A skill can compile to a plugin
 

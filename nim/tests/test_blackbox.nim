@@ -52,6 +52,7 @@ import std/[algorithm, os, osproc, re, sequtils, sets, streams, strtabs,
   strutils, times, unittest]
 
 import ../src/dashboard
+from ../src/mcp import sha256Hex
 
 type
   Run = tuple[code: int, outText, errText: string]
@@ -92,7 +93,8 @@ const
     "TELEGRAM_BOT_TOKEN", "DISCORD_BOT_TOKEN",
     "WHATSAPP_TOKEN", "WHATSAPP_PHONE_NUMBER_ID",
     "WHATSAPP_VERIFY_TOKEN", "WHATSAPP_APP_SECRET",
-    "WAKU_STT_COMMAND", "WAKU_MIC_COMMAND", "WAKU_TTS_COMMAND"
+    "WAKU_STT_COMMAND", "WAKU_MIC_COMMAND", "WAKU_TTS_COMMAND",
+    "WAKU_GH_TOOL", "WAKU_GH_REPO"
   ]
     ## Every variable a command pinned below reads to decide whether it
     ## can run. Each one goes into the child's env as EMPTY, so "no
@@ -323,7 +325,7 @@ suite "phase 9c black-box process pins":
       assert run.code == 0, "exit " & $run.code & ", stdout: " & run.outText
       assert "Usage: waku <command>" in run.outText, run.outText
       assert "  capability-request\n" in run.outText, run.outText
-      assert "  waku capability-request list|show <request-id>|reject <request-id>\n" in run.outText,
+      assert "  waku capability-request list|show <request-id>|reject <request-id>|check <request-id>\n" in run.outText,
         run.outText
       assert "Run 'waku --version' for the port version." in run.outText,
         run.outText
@@ -597,6 +599,45 @@ suite "phase 9c black-box process pins":
       assert unknown.errText == "Capability request '" & missingId &
         "' was not found. Nothing was saved.\n", unknown.errText
       assert treeSnapshot(home) == afterReject
+      discardHome(home)
+
+  test "capability-request check refuses when GitHub is disabled":
+    if not needBinary():
+      skip()
+    else:
+      let home = tmpHome("capability-check-disabled")
+      let id = "cr_0000000000000001"
+      let path = home / "capability-requests" / (id & ".json")
+      createDir(home / "capability-requests")
+      var doc = newJObject()
+      doc["schema_version"] = %1
+      doc["request_id"] = %id
+      doc["fingerprint"] = %"fixture-fingerprint"
+      doc["state"] = %"draft"
+      doc["title"] = %"Add RSS"
+      doc["goal"] = %"Read RSS feeds"
+      doc["missing_capability"] = %"RSS reader"
+      doc["expected_outcome"] = %"Waku lists feed entries"
+      doc["attempted_tools"] = newJArray()
+      doc["acceptance_criteria"] = newJArray()
+      doc["footprint_rung"] = %""
+      doc["target_repo"] = %"o/r"
+      doc["issue_body"] = %"Body.\n"
+      doc["created_at"] = %"2000-01-01T00:00:00Z"
+      doc["updated_at"] = %"2000-01-01T00:00:00Z"
+      doc["dedupe"] = newJNull()
+      doc["publication"] = newJNull()
+      writeFile(path, pretty(doc, 2) & "\n")
+      let beforeHash = sha256Hex(readFile(path))
+      let before = treeSnapshot(home)
+      let run = runBinary(@["capability-request", "check", id], home)
+      assert run.code == 1, "exit " & $run.code & ", stdout: " & run.outText
+      assert run.outText == "", run.outText
+      assert run.errText == "Duplicate check unavailable: GitHub tool is " &
+        "disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved.\n",
+        run.errText
+      assert sha256Hex(readFile(path)) == beforeHash
+      assert treeSnapshot(home) == before
       discardHome(home)
 
 suite "phase 9c pinned-surface divergence":

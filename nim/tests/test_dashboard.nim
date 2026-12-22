@@ -95,6 +95,31 @@ proc testDeps(home, staticDir: string): DashboardDeps =
     probes: initTable[string, ProbeFn](), providerProbe: nil,
     rebuild: nil, gatewayReload: nil, gatewayStatus: nil)
 
+proc seedDashCapabilityRequest(home, requestId, state: string,
+    target = "o/r", title = "Add RSS"): string =
+  let dir = home / "capability-requests"
+  createDir(dir)
+  result = dir / (requestId & ".json")
+  var doc = newJObject()
+  doc["schema_version"] = %1
+  doc["request_id"] = %requestId
+  doc["fingerprint"] = %("fp-" & requestId)
+  doc["state"] = %state
+  doc["title"] = %title
+  doc["goal"] = %"Read RSS feeds"
+  doc["missing_capability"] = %"RSS reader"
+  doc["expected_outcome"] = %"Waku lists feed entries"
+  doc["attempted_tools"] = newJArray()
+  doc["acceptance_criteria"] = newJArray()
+  doc["footprint_rung"] = %""
+  doc["target_repo"] = %target
+  doc["issue_body"] = %"Body.\n"
+  doc["created_at"] = %"2000-01-01T00:00:00Z"
+  doc["updated_at"] = %"2000-01-01T00:00:00Z"
+  doc["dedupe"] = newJNull()
+  doc["publication"] = newJNull()
+  writeFile(result, pretty(doc, 2) & "\n")
+
 suite "phase 8a static content types":
   test "known suffixes match Python STATIC_TYPES":
     assert contentTypeFor("app.js") == "text/javascript"
@@ -1882,6 +1907,104 @@ suite "phase 8b POST /api/session":
     let (_, _, body) = handlePost(d, "/api/session",
       """{"action": "levitate"}""")
     assert "unknown action" in parseJson(body)["error"].getStr()
+    removeDir(root)
+
+suite "Phase 2 capability_check dashboard action":
+  test "capability_check runs with stubbed gh and client seams":
+    let root = freshDir("waku-dash-capcheck-ok")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "draft")
+    var d = testDeps(root, root / "static")
+    var ghCalls: seq[seq[string]] = @[]
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      ghCalls.add(argv)
+      (true, """[{"number": 7, "title": "Read RSS", "state": "closed",
+        "author": {"login": "ana"},
+        "updatedAt": "2026-10-01T00:00:00Z",
+        "url": "https://github.com/o/r/issues/7"}]""")
+    var calls = 0
+    d.capabilityClient = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      inc calls
+      if calls == 1:
+        %*{"stop_reason": "tool_use", "usage": {"in": 1, "out": 1},
+           "content": [{"type": "tool_use", "id": "t1",
+             "name": "github_read",
+             "input": {"command": "issue search", "query": "RSS reader",
+                       "state": "all"}}]}
+      else:
+        %*{"stop_reason": "end_turn", "usage": {"in": 1, "out": 1},
+           "content": [{"type": "text", "text":
+             "{\"verdict\":\"duplicate\",\"candidates\":[{\"number\":7,\"url\":\"https://github.com/o/r/issues/7\",\"state\":\"closed\",\"title\":\"Read RSS\",\"reason\":\"same goal\"}]}"}]})
+    let payload = $(%*{"action": "capability_check", "request_id": id})
+    let node = parseJson(handlePost(d, "/api/session", payload)[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node["verdict"].getStr() == "duplicate"
+    assert node["candidates"].len == 1
+    assert node["candidates"][0]["number"].getInt() == 7
+    assert node["state"].getStr() == "checked"
+    assert not node["published"].getBool()
+    assert node["message"].getStr().endsWith("Nothing was published.")
+    assert ghCalls.len == 1
+    assert ghCalls[0] == @["gh", "issue", "list", "--search=RSS reader",
+      "--state", "all", "--repo", "o/r", "--limit", "10",
+      "--json", "number,title,state,author,updatedAt,url"], $ghCalls[0]
+    let stored = parseJson(readFile(path))
+    assert stored["state"].getStr() == "checked"
+    assert stored["dedupe"]["verdict"].getStr() == "duplicate"
+    removeDir(root)
+
+  test "capability_check is honest when deps lack gh or client":
+    let root = freshDir("waku-dash-capcheck-unavail")
+    createDir(root / "static")
+    let id = "cr_0000000000000002"
+    let path = seedDashCapabilityRequest(root, id, "draft")
+    let before = readFile(path)
+    var d = testDeps(root, root / "static")
+    let payload = $(%*{"action": "capability_check", "request_id": id})
+    let node = parseJson(handlePost(d, "/api/session", payload)[2])
+    assert not node["ok"].getBool()
+    assert node["error"].getStr() == "Duplicate check unavailable: " &
+      "GitHub tool is disabled (set WAKU_GH_TOOL=1 to enable it). " &
+      "Nothing was saved."
+    assert readFile(path) == before
+    var d2 = testDeps(root, root / "static")
+    d2.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      raise newException(ValueError, "gh must not run")
+    let node2 = parseJson(handlePost(d2, "/api/session", payload)[2])
+    assert not node2["ok"].getBool()
+    assert node2["error"].getStr() == "Duplicate check unavailable: " &
+      "no model client is configured. Nothing was saved."
+    assert readFile(path) == before
+    removeDir(root)
+
+  test "ensureWaku registry carries the live client into capability_request check":
+    let root = freshDir("waku-dash-ensure-client")
+    createDir(root / "static")
+    let id = "cr_0000000000000003"
+    discard seedDashCapabilityRequest(root, id, "draft", target = "o/r")
+    var settings = defaultSettings()
+    settings.home = root
+    settings.provider = "demo"
+    settings.model = "capability-test-model"
+    settings.smallModel = "capability-test-model"
+    settings.ghTool = true
+    settings.ghRepo = "o/r"
+    var provider = Provider(name: "demo", kind: "openai",
+      keyEnv: "DEMO_API_KEY", baseUrl: "gopher://invalid")
+    provider.model = "capability-test-model"
+    provider.smallModel = "capability-test-model"
+    let box = WakuBox(providers: @[provider], dotenvPath: "",
+      settings: settings, apiKey: "fixture")
+    ensureWaku(box)
+    assert box.buildError == "", box.buildError
+    let text = box.waku.tools.execute("capability_request",
+      %*{"action": "check", "request_id": id})
+    assert "no model client is configured" notin text, text
+    assert "duplicate-analysis agent failed" in text, text
+    assert "only http:// and https://" in text, text
     removeDir(root)
 
 suite "phase 8b GET /api/reveal":

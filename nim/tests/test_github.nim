@@ -1,6 +1,7 @@
 ## `github_read` tests: argv validation, formatting and the runner
 ## paths with a stubbed `gh`. Offline only: the binary is never executed.
 
+import std/json
 import std/strutils
 import std/unittest
 
@@ -74,3 +75,104 @@ suite "github_read":
     let text = ghRead(run, "pr diff", 3, "", 10)
     assert "truncated at 8000 chars" in text
     assert "in a terminal" in text
+
+type
+  GhRecord = ref object
+    calls: seq[seq[string]]
+    ok: bool
+    output: string
+
+proc recordingRun(rec: GhRecord): GhRunner =
+  result = proc(argv: seq[string]): tuple[ok: bool,
+      text: string] {.closure.} =
+    rec.calls.add(argv)
+    (rec.ok, rec.output)
+
+proc searchRows(): string =
+  """[{"number": 7, "title": "Read Spotify playlists",
+    "state": "closed", "author": {"login": "ana"},
+    "updatedAt": "2026-10-01T00:00:00Z",
+    "url": "https://github.com/o/r/issues/7"}]"""
+
+suite "github issue search":
+  test "issue search builds exact argv and preserves list argv":
+    let rec = GhRecord(ok: true, output: searchRows())
+    let tool = makeGithubTool(recordingRun(rec))
+    let text = tool.fn(%*{"command": "issue search",
+      "query": "  spotify playback  ", "state": "closed",
+      "repo": "o/r", "limit": 999})
+    assert rec.calls.len == 1
+    assert rec.calls[0] == @["gh", "issue", "list",
+      "--search=spotify playback", "--state", "closed", "--repo", "o/r",
+      "--limit", "50", "--json",
+      "number,title,state,author,updatedAt,url"], $rec.calls[0]
+    assert text == "#7 [closed] Read Spotify playlists — @ana " &
+      "(updated 2026-10-01) https://github.com/o/r/issues/7"
+    let (ok, argv, _) = ghArgv("issue list", 0, "o/r", 10)
+    assert ok == true
+    assert argv == @["gh", "issue", "list", "--repo", "o/r",
+      "--limit", "10", "--json", ghJsonFields]
+
+  test "issue search maps open, closed and all states":
+    for state in ["open", "closed", "all"]:
+      let rec = GhRecord(ok: true, output: "[]")
+      let tool = makeGithubTool(recordingRun(rec))
+      discard tool.fn(%*{"command": "issue search",
+        "query": "spotify", "state": state, "repo": "o/r"})
+      assert rec.calls.len == 1
+      assert rec.calls[0] == @["gh", "issue", "list",
+        "--search=spotify", "--state", state, "--repo", "o/r",
+        "--limit", "10", "--json",
+        "number,title,state,author,updatedAt,url"], $rec.calls[0]
+
+  test "issue search empty results word per state":
+    for (state, expected) in [("open", "(none open)"),
+        ("closed", "(none closed)"), ("all", "(none)")]:
+      let rec = GhRecord(ok: true, output: "[]")
+      let tool = makeGithubTool(recordingRun(rec))
+      let text = tool.fn(%*{"command": "issue search",
+        "query": "spotify", "state": state, "repo": "o/r"})
+      assert text == expected, state & ": " & text
+      if state != "open":
+        assert "open" notin text, text
+
+  test "issue search refuses invalid query or state before the runner":
+    let cases = @[
+      (%*{"command": "issue search", "query": "", "state": "all"},
+        "An issue search needs a non-empty query."),
+      (%*{"command": "issue search", "query": "   ", "state": "all"},
+        "An issue search needs a non-empty query."),
+      (%*{"command": "issue search", "query": "line\nbreak",
+        "state": "all"},
+        "The issue search query must not contain a newline."),
+      (%*{"command": "issue search", "query": "x".repeat(201),
+        "state": "all"},
+        "The issue search query is over the 200-byte limit."),
+      (%*{"command": "issue search", "query": "spotify",
+        "state": "merged"},
+        "The issue search state must be one of: open, closed, all."),
+      (%*{"command": "issue search", "query": "spotify",
+        "state": ""},
+        "The issue search state must be one of: open, closed, all.")
+    ]
+    for (args, expected) in cases:
+      let rec = GhRecord(ok: true, output: "[]")
+      let tool = makeGithubTool(recordingRun(rec))
+      let text = tool.fn(args)
+      assert text == expected, text
+      assert rec.calls.len == 0, "runner was called for " & $args
+    let allowedRec = GhRecord(ok: true, output: "[]")
+    let allowedTool = makeGithubTool(recordingRun(allowedRec))
+    discard allowedTool.fn(%*{"command": "issue search",
+      "query": "x".repeat(200), "state": "open", "repo": "o/r"})
+    assert allowedRec.calls.len == 1
+
+  test "write commands remain refused before the runner":
+    for command in ["issue create", "issue close", "issue edit",
+        "issue comment", "pr merge", "pr close"]:
+      let rec = GhRecord(ok: true, output: "[]")
+      let tool = makeGithubTool(recordingRun(rec))
+      let text = tool.fn(%*{"command": command, "repo": "o/r"})
+      assert text == ghRefusal, command & ": " & text
+      assert "read-only" in text
+      assert rec.calls.len == 0, "write ran gh: " & command

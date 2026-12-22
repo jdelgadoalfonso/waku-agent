@@ -25,6 +25,7 @@ import db_connector/db_sqlite
 
 import ../app
 import ../atomicwrite
+import ../capability_requests
 import ../episodes
 import ../arena
 import ../catalog
@@ -33,6 +34,7 @@ import ../client
 import ../db
 import ../factstore
 import ../gather
+import ../github
 import ../integrations
 import ../observability
 import ../observe
@@ -722,6 +724,46 @@ proc embedPage*(staticDir, theme: string): (bool, string) =
     embedOrigins.join(" ")).replace("<html@@THEME@@>",
     "<html" & attr & ">"))
 
+proc capabilityClientFor(d: DashboardDeps): LlmClient =
+  if not d.capabilityClient.create.isNil:
+    return d.capabilityClient
+  if d.box.isNil:
+    return
+  try:
+    var s = d.box.settings
+    let key = if d.box.apiKey.len > 0: d.box.apiKey
+              else: getEnv("WAKU_API_KEY")
+    result = clientFor(s, d.box.providers, key, d.box.dotenvPath)
+  except CatchableError:
+    discard
+
+proc capabilityCheckAction(d: DashboardDeps, payload: JsonNode): JsonNode =
+  let requestId = jsonStr(payload.jget("request_id"))
+  let ghOn = if not d.box.isNil: d.box.settings.ghTool
+             else: not d.ghRun.isNil
+  var ghRunner: GhRunner = nil
+  if ghOn:
+    if not d.ghRun.isNil:
+      ghRunner = d.ghRun
+    else:
+      ghRunner = proc(argv: seq[string]): tuple[ok: bool,
+          text: string] {.closure.} =
+        liveGhRun(argv)
+  let model = if not d.box.isNil and d.box.settings.model.len > 0:
+      d.box.settings.model else: d.model
+  let seams = CapabilityRequestSeams(ghEnabled: ghOn, ghRun: ghRunner,
+    client: capabilityClientFor(d), model: model)
+  let outcome = checkCapabilityRequest(d.home, requestId, seams)
+  if not outcome.ok:
+    return %*{"ok": false, "error": outcome.error,
+      "request_id": outcome.requestId}
+  %*{"ok": true, "request_id": outcome.requestId,
+     "verdict": outcome.verdict, "candidates": outcome.candidates,
+     "state": "checked", "published": false,
+     "message": "Checked capability request " & outcome.requestId &
+       ": verdict " & outcome.verdict & " (" & $outcome.candidates.len &
+       " candidates). Nothing was published."}
+
 proc sessionAction*(d: DashboardDeps, payload: JsonNode): JsonNode =
   ## Port of `session_action`. `history` is a direct db read (safe to
   ## poll live — it never touches the agent). `new`/`switch` mutate the
@@ -729,6 +771,8 @@ proc sessionAction*(d: DashboardDeps, payload: JsonNode): JsonNode =
   ## browser-agent lock pattern as a seam); without one, `new` still
   ## mints a dated thread and `switch` loads its history read-only.
   let action = jsonStr(payload.jget("action"))
+  if action == "capability_check":
+    return capabilityCheckAction(d, payload)
   if action == "list":
     let dbL = connectDb(d.home)
     let conv = conversationList(dbL)

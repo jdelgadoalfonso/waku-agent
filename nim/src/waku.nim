@@ -77,6 +77,7 @@ import ./search
 import ./skills
 import ./style
 import ./telegram
+import ./trace
 import ./triage
 import ./voice
 import ./voiceio
@@ -214,7 +215,7 @@ proc writeHelp*() =
   echo "Commands:"
   for cmd in cliCommands:
     echo "  " & cmd
-  echo "  waku capability-request list|show <request-id>|reject <request-id>"
+  echo "  waku capability-request list|show <request-id>|reject <request-id>|check <request-id>"
   echo ""
   echo "Roles: no flag = orchestrator; `--role worker --agent <name>` = worker."
   echo ""
@@ -279,7 +280,9 @@ proc buildCliApp*(dotenvStart = "", homeEnv = ""): Waku =
     liveAppleSeams(), w.facts, w.episodes,
     mcpRegistryTools(setup.settings.home, processEnv(),
       getTime().toUnix(), liveStdioFactory(), liveHttpPostFn()),
-    browseFetch = liveBrowseFetch)
+    browseFetch = liveBrowseFetch, capabilityClient = setup.client,
+    capabilityModel = setup.settings.model,
+    capabilityObserver = w.tracer.tracerEvent())
   # Step 3: the host table a plugin calls back into, built where the live
   # client and the tool registry exist (never on this stack frame — a
   # plugin keeps its address for the process's lifetime), then every
@@ -1195,8 +1198,26 @@ proc runCommand*(args: seq[string], dotenvStart = "",
   if args[0] == "voice":  # phase 7d2: the live voice session
     return runVoiceCmd(dotenvStart)
   if args[0] == "capability-request":
-    return runCapabilityRequestCmd(loadSettings().home,
-      if args.len > 1: args[1 .. ^1] else: @[])
+    let subArgs = if args.len > 1: args[1 .. ^1] else: @[]
+    if subArgs.len > 0 and subArgs[0] == "check":
+      discard loadDotenv(dotenvStart)
+      var settings = loadSettings()
+      var seams = CapabilityRequestSeams(
+        ghEnabled: settings.ghTool,
+        model: settings.model,
+        ghRun: (proc(argv: seq[string]): tuple[ok: bool,
+            text: string] {.closure.} = liveGhRun(argv)))
+      if settings.ghTool:
+        try:
+          let setup = loadCliSetup(dotenvStart)
+          settings = setup.settings
+          seams.ghEnabled = setup.settings.ghTool
+          seams.model = setup.settings.model
+          seams.client = setup.client
+        except CatchableError as exc:
+          seams.clientError = exc.msg
+      return runCapabilityRequestCmd(settings.home, subArgs, seams)
+    return runCapabilityRequestCmd(loadSettings().home, subArgs)
   writeUsage()  # unknown, like Python: usage + exit 1
   return 1
 

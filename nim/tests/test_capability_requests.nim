@@ -9,6 +9,9 @@ import std/strutils
 import std/unittest
 
 import ../src/capability_requests
+import ../src/github
+import ../src/loop
+from ../src/mcp import sha256Hex
 import ../src/tools
 
 const
@@ -64,6 +67,101 @@ proc withSeams(home, configuredRepo: string,
     write: CapabilityRequestWrite = nil): Tool =
   makeCapabilityRequestTool(home, configuredRepo,
     CapabilityRequestSeams(newId: idGen, now: clock, write: write))
+
+proc frame(value: string): string =
+  $value.len & ":" & value
+
+proc expectedContentHash(doc: JsonNode): string =
+  var parts: seq[string] = @[]
+  parts.add(frame(doc["target_repo"].getStr()))
+  parts.add(frame(doc["title"].getStr()))
+  parts.add(frame(doc["goal"].getStr()))
+  parts.add(frame(doc["missing_capability"].getStr()))
+  parts.add(frame(doc["expected_outcome"].getStr()))
+  parts.add(frame(doc["footprint_rung"].getStr()))
+  let attempted = doc["attempted_tools"]
+  parts.add($attempted.len)
+  for item in attempted:
+    parts.add(frame(item.getStr()))
+  let criteria = doc["acceptance_criteria"]
+  parts.add($criteria.len)
+  for item in criteria:
+    parts.add(frame(item.getStr()))
+  sha256Hex(parts.join("|"))
+
+type
+  RunnerState = ref object
+    calls: seq[seq[string]]
+    ok: bool
+    output: string
+
+proc recordingGh(st: RunnerState): GhRunner =
+  result = proc(argv: seq[string]): tuple[ok: bool,
+      text: string] {.closure.} =
+    st.calls.add(argv)
+    (st.ok, st.output)
+
+type
+  ScriptState = ref object
+    responses: seq[JsonNode]
+    idx: int
+    requests: seq[JsonNode]
+
+proc scriptedClient(st: ScriptState): LlmClient =
+  result = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+    st.requests.add(copy(req))
+    let i = if st.idx < st.responses.len: st.idx
+            else: st.responses.len - 1
+    result = copy(st.responses[i])
+    inc st.idx)
+
+proc replyNode(text: string): JsonNode =
+  %*{"stop_reason": "end_turn", "usage": {"in": 10, "out": 5},
+     "content": [{"type": "text", "text": text}]}
+
+proc toolUseNode(name: string, input: JsonNode): JsonNode =
+  %*{"stop_reason": "tool_use", "usage": {"in": 10, "out": 5},
+     "content": [{"type": "tool_use", "id": "call_1", "name": name,
+                   "input": input}]}
+
+proc searchStep(state = "all", query = "spotify"): JsonNode =
+  toolUseNode("github_read", %*{"command": "issue search",
+    "query": query, "state": state})
+
+proc checkTool(home: string, enabled: bool, run: GhRunner,
+    client: LlmClient, clock = "2026-12-22T12:00:00Z",
+    write: CapabilityRequestWrite = nil, clientError = "",
+    observer: Observer = nil): Tool =
+  let nowFn: CapabilityRequestClock =
+    proc(): string {.closure.} = clock
+  makeCapabilityRequestTool(home, "",
+    CapabilityRequestSeams(ghEnabled: enabled, ghRun: run, client: client,
+      model: "test-model", now: nowFn, write: write,
+      clientError: clientError, observer: observer))
+
+proc seedDraft(home: string, target = "o/r", requestId = id1): JsonNode =
+  let gen: CapabilityRequestIdGen = proc(): string {.closure.} = requestId
+  let clock: CapabilityRequestClock =
+    proc(): string {.closure.} = "2026-12-22T10:00:00Z"
+  let tool = withSeams(home, "", gen, clock)
+  discard tool.fn(draftArgs(%*{"target_repo": target}))
+  parseFile(home, requestId)
+
+proc candidateJson(number: int, url, state, title, reason: string): JsonNode =
+  %*{"number": number, "url": url, "state": state, "title": title,
+     "reason": reason}
+
+proc verdictJson(verdict: string, candidates: seq[JsonNode]): string =
+  var node = %*{"verdict": verdict, "candidates": newJArray()}
+  for c in candidates:
+    node["candidates"].add(c)
+  $node
+
+proc searchRows(): string =
+  """[{"number": 7, "title": "Read Spotify playlists",
+    "state": "closed", "author": {"login": "ana"},
+    "updatedAt": "2026-10-01T00:00:00Z",
+    "url": "https://github.com/stored/repo/issues/7"}]"""
 
 suite "capability_request draft store":
   test "a draft writes one atomic JSON document and deterministic issue body":
@@ -364,7 +462,7 @@ suite "capability_request draft store":
     assert tool.fn(%*{}) ==
       "Unknown capability_request action ''. Allowed actions: draft, check. Nothing was saved and nothing was sent."
     assert tool.fn(%*{"action": "check", "request_id": id1}) ==
-      "Capability request check is unavailable in Phase 1: duplicate search is not implemented yet. Nothing was sent."
+      "Capability request '" & id1 & "' was not found. Nothing was saved."
     assert idCalls == 0
     assert writeCalls == 0
     assert jsonFiles(home).len == 0
@@ -434,7 +532,7 @@ suite "capability_request draft store":
       assert not dirExists(home / "capability-requests")
       removeDir(home)
 
-  test "check leaves an existing draft byte-identical":
+  test "check with GitHub disabled leaves an existing draft byte-identical":
     let home = freshHome("waku-cap-req-check-existing")
     let gen: CapabilityRequestIdGen = proc(): string {.closure.} = id1
     let clock: CapabilityRequestClock =
@@ -449,7 +547,7 @@ suite "capability_request draft store":
         raise newException(IOError, "must not write")
     let checkTool = withSeams(home, "", nil, nil, write)
     let text = checkTool.fn(%*{"action": "check", "request_id": id1})
-    assert text == "Capability request check is unavailable in Phase 1: duplicate search is not implemented yet. Nothing was sent."
+    assert text == "Duplicate check unavailable: GitHub tool is disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved."
     assert rawFile(home, id1) == before
     assert writeCalls == 0
     assert jsonFiles(home).len == 1
@@ -824,4 +922,444 @@ suite "store-level rejection for T3":
     assert result.error == "Could not save capability request at " & path &
       ": read-only. Nothing was saved and nothing was sent."
     assert rawFile(home, id1) == before
+    removeDir(home)
+
+suite "capability_request Phase 2 checks":
+  test "check stores each valid verdict with matching content hash":
+    let cases: seq[(string, seq[JsonNode])] = @[
+      ("duplicate", @[candidateJson(7,
+        "https://github.com/o/r/issues/7", "closed",
+        "Read Spotify playlists", "same playback goal")]),
+      ("related", @[candidateJson(7,
+        "https://github.com/o/r/issues/7", "open",
+        "Spotify read access", "overlaps on playlists")]),
+      ("new", @[]),
+      ("unknown", @[])
+    ]
+    for (verdict, candidates) in cases:
+      let home = freshHome("waku-cap-check-verdict-" & verdict)
+      discard seedDraft(home)
+      let state = ScriptState(responses:
+        @[searchStep(), replyNode(verdictJson(verdict, candidates))])
+      let run = RunnerState(ok: true, output: searchRows())
+      let tool = checkTool(home, true, recordingGh(run),
+        scriptedClient(state))
+      let text = tool.fn(%*{"action": "check", "request_id": id1})
+      assert text == "Checked capability request " & id1 &
+        ": verdict " & verdict & " (" & $candidates.len &
+        " candidates). Nothing was published.", text
+      let doc = parseFile(home, id1)
+      assert doc["state"].getStr() == "checked"
+      assert doc["updated_at"].getStr() == "2026-12-22T12:00:00Z"
+      assert doc["created_at"].getStr() == "2026-12-22T10:00:00Z"
+      assert doc["publication"].kind == JNull
+      assert doc["dedupe"].kind == JObject
+      assert doc["dedupe"]["verdict"].getStr() == verdict
+      assert doc["dedupe"]["checked_at"].getStr() ==
+        "2026-12-22T12:00:00Z"
+      assert doc["dedupe"]["target_repo"].getStr() == "o/r"
+      assert doc["dedupe"]["content_hash"].getStr() ==
+        expectedContentHash(doc)
+      let storedCands = doc["dedupe"]["candidates"]
+      assert storedCands.kind == JArray
+      assert storedCands.len == candidates.len
+      for i, c in candidates:
+        let stored = storedCands[i]
+        for key in ["number", "url", "state", "title", "reason"]:
+          assert stored[key] == c[key], key
+      assert state.requests.len == 2
+      assert run.calls.len == 1
+      removeDir(home)
+
+  test "check uses stored target_repo, offers only github_read and fences results":
+    let home = freshHome("waku-cap-check-scope")
+    discard seedDraft(home, "stored/repo")
+    let run = RunnerState(ok: true, output: searchRows())
+    let state = ScriptState(responses: @[
+      toolUseNode("github_read", %*{"command": "issue search",
+        "query": "spotify playback", "state": "all",
+        "repo": "other/repo"}),
+      replyNode(verdictJson("duplicate", @[candidateJson(7,
+        "https://github.com/stored/repo/issues/7", "closed",
+        "Read Spotify playlists", "same playback goal")]))
+    ])
+    let tool = checkTool(home, true, recordingGh(run),
+      scriptedClient(state))
+    let text = tool.fn(%*{"action": "check", "request_id": id1,
+      "target_repo": "ignored/repo"})
+    assert text == "Checked capability request " & id1 &
+      ": verdict duplicate (1 candidates). Nothing was published."
+    assert run.calls.len == 1
+    assert run.calls[0] == @["gh", "issue", "list",
+      "--search=spotify playback", "--state", "all",
+      "--repo", "stored/repo", "--limit", "10", "--json",
+      "number,title,state,author,updatedAt,url"], $run.calls[0]
+    assert state.requests.len == 2
+    let toolsNode = state.requests[0]["tools"]
+    assert toolsNode.kind == JArray and toolsNode.len == 1
+    assert toolsNode[0]["name"].getStr() == "github_read"
+    let system = state.requests[0]["system"].getStr()
+    assert "read-only" in system.toLowerAscii()
+    assert "github_read" in system
+    assert "ONLY" in system
+    assert "JSON" in system
+    let userContent = state.requests[0]["messages"][0]["content"].getStr()
+    for expected in ["stored/repo", "Play my Spotify focus playlist",
+        "Spotify playback control",
+        "Waku starts the named playlist on request", "search_web",
+        "Starts the requested playlist"]:
+      assert expected in userContent, expected
+    for forbidden in ["schema_version", "publication", "dedupe",
+        "created_at"]:
+      assert forbidden notin userContent, forbidden
+    let second = $state.requests[1]["messages"]
+    assert "<<<UNTRUSTED github issue text>>>" in second, second
+    assert "#7 [closed] Read Spotify playlists" in second
+    assert "<<<END UNTRUSTED github issue text>>>" in second
+    removeDir(home)
+
+  test "check refuses malformed or schema-invalid responses without writes":
+    let cases = @[
+      ("not json",
+        "Duplicate check unavailable: the agent returned malformed JSON. Nothing was saved."),
+      ("   ",
+        "Duplicate check unavailable: the agent returned malformed JSON. Nothing was saved."),
+      ("[]",
+        "Duplicate check unavailable: the agent returned an invalid verdict: expected a JSON object. Nothing was saved."),
+      (verdictJson("duplicate", @[]),
+        "Duplicate check unavailable: the agent returned an invalid verdict: verdict duplicate requires at least one candidate. Nothing was saved."),
+      ("{\"verdict\":\"related\"}",
+        "Duplicate check unavailable: the agent returned an invalid verdict: verdict related requires at least one candidate. Nothing was saved."),
+      ("{\"verdict\":\"maybe\",\"candidates\":[]}",
+        "Duplicate check unavailable: the agent returned an invalid verdict: verdict must be one of duplicate, related, new, unknown. Nothing was saved."),
+      ("{\"verdict\":7,\"candidates\":[]}",
+        "Duplicate check unavailable: the agent returned an invalid verdict: verdict must be one of duplicate, related, new, unknown. Nothing was saved."),
+      ("{\"verdict\":\"new\",\"candidates\":\"none\"}",
+        "Duplicate check unavailable: the agent returned an invalid verdict: candidates must be an array. Nothing was saved."),
+      ("{\"verdict\":\"duplicate\",\"candidates\":[\"x\"]}",
+        "Duplicate check unavailable: the agent returned an invalid verdict: candidate 0 must be an object. Nothing was saved."),
+      (verdictJson("duplicate", @[candidateJson(0,
+        "https://x/0", "open", "T", "R")]),
+        "Duplicate check unavailable: the agent returned an invalid verdict: candidate 0 number must be a positive integer. Nothing was saved."),
+      (verdictJson("duplicate", @[candidateJson(7,
+        "", "open", "T", "R")]),
+        "Duplicate check unavailable: the agent returned an invalid verdict: candidate 0 url must be a non-empty string. Nothing was saved."),
+      (verdictJson("duplicate", @[candidateJson(7,
+        "https://x/7", "merged", "T", "R")]),
+        "Duplicate check unavailable: the agent returned an invalid verdict: candidate 0 state must be open or closed. Nothing was saved."),
+      (verdictJson("duplicate", @[candidateJson(7,
+        "https://x/7", "open", "", "R")]),
+        "Duplicate check unavailable: the agent returned an invalid verdict: candidate 0 title must be a non-empty string. Nothing was saved."),
+      (verdictJson("duplicate", @[%*{"number": 7, "url": "https://x/7",
+        "state": "open", "title": "T", "reason": 3}]),
+        "Duplicate check unavailable: the agent returned an invalid verdict: candidate 0 reason must be a non-empty string. Nothing was saved.")
+    ]
+    for i, (response, expected) in cases:
+      let home = freshHome("waku-cap-check-invalid-" & $i)
+      discard seedDraft(home)
+      let before = rawFile(home, id1)
+      let state = ScriptState(responses: @[replyNode(response)])
+      let run = RunnerState(ok: true, output: "[]")
+      let tool = checkTool(home, true, recordingGh(run),
+        scriptedClient(state))
+      let text = tool.fn(%*{"action": "check", "request_id": id1})
+      assert text == expected, "case " & $i & ": " & text
+      assert rawFile(home, id1) == before
+      let doc = parseFile(home, id1)
+      assert doc["state"].getStr() == "draft"
+      assert doc["dedupe"].kind == JNull
+      assert run.calls.len == 0
+      removeDir(home)
+
+  test "check ignores extra fields and stores canonical candidates":
+    let home = freshHome("waku-cap-check-extra")
+    discard seedDraft(home)
+    let response = """{"verdict":"related","extra":"ignored",
+      "candidates":[{"number":7,"url":"https://x/7","state":"open",
+        "title":"T","reason":"R","extra":true}]}"""
+    let state = ScriptState(responses: @[searchStep(), replyNode(response)])
+    let run = RunnerState(ok: true, output: searchRows())
+    let tool = checkTool(home, true, recordingGh(run),
+      scriptedClient(state))
+    let text = tool.fn(%*{"action": "check", "request_id": id1})
+    assert "verdict related (1 candidates). Nothing was published." in text
+    let doc = parseFile(home, id1)
+    assert doc["dedupe"].len == 5
+    assert not doc["dedupe"].hasKey("extra")
+    let cand = doc["dedupe"]["candidates"][0]
+    assert cand.len == 5
+    assert not cand.hasKey("extra")
+    removeDir(home)
+
+  test "check runner failure leaves draft unchanged even with valid final JSON":
+    let home = freshHome("waku-cap-check-runfail")
+    discard seedDraft(home)
+    let before = rawFile(home, id1)
+    let run = RunnerState(ok: false, output: "gh down")
+    let state = ScriptState(responses: @[
+      toolUseNode("github_read", %*{"command": "issue search",
+        "query": "spotify", "state": "all"}),
+      replyNode(verdictJson("new", @[]))
+    ])
+    let tool = checkTool(home, true, recordingGh(run),
+      scriptedClient(state))
+    let text = tool.fn(%*{"action": "check", "request_id": id1})
+    assert text == "Duplicate check unavailable: a GitHub read failed: gh down. Nothing was saved."
+    assert rawFile(home, id1) == before
+    let doc = parseFile(home, id1)
+    assert doc["state"].getStr() == "draft"
+    assert doc["dedupe"].kind == JNull
+    assert run.calls.len == 1
+    assert state.requests.len == 2
+    removeDir(home)
+
+  test "check emits llm and tool events to the injected observer":
+    let home = freshHome("waku-cap-check-observer")
+    discard seedDraft(home)
+    let run = RunnerState(ok: true, output: searchRows())
+    let state = ScriptState(responses: @[
+      toolUseNode("github_read", %*{"command": "issue search",
+        "query": "spotify", "state": "all"}),
+      replyNode(verdictJson("related", @[candidateJson(7,
+        "https://github.com/stored/repo/issues/7", "closed",
+        "Read Spotify playlists", "overlaps")]))
+    ])
+    var events: seq[tuple[kind: string, ev: JsonNode]] = @[]
+    let observer: Observer = proc(kind: string, ev: JsonNode) {.closure.} =
+      events.add((kind, copy(ev)))
+    let tool = checkTool(home, true, recordingGh(run),
+      scriptedClient(state), observer = observer)
+    let text = tool.fn(%*{"action": "check", "request_id": id1})
+    assert text.startsWith("Checked capability request " & id1 &
+      ": verdict related (1 candidates). Nothing was published.")
+    var kinds: seq[string] = @[]
+    var toolNames: seq[string] = @[]
+    var llmCount = 0
+    for (kind, ev) in events:
+      kinds.add(kind)
+      if kind == "llm":
+        inc llmCount
+      if kind == "tool":
+        toolNames.add(ev["tool"].getStr())
+    assert "llm" in kinds, $kinds
+    assert llmCount >= 2, $kinds
+    assert "tool" in kinds, $kinds
+    assert toolNames == @["github_read"], $toolNames
+    removeDir(home)
+
+  test "nil client includes injected config detail and keeps exact text without it":
+    let home = freshHome("waku-cap-check-client-error")
+    discard seedDraft(home)
+    let before = rawFile(home, id1)
+    let run = RunnerState(ok: true, output: "[]")
+    let withDetail = checkTool(home, true, recordingGh(run), LlmClient(),
+      clientError = "Set ANTHROPIC_API_KEY in /tmp/.env")
+    let text1 = withDetail.fn(%*{"action": "check", "request_id": id1})
+    assert text1 == "Duplicate check unavailable: no model client is " &
+      "configured: Set ANTHROPIC_API_KEY in /tmp/.env. Nothing was saved.", text1
+    assert rawFile(home, id1) == before
+    assert run.calls.len == 0
+    let plain = checkTool(home, true, recordingGh(run), LlmClient())
+    let text2 = plain.fn(%*{"action": "check", "request_id": id1})
+    assert text2 == "Duplicate check unavailable: no model client is " &
+      "configured. Nothing was saved.", text2
+    assert rawFile(home, id1) == before
+    removeDir(home)
+
+  test "check with GitHub disabled or no client refuses without runs or writes":
+    let home = freshHome("waku-cap-check-gating")
+    discard seedDraft(home)
+    let before = rawFile(home, id1)
+    var writeCalls = 0
+    let write: CapabilityRequestWrite =
+      proc(path, data: string) {.closure.} =
+        inc writeCalls
+        raise newException(IOError, "must not write")
+    let run1 = RunnerState(ok: true, output: "[]")
+    let state1 = ScriptState(responses: @[replyNode(verdictJson("new", @[]))])
+    let disabledTool = checkTool(home, false, recordingGh(run1),
+      scriptedClient(state1), write = write)
+    let text1 = disabledTool.fn(%*{"action": "check", "request_id": id1})
+    assert text1 == "Duplicate check unavailable: GitHub tool is disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved."
+    assert run1.calls.len == 0
+    assert state1.requests.len == 0
+    assert writeCalls == 0
+    assert rawFile(home, id1) == before
+    let run2 = RunnerState(ok: true, output: "[]")
+    let noClientTool = checkTool(home, true, recordingGh(run2),
+      LlmClient(), write = write)
+    let text2 = noClientTool.fn(%*{"action": "check", "request_id": id1})
+    assert text2 == "Duplicate check unavailable: no model client is configured. Nothing was saved."
+    assert run2.calls.len == 0
+    assert writeCalls == 0
+    assert rawFile(home, id1) == before
+    removeDir(home)
+
+  test "check refuses rejected, published and publish_unknown without writes":
+    for stateName in ["rejected", "published", "publish_unknown"]:
+      let home = freshHome("waku-cap-check-state-" & stateName)
+      discard seedDraft(home)
+      var doc = parseFile(home, id1)
+      doc["state"] = %stateName
+      if stateName == "published":
+        doc["publication"] = %*{"url": "https://github.com/o/r/issues/7"}
+      writeDocFile(home, id1, doc)
+      let before = rawFile(home, id1)
+      let run = RunnerState(ok: true, output: "[]")
+      let state = ScriptState(responses:
+        @[replyNode(verdictJson("new", @[]))])
+      let tool = checkTool(home, true, recordingGh(run),
+        scriptedClient(state))
+      let text = tool.fn(%*{"action": "check", "request_id": id1})
+      assert text == "Capability request '" & id1 & "' is in state '" &
+        stateName & "' and cannot be checked. Nothing was saved."
+      assert rawFile(home, id1) == before
+      assert run.calls.len == 0
+      assert state.requests.len == 0
+      removeDir(home)
+
+  test "check caps GitHub reads at 8 and issue views at 5":
+    let home = freshHome("waku-cap-check-budget")
+    discard seedDraft(home)
+    let before = rawFile(home, id1)
+    let run = RunnerState(ok: true, output: searchRows())
+    var searchResponses: seq[JsonNode] = @[]
+    for i in 0 ..< 10:
+      searchResponses.add(toolUseNode("github_read",
+        %*{"command": "issue search", "query": "spotify",
+           "state": "all"}))
+    let searchState = ScriptState(responses: searchResponses)
+    let searchTool = checkTool(home, true, recordingGh(run),
+      scriptedClient(searchState))
+    let searchText = searchTool.fn(%*{"action": "check",
+      "request_id": id1})
+    assert run.calls.len == 8, $run.calls.len
+    assert searchText == "Duplicate check unavailable: a GitHub read failed: Duplicate check budget exhausted: at most 8 GitHub reads are allowed per check. Nothing was saved.", searchText
+    assert rawFile(home, id1) == before
+    let run2 = RunnerState(ok: true, output: "Issue body text")
+    var viewResponses: seq[JsonNode] = @[]
+    for i in 0 ..< 10:
+      viewResponses.add(toolUseNode("github_read",
+        %*{"command": "issue view", "number": 1}))
+    let viewState = ScriptState(responses: viewResponses)
+    let viewTool = checkTool(home, true, recordingGh(run2),
+      scriptedClient(viewState))
+    let viewText = viewTool.fn(%*{"action": "check",
+      "request_id": id1})
+    assert run2.calls.len == 5, $run2.calls.len
+    for argv in run2.calls:
+      assert argv.len >= 3 and argv[1] == "issue" and argv[2] == "view"
+    assert viewText == "Duplicate check unavailable: a GitHub read failed: Duplicate check budget exhausted: at most 5 issue view reads are allowed per check. Nothing was saved.", viewText
+    assert rawFile(home, id1) == before
+    assert parseFile(home, id1)["state"].getStr() == "draft"
+    removeDir(home)
+
+  test "check re-checks from checked and revision invalidates evidence":
+    let home = freshHome("waku-cap-check-recheck")
+    discard seedDraft(home)
+    let run = RunnerState(ok: true, output: searchRows())
+    let firstState = ScriptState(responses: @[searchStep(),
+      replyNode(verdictJson("related",
+        @[candidateJson(7, "https://github.com/o/r/issues/7", "open",
+          "Spotify read access", "overlaps on playlists")]))])
+    let firstTool = checkTool(home, true, recordingGh(run),
+      scriptedClient(firstState), "2026-12-22T12:00:00Z")
+    let firstText = firstTool.fn(%*{"action": "check",
+      "request_id": id1})
+    assert firstText.startsWith("Checked capability request " & id1 &
+      ": verdict related (1 candidates). Nothing was published.")
+    var doc = parseFile(home, id1)
+    assert doc["state"].getStr() == "checked"
+    assert doc["dedupe"]["verdict"].getStr() == "related"
+    let secondState = ScriptState(responses:
+      @[searchStep(), replyNode(verdictJson("new", @[]))])
+    let secondTool = checkTool(home, true, recordingGh(run),
+      scriptedClient(secondState), "2026-12-22T13:00:00Z")
+    discard secondTool.fn(%*{"action": "check", "request_id": id1})
+    doc = parseFile(home, id1)
+    assert doc["state"].getStr() == "checked"
+    assert doc["dedupe"]["verdict"].getStr() == "new"
+    assert doc["dedupe"]["checked_at"].getStr() ==
+      "2026-12-22T13:00:00Z"
+    assert doc["updated_at"].getStr() == "2026-12-22T13:00:00Z"
+    let gen: CapabilityRequestIdGen = proc(): string {.closure.} = id1
+    let revTool = withSeams(home, "", gen)
+    let revText = revTool.fn(draftArgs(%*{"request_id": id1,
+      "target_repo": "new/repo"}))
+    assert "Revised capability request " & id1 in revText
+    let revised = parseFile(home, id1)
+    assert revised["state"].getStr() == "draft"
+    assert revised["dedupe"].kind == JNull
+    assert revised["publication"].kind == JNull
+    assert revised["target_repo"].getStr() == "new/repo"
+    removeDir(home)
+
+  test "check refuses a schema-valid verdict with zero searches":
+    let home = freshHome("waku-cap-check-nosearch")
+    discard seedDraft(home)
+    let before = rawFile(home, id1)
+    let state = ScriptState(responses: @[replyNode(verdictJson("new", @[]))])
+    let run = RunnerState(ok: true, output: "[]")
+    let tool = checkTool(home, true, recordingGh(run), scriptedClient(state))
+    let text = tool.fn(%*{"action": "check", "request_id": id1})
+    assert text == "Duplicate check unavailable: the agent did not " &
+      "complete successful open and closed issue searches. Nothing was saved."
+    assert rawFile(home, id1) == before
+    assert parseFile(home, id1)["dedupe"].kind == JNull
+    removeDir(home)
+
+  test "check refuses open-only search coverage":
+    let home = freshHome("waku-cap-check-openonly")
+    discard seedDraft(home)
+    let before = rawFile(home, id1)
+    let state = ScriptState(responses:
+      @[searchStep("open"), replyNode(verdictJson("new", @[]))])
+    let run = RunnerState(ok: true, output: searchRows())
+    let tool = checkTool(home, true, recordingGh(run), scriptedClient(state))
+    let text = tool.fn(%*{"action": "check", "request_id": id1})
+    assert text == "Duplicate check unavailable: the agent did not " &
+      "complete successful open and closed issue searches. Nothing was saved."
+    assert rawFile(home, id1) == before
+    assert parseFile(home, id1)["dedupe"].kind == JNull
+    removeDir(home)
+
+  test "check refuses a fabricated candidate number":
+    let home = freshHome("waku-cap-check-fabricated")
+    discard seedDraft(home)
+    let before = rawFile(home, id1)
+    let state = ScriptState(responses: @[searchStep(), replyNode(
+      verdictJson("duplicate",
+        @[candidateJson(99, "https://x/99", "open", "T", "R")]))])
+    let run = RunnerState(ok: true, output: searchRows())
+    let tool = checkTool(home, true, recordingGh(run), scriptedClient(state))
+    let text = tool.fn(%*{"action": "check", "request_id": id1})
+    assert text == "Duplicate check unavailable: a cited candidate was " &
+      "not returned by a completed GitHub read. Nothing was saved."
+    assert rawFile(home, id1) == before
+    assert parseFile(home, id1)["dedupe"].kind == JNull
+    removeDir(home)
+
+  test "check refuses a stale snapshot mutated during the run":
+    let home = freshHome("waku-cap-check-mutated")
+    discard seedDraft(home)
+    var rejectedRaw = ""
+    var calls = 0
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      inc calls
+      if calls == 1:
+        discard rejectCapabilityRequest(home, id1,
+          CapabilityRequestSeams(now: proc(): string {.closure.} =
+            "2026-12-22T11:00:00Z"))
+        rejectedRaw = rawFile(home, id1)
+        searchStep()
+      else:
+        replyNode(verdictJson("new", @[])))
+    let run = RunnerState(ok: true, output: searchRows())
+    let tool = checkTool(home, true, recordingGh(run), client)
+    let text = tool.fn(%*{"action": "check", "request_id": id1})
+    assert text == "Capability request '" & id1 & "' changed while the " &
+      "duplicate check was running. Nothing was saved."
+    assert rawFile(home, id1) == rejectedRaw
+    assert parseFile(home, id1)["state"].getStr() == "rejected"
+    assert parseFile(home, id1)["dedupe"].kind == JNull
     removeDir(home)

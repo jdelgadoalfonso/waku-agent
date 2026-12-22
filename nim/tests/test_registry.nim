@@ -19,6 +19,7 @@ import ../src/calendar
 import ../src/experimental
 import ../src/github
 import ../src/gitlab
+import ../src/loop
 import ../src/mcp
 import ../src/search
 import ../src/registry
@@ -486,7 +487,7 @@ suite "buildRegistry":
     let before = readFile(files[0])
     let checked = reg.execute("capability_request", %*{"action": "check",
       "request_id": doc["request_id"].getStr()})
-    assert checked == "Capability request check is unavailable in Phase 1: duplicate search is not implemented yet. Nothing was sent."
+    assert checked == "Duplicate check unavailable: no model client is configured. Nothing was saved."
     assert readFile(files[0]) == before
     let refused = reg.execute("capability_request", %*{"action": "publish",
       "title": "x", "goal": "y", "missing_capability": "z"})
@@ -543,4 +544,65 @@ suite "buildRegistry":
     assert files.len == 1
     let doc = parseJson(readFile(files[0]))
     assert doc["target_repo"].getStr() == "ShenSeanChen/waku-agent"
+    removeDir(home)
+
+  test "capability_request check runs through registry seams and still publishes nothing":
+    let home = freshHome("waku-reg-cap-check")
+    let db = connectDb(home)
+    var settings = baseSettings(home)
+    settings.ghTool = true
+    settings.ghRepo = "cfg/repo"
+    var ghCalls: seq[seq[string]] = @[]
+    let gh: GhRunner =
+      proc(argv: seq[string]): tuple[ok: bool, text: string] {.closure.} =
+        ghCalls.add(argv)
+        (true, """[{"number": 7, "title": "Spotify", "state": "closed",
+          "author": {"login": "ana"},
+          "updatedAt": "2026-10-01T00:00:00Z",
+          "url": "https://github.com/cfg/repo/issues/7"}]""")
+    var calls = 0
+    let client = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      inc calls
+      if calls == 1:
+        %*{"stop_reason": "tool_use", "usage": {"in": 1, "out": 1},
+           "content": [{"type": "tool_use", "id": "t1",
+             "name": "github_read",
+             "input": {"command": "issue search", "query": "spotify",
+                       "state": "all"}}]}
+      else:
+        %*{"stop_reason": "end_turn", "usage": {"in": 1, "out": 1},
+           "content": [{"type": "text", "text":
+             "{\"verdict\":\"duplicate\",\"candidates\":[{\"number\":7,\"url\":\"https://github.com/cfg/repo/issues/7\",\"state\":\"closed\",\"title\":\"Spotify\",\"reason\":\"same goal\"}]}"}]})
+    let reg = buildRegistry(db, home, settings, stubFetch, gh, stubPi(),
+      stubApple(), sqliteFactStore(db), sqliteEpisodeStore(db),
+      capabilityClient = client, capabilityModel = "test-model")
+    db.close()
+    let draft = reg.execute("capability_request", %*{"action": "draft",
+      "title": "Add Spotify", "goal": "Play Spotify",
+      "missing_capability": "Spotify playback"})
+    assert "Nothing was sent." in draft
+    var docPath = ""
+    for f in walkFiles(home / "capability-requests" / "*.json"):
+      docPath = f
+    assert docPath.len > 0
+    let doc = parseJson(readFile(docPath))
+    assert doc["target_repo"].getStr() == "cfg/repo"
+    let checked = reg.execute("capability_request", %*{"action": "check",
+      "request_id": doc["request_id"].getStr()})
+    assert checked == "Checked capability request " &
+      doc["request_id"].getStr() &
+      ": verdict duplicate (1 candidates). Nothing was published."
+    assert ghCalls.len == 1
+    assert ghCalls[0] == @["gh", "issue", "list", "--search=spotify",
+      "--state", "all", "--repo", "cfg/repo", "--limit", "10",
+      "--json", "number,title,state,author,updatedAt,url"], $ghCalls[0]
+    let stored = parseJson(readFile(docPath))
+    assert stored["state"].getStr() == "checked"
+    assert stored["dedupe"]["verdict"].getStr() == "duplicate"
+    assert stored["dedupe"]["target_repo"].getStr() == "cfg/repo"
+    let refused = reg.execute("capability_request", %*{"action": "publish"})
+    assert refused == "Unknown capability_request action 'publish'. Allowed actions: draft, check. Nothing was saved and nothing was sent."
+    for t in reg.tools:
+      assert t.name notin ["publish", "capability_request_publish",
+        "publish_capability_request"]
     removeDir(home)

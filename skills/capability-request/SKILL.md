@@ -50,14 +50,20 @@ draft automatically.
 Report the gap from what the tool returned. Waku does not claim that one
 failed attempt proves no possible capability exists.
 
-## Phase 1 boundary
+## Phase 2 boundary
 
-`capability_request` only writes a local JSON draft under
-`.waku/capability-requests/`. It needs no GitHub credentials and makes no
-network call. `action: "check"` answers that duplicate search is unavailable
-in Phase 1. There is no publication action in the model's tools: nothing is
-sent, and a person decides later whether to inspect, reject or publish a
-draft. A person can inspect local drafts with `waku capability-request list`
-and `waku capability-request show <request-id>`, and reject one with
+`capability_request` writes a local JSON draft under
+`.waku/capability-requests/`; `action: "draft"` needs no GitHub credentials
+and makes no network call. `action: "check"` requires the GitHub tool
+(`WAKU_GH_TOOL=1`) and a configured model; it runs a bounded read-only
+duplicate analyst that searches open and closed GitHub issues through
+`github_read` and records a verdict (`duplicate`, `related`, `new` or
+`unknown`) with its evidence. When either dependency is missing, the check
+reports that it is unavailable and changes nothing. There is no publication
+action in the model's tools: nothing is published, and a person decides later
+whether to inspect, reject or publish a draft. A person can inspect local
+drafts with `waku capability-request list` and
+`waku capability-request show <request-id>`, check one with
+`waku capability-request check <request-id>`, and reject one with
 `waku capability-request reject <request-id>`. Tell the person the draft path
-and that nothing was sent.
+and that nothing was published.

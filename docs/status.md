@@ -63,7 +63,7 @@ revoking it leaves the calendar alone.
 turn runs it headless instead of the loop. The Memory tab proposes, approves and
 forks skills home; a compiled skill skips streaming, the research reads and the MCP filter.
 
-**Capability requests stay local in Phase 1.** `capability_request` drafts one JSON file under `.waku/capability-requests/` and sends nothing; `waku capability-request list`, `show` and `reject` inspect and reject local drafts, while duplicate checks and publication are not built yet.
+**Capability requests have local drafts and bounded duplicate checks in Phase 2.** `capability_request` drafts one JSON file under `.waku/capability-requests/` and sends nothing on `draft`; `check` runs a read-only agent with only `github_read` (at most 8 reads and 5 `issue view` calls), searches open and closed issues in the stored target repository, and records a validated verdict and evidence in `checked`. `waku capability-request list`, `show`, `reject` and `check` inspect, reject or check local drafts, and the dashboard's `capability_check` action on `/api/session` runs the same check. Publication is not built yet.
 
 ## Known broken
 
