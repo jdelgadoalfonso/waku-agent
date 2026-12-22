@@ -1,0 +1,28 @@
+{
+  "title": "Capability request walkthrough",
+  "brief": "Show how Waku's proposed local capability drafts, read-only duplicate checks, and human-only GitHub publication fit into the dashboard and CLI without implying that the feature is implemented.",
+  "feature": "odd/tasks/capability-request.md",
+  "artboards": [
+    {
+      "file": "01-guided-review.html",
+      "title": "Guided dashboard review",
+      "tradeoff": "The three-column workspace makes request management and publication evidence clear, but it carries the highest information density.",
+      "width": 1440,
+      "height": 1000
+    },
+    {
+      "file": "02-conversation-journey.html",
+      "title": "Conversation-led journey",
+      "tradeoff": "The chat timeline explains why each boundary exists, but it manages fewer requests than the dashboard workspace.",
+      "width": 1440,
+      "height": 1000
+    },
+    {
+      "file": "03-cli-workbench.html",
+      "title": "CLI workbench",
+      "tradeoff": "The terminal examples teach exact commands and recovery behavior, but they favor people who are comfortable in a shell.",
+      "width": 1440,
+      "height": 1000
+    }
+  ]
+}

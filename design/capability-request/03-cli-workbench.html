@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Waku — Capability request CLI workbench</title>
+<style>
+:root{color-scheme:light;--surface-bg:#E1E1D9;--text-ink:#161614;--surface-paper:color-mix(in srgb,var(--text-ink) 4%,var(--surface-bg));--surface-raised:color-mix(in srgb,var(--text-ink) 8%,var(--surface-bg));--surface-sunk:color-mix(in srgb,var(--text-ink) 12%,var(--surface-bg));--text-muted:color-mix(in srgb,var(--text-ink) 82%,var(--surface-bg));--text-faint:color-mix(in srgb,var(--text-ink) 62%,var(--surface-bg));--rule:color-mix(in srgb,var(--text-ink) 19%,var(--surface-bg));--rule-hard:color-mix(in srgb,var(--text-ink) 42%,var(--surface-bg));--accent:#E1AE05;--accent-fg:#735903;--accent-ink:#161614;--ok:#2B7754;--warn:#8C5617;--bad:#AA2E11;--face-sans:"Instrument Sans","Helvetica Neue",Arial,sans-serif;--face-mono:"JetBrains Mono",ui-monospace,Menlo,monospace;--face-display:"Playfair Display SC",Georgia,serif;--text-xs:12px;--text-sm:13px;--text-base:15px;--text-lg:20px;--text-xl:27px;--text-2xl:36px;--leading-tight:1.12;--leading-snug:1.3;--leading-normal:1.55;--tracking-label:.16em;--space-2:8px;--space-3:12px;--space-4:16px;--space-6:24px;--space-8:32px;--radius:2px;--shape-pill:999px;--motion-fast:.18s;--motion-ease:ease}
+*{box-sizing:border-box}body{margin:0;background:var(--surface-bg);color:var(--text-ink);font:var(--text-base)/var(--leading-normal) var(--face-sans)}button{font:inherit;min-height:44px;border:1px solid var(--rule-hard);border-radius:var(--radius);padding:var(--space-2) var(--space-4);background:var(--surface-paper);color:var(--text-ink);cursor:pointer;transition:background var(--motion-fast) var(--motion-ease)}button:hover{background:var(--surface-raised)}button:active{background:var(--surface-sunk)}button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.preview{padding:var(--space-2) var(--space-4);background:var(--accent);color:var(--accent-ink);font:var(--text-xs) var(--face-mono);letter-spacing:var(--tracking-label);text-align:center}.header{display:flex;justify-content:space-between;align-items:center;gap:var(--space-4);padding:var(--space-4) var(--space-8);border-bottom:1px solid var(--rule);background:var(--surface-paper)}.brand{font:var(--text-xl) var(--face-display)}.badge{display:inline-flex;width:max-content;border:1px solid var(--rule-hard);border-radius:var(--shape-pill);padding:2px var(--space-2);font:var(--text-xs) var(--face-mono);text-transform:uppercase}.badge.ok{color:var(--ok);border-color:var(--ok)}.badge.warn{color:var(--warn);border-color:var(--warn)}main{max-width:1400px;margin:auto;padding:var(--space-8)}h1,h2,h3,p{margin-top:0}h1{font:var(--text-2xl)/var(--leading-tight) var(--face-display);margin-bottom:var(--space-2)}h2{font-size:var(--text-xl)}h3{font-size:var(--text-base)}.label{font:var(--text-xs) var(--face-mono);letter-spacing:var(--tracking-label);text-transform:uppercase;color:var(--text-faint)}.muted{color:var(--text-muted)}.mono{font-family:var(--face-mono);font-size:var(--text-sm);overflow-wrap:anywhere}.workbench{display:grid;grid-template-columns:300px minmax(0,1fr);gap:var(--space-6);margin-top:var(--space-6)}.commands{display:grid;gap:var(--space-2);align-content:start}.command-button{text-align:left;height:auto;padding:var(--space-3)}.command-button strong,.command-button span{display:block}.command-button span{font-size:var(--text-sm);color:var(--text-muted);margin-top:var(--space-2)}.command-button[aria-pressed="true"]{border-left:3px solid var(--accent);background:var(--surface-sunk)}.command-button[aria-pressed="true"] span{color:var(--text-ink)}.terminal{border:1px solid var(--rule-hard);background:var(--text-ink);color:var(--surface-bg);border-radius:var(--radius);min-height:530px;display:flex;flex-direction:column}.terminal-bar{display:flex;justify-content:space-between;gap:var(--space-4);padding:var(--space-3) var(--space-4);border-bottom:1px solid var(--rule-hard);font:var(--text-xs) var(--face-mono);letter-spacing:var(--tracking-label);text-transform:uppercase}.terminal pre{flex:1;margin:0;padding:var(--space-6);white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;font:var(--text-sm)/var(--leading-normal) var(--face-mono)}.terminal-footer{padding:var(--space-3) var(--space-4);border-top:1px solid var(--rule-hard);font:var(--text-xs) var(--face-mono)}.notes{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--space-4);margin-top:var(--space-6)}.note-card{border-top:3px solid var(--rule);padding-top:var(--space-3)}.note-card.phase1{border-color:var(--ok)}.note-card.phase2{border-color:var(--accent)}.note-card.phase3{border-color:var(--warn)}.note-card p{font-size:var(--text-sm);color:var(--text-muted);margin-bottom:0}.status-line{margin-top:var(--space-4);padding:var(--space-4);border:1px solid var(--rule);background:var(--surface-paper)}.status-line strong{display:block}.toast{position:fixed;right:var(--space-6);bottom:var(--space-6);max-width:420px;padding:var(--space-4);background:var(--text-ink);color:var(--surface-bg);border:1px solid var(--accent);border-radius:var(--radius)}.toast[hidden]{display:none}
+@media(max-width:900px){main{padding:var(--space-4)}.header{padding:var(--space-4)}.workbench{grid-template-columns:1fr}.commands{grid-template-columns:1fr 1fr}.terminal{min-height:460px}.terminal pre{padding:var(--space-4)}.notes{grid-template-columns:1fr}.toast{left:var(--space-4);right:var(--space-4);bottom:var(--space-4)}}
+@media(max-width:520px){.commands{grid-template-columns:1fr}.header{align-items:start;flex-direction:column}.terminal{min-height:520px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="preview">DESIGN PREVIEW — SELECT A COMMAND TO INSPECT ITS PLANNED INPUT AND OUTPUT</div>
+<header class="header"><span class="brand">Waku</span><span class="badge ok">Local-first CLI walkthrough</span></header>
+<main>
+<p class="label">Same request, terminal-first operation</p><h1>Inspect, check, publish, recover</h1><p class="muted">The CLI shares the draft store and publisher with the dashboard. Publication always requires an interactive human answer.</p>
+<div class="workbench">
+<section aria-labelledby="commands-title"><h2 id="commands-title" class="label">Command walkthrough</h2><div class="commands">
+<button class="command-button" data-command="list" aria-pressed="true"><strong class="mono">list</strong><span>See local requests and their states.</span></button>
+<button class="command-button" data-command="show" aria-pressed="false"><strong class="mono">show</strong><span>Inspect the exact JSON metadata and public body.</span></button>
+<button class="command-button" data-command="check" aria-pressed="false"><strong class="mono">check</strong><span>Run the bounded read-only duplicate agent.</span></button>
+<button class="command-button" data-command="publish" aria-pressed="false"><strong class="mono">publish</strong><span>Preview the external effect and cancel safely.</span></button>
+<button class="command-button" data-command="reconcile" aria-pressed="false"><strong class="mono">reconcile</strong><span>Resolve a timeout without a blind retry.</span></button>
+</div><div class="status-line"><span class="label">Safety property</span><strong id="safety-title">No credentials needed</strong><p class="muted" id="safety-copy">Listing and drafting stay local. Unknown IDs return a nonzero exit code without changing stored data.</p></div></section>
+<section class="terminal" aria-labelledby="terminal-title"><div class="terminal-bar"><span id="terminal-title">Interactive preview</span><span>zsh · waku</span></div><pre id="output" tabindex="0"></pre><div class="terminal-footer">Design output only · no process ran · no file changed</div></section>
+</div>
+<div class="notes" aria-label="Phase summary">
+<article class="note-card phase1"><h3>Phase 1 stays on your machine</h3><p>The tool and skill create JSON drafts. The CLI lists, shows, and rejects them without GitHub credentials.</p></article>
+<article class="note-card phase2"><h3>Phase 2 reads public evidence</h3><p>The agent searches open and closed issues with at most eight reads. A verdict never publishes or rejects automatically.</p></article>
+<article class="note-card phase3"><h3>Phase 3 requires a person</h3><p>The CLI has no <span class="mono">--yes</span> bypass. A timeout enters <span class="mono">publish_unknown</span> and blocks blind retries.</p></article>
+</div>
+</main>
+<div class="toast" id="toast" role="status" hidden></div>
+<script>
+const examples={
+list:{command:'waku capability-request list',output:`ID           STATE      TITLE                              TARGET
+cr_01JSPOTIFY checked    Play a named Spotify playlist     ShenSeanChen/waku-agent
+cr_01JCALDAV  draft      Read CalDAV calendars             ShenSeanChen/waku-agent
+cr_01JHUE     rejected   Control Philips Hue lights        ShenSeanChen/waku-agent
+
+3 local requests · no network call made`,title:'No credentials needed',copy:'Listing and drafting stay local. Unknown IDs return a nonzero exit code without changing stored data.'},
+show:{command:'waku capability-request show cr_01JSPOTIFY',output:`Request: cr_01JSPOTIFY
+State: checked
+Verdict: related
+Target: ShenSeanChen/waku-agent
+
+Title: Play a named Spotify playlist
+
+What you're trying to do
+Ask Waku to play my Spotify focus playlist. The available tools cannot control Spotify playback.
+
+Expected outcome
+Waku starts the named playlist and reports which playlist started.
+
+Hidden reconciliation marker
+<!-- waku-capability-request: cr_01JSPOTIFY -->`,title:'Exact public bytes',copy:'The show command exposes the same target, title, body, and evidence that publication will freeze.'},
+check:{command:'waku capability-request check cr_01JSPOTIFY',output:`Searching open and closed issues in ShenSeanChen/waku-agent…
+Read calls: 3 of 8 maximum
+
+Verdict: RELATED
+#477 · open · Read Spotify playlists
+Reason: read access does not request playback control.
+
+Draft state: checked
+No issue was created, commented on, closed, or rejected.`,title:'Read-only agent',copy:'The agent receives github_read only. It cannot mutate the draft, invoke the publisher, or write to GitHub.'},
+publish:{command:'waku capability-request publish cr_01JSPOTIFY',output:`Target: ShenSeanChen/waku-agent
+Title: Play a named Spotify playlist
+Evidence: related issue #477; no exact duplicate
+
+[The complete issue body appears here before confirmation.]
+
+Publish to ShenSeanChen/waku-agent? [y/N] n
+Cancelled. No issue was created and no file changed.
+
+This command requires an interactive answer. There is no --yes bypass.`,title:'Human confirmation',copy:'The exact repository and issue bytes precede the prompt. Cancellation leaves the local request unchanged.'},
+reconcile:{command:'waku capability-request reconcile cr_01JSPOTIFY',output:`Previous state: publish_unknown
+Reason: gh timed out after the request may have started
+
+Searching for marker: cr_01JSPOTIFY
+Found exactly one issue: #482 · Play a named Spotify playlist
+
+State: published
+URL: github.com/ShenSeanChen/waku-agent/issues/482
+A repeated publish now returns this URL without creating another issue.`,title:'No blind retry',copy:'Reconciliation accepts exactly one hidden request marker. Zero or multiple matches require human resolution.'}
+};
+const output=document.getElementById('output'),title=document.getElementById('safety-title'),copy=document.getElementById('safety-copy'),toast=document.getElementById('toast');let timer;
+function notify(message){clearTimeout(timer);toast.textContent=message;toast.hidden=false;timer=setTimeout(()=>toast.hidden=true,4000)}
+function select(name){const item=examples[name];output.textContent='$ '+item.command+'\n\n'+item.output;title.textContent=item.title;copy.textContent=item.copy;document.querySelectorAll('[data-command]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.command===name)));output.focus({preventScroll:true})}
+document.querySelectorAll('[data-command]').forEach(button=>button.addEventListener('click',()=>{select(button.dataset.command);notify('Design preview: the '+button.dataset.command+' example did not execute.')}));
+select('list');
+</script>
+</body>
+</html>
