@@ -231,7 +231,7 @@ Each tool card shows `cost_usd` and the provider when the result carries them
 not offer, and the system prompt says not to call them; hosted containers set
 it to treg's `balance` and `resources_list`, which the relay refuses.
 
-### Capability requests: local drafts, duplicate checks and CLI publication
+### Capability requests: local drafts, duplicate checks and human publication
 
 The always-registered `capability_request` tool drafts a missing capability as
 one JSON document under `.waku/capability-requests/<request-id>.json` through
@@ -272,8 +272,17 @@ URL or returns the request to `draft` with `--not-created`. The CLI
 (`publish`, `reconcile`, `resolve`) shares this service; the `waku
 capability-request publish` command previews the exact repository, title, body
 and evidence, requires an interactive terminal, and never takes a bypass flag.
-No publication action exists in the model registry, and the dashboard
-publication panel is pending T6.
+The local dashboard's Capability requests panel reads `capability_list` on the
+existing `POST /api/session` dispatch and calls `capability_check`,
+`capability_publish`, `capability_reconcile`, `capability_resolve` and
+`capability_reject` through the same services. Publication opens a dialog
+showing the target, exact title and issue body, duplicate evidence, the
+contextual unchecked/duplicate overrides and a repository override; the
+backend requires `confirm: true` and records source `dashboard`. The hosted
+gateway's policy refuses `capability_publish`, `capability_reconcile` and
+`capability_resolve` on `POST /api/session`, while `capability_list`,
+`capability_check` and `capability_reject` remain local/read actions. No
+publication action exists in the model registry.
 
 ### A skill can compile to a plugin
 

@@ -672,3 +672,339 @@ const VIEWS = {
     return h;
   },
 };
+
+// --- Capability requests (Phase 3): local review, confirmation, recovery ---
+// Self-fetching page like Observability: the list comes from the existing
+// POST /api/session action `capability_list`; every write action is a human
+// click, and publication only happens from the confirmation dialog. Module
+// state survives the 5s refresh so the selected request, notices and typed
+// resolution URL are not lost.
+const CAP = {data: null, error: "", at: 0, loading: false, selected: "",
+  notice: null, resolveUrl: "", dialogReq: null};
+
+function capSafeUrl(url){
+  const text = String(url || "");
+  return /^https?:\/\//i.test(text) ? text : "";
+}
+function capNotice(level, text){ CAP.notice = {level, text}; }
+async function capPost(payload){
+  try { return await postJSON("/api/session", payload); }
+  catch(e){ return {ok: false, error: "Request failed: " + (e && e.message ? e.message : String(e))}; }
+}
+async function loadCapabilityList(background = false){
+  if (CAP.loading) return;
+  CAP.loading = true;
+  try {
+    const res = await postJSON("/api/session", {action: "capability_list"}, background ? BG : {});
+    if (res && res.ok){
+      CAP.data = res.requests || [];
+      CAP.error = "";
+      if (CAP.selected && !CAP.data.some(item => item.request_id === CAP.selected)) CAP.selected = "";
+      if (!CAP.selected && CAP.data.length) CAP.selected = CAP.data[0].request_id;
+    } else {
+      CAP.error = (res && res.error) || "Could not read capability requests.";
+      CAP.data = null;
+    }
+  } catch(e){
+    CAP.error = "Could not read capability requests: " + (e && e.message ? e.message : String(e));
+    CAP.data = null;
+  } finally {
+    CAP.loading = false;
+    CAP.at = Date.now();
+  }
+  if (activeView === "capability") render();
+}
+function capReload(){ loadCapabilityList(false); }
+function capSelect(id){
+  CAP.selected = id; CAP.resolveUrl = ""; CAP.notice = null;
+  render();
+}
+function capSelected(){
+  const list = CAP.data || [];
+  return list.find(item => item.request_id === CAP.selected) || list[0] || null;
+}
+function capStateBadge(req){
+  const state = req.state || "draft";
+  const verdict = req.verdict || "";
+  if (state === "checked"){
+    if (verdict === "duplicate") return uiBadge("Duplicate found", "bad");
+    if (verdict === "related") return uiBadge("Related issue", "warn");
+    if (verdict === "new") return uiBadge("Checked · new", "ok");
+    return uiBadge("Checked · unknown", "warn");
+  }
+  if (state === "draft") return uiBadge("Unchecked draft", "neutral");
+  if (state === "rejected") return uiBadge("Rejected", "neutral");
+  if (state === "publish_unknown") return uiBadge("Publish unknown", "warn");
+  if (state === "published") return uiBadge("Published", "ok");
+  return uiBadge(esc(state), "neutral");
+}
+function capSteps(req){
+  const state = req.state || "draft";
+  const checked = state === "checked" || state === "publish_unknown" ||
+    state === "published" || (state === "rejected" && !!req.dedupe);
+  const reviewed = state === "publish_unknown" || state === "published" || state === "rejected";
+  const published = state === "published";
+  const cls = [" done", "", "", ""];
+  if (checked) cls[1] = " done"; else if (state === "draft") cls[1] = " current";
+  if (reviewed) cls[2] = " done"; else if (checked) cls[2] = " current";
+  if (published) cls[3] = " done"; else if (state === "publish_unknown") cls[3] = " current";
+  const labels = ["1. Draft saved", "2. Checked", "3. Review", "4. Publish"];
+  return `<div class="cap-steps" aria-label="Request progress">${labels.map((label, i) =>
+    `<div class="cap-step${cls[i]}">${label}</div>`).join("")}</div>`;
+}
+function capEvidence(req){
+  if ((req.state || "") !== "checked") return "";
+  const dedupe = req.dedupe && typeof req.dedupe === "object" ? req.dedupe : null;
+  if (!dedupe) return "";
+  const verdict = req.verdict || dedupe.verdict || "unknown";
+  const candidates = Array.isArray(dedupe.candidates) ? dedupe.candidates : [];
+  let headline = `Verdict: ${esc(verdict)}`;
+  headline += candidates.length
+    ? ` · ${candidates.length} candidate${candidates.length === 1 ? "" : "s"}`
+    : " · no matching issues found";
+  let h = `<div class="cap-evidence"><strong>${headline}</strong>`;
+  if (dedupe.checked_at) h += `<div class="meta">Checked ${esc(String(dedupe.checked_at).replace("T", " ").slice(0, 19))}</div>`;
+  if (candidates.length){
+    h += `<ul class="cap-candidates">${candidates.map(c => {
+      const rawUrl = capSafeUrl(c.url);
+      const link = rawUrl ? ` <a class="link" href="${esc(rawUrl)}" target="_blank" rel="noopener noreferrer">${esc(rawUrl)}</a>` : "";
+      return `<li><span class="u">#${esc(String(c.number ?? ""))} ${esc(c.title || "")}</span>
+        ${uiBadge(esc(c.state || ""), "neutral")}
+        <div class="meta">${esc(c.reason || "")}${link}</div></li>`;
+    }).join("")}</ul>`;
+  }
+  h += `</div>`;
+  return h;
+}
+function capEvidenceSummary(req){
+  const state = req.state || "draft";
+  if (state === "draft") return `<span class="cap-muted">Not checked yet. Check duplicates, or use the explicit unchecked override.</span>`;
+  if (state === "checked"){
+    const dedupe = req.dedupe && typeof req.dedupe === "object" ? req.dedupe : {};
+    const verdict = req.verdict || dedupe.verdict || "unknown";
+    const candidates = Array.isArray(dedupe.candidates) ? dedupe.candidates : [];
+    const when = dedupe.checked_at
+      ? `Checked ${esc(String(dedupe.checked_at).replace("T", " ").slice(0, 19))}. ` : "";
+    return `<span>${when}Verdict <b>${esc(verdict)}</b> · ${candidates.length} candidate${candidates.length === 1 ? "" : "s"}.</span>`;
+  }
+  if (state === "publish_unknown") return `<span class="cap-muted">The publication result is uncertain. Reconcile with GitHub, or resolve manually.</span>`;
+  if (state === "published"){
+    const url = capSafeUrl(req.url);
+    return url
+      ? `<span>Published: <a class="link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a></span>`
+      : `<span class="cap-muted">Published without a recorded URL.</span>`;
+  }
+  if (state === "rejected") return `<span class="cap-muted">Rejected. Nothing will be published.</span>`;
+  return "";
+}
+function capRequestItem(req, selected){
+  return `<button type="button" class="cap-request${selected ? " selected" : ""}" onclick="capSelect('${esc(req.request_id)}')" aria-pressed="${selected ? "true" : "false"}">
+    <strong>${esc(req.title || "(untitled)")}</strong>
+    <span class="cap-id">${esc(req.request_id)}</span>
+    <span class="cap-badge">${capStateBadge(req)}</span>
+  </button>`;
+}
+function capCliHint(req){
+  const id = req.request_id || "";
+  const state = req.state || "draft";
+  if (state === "publish_unknown") return "waku capability-request reconcile " + id;
+  if (state === "published") return "waku capability-request show " + id;
+  return "waku capability-request publish " + id;
+}
+function capActions(req){
+  const state = req.state || "draft";
+  const id = req.request_id || "";
+  let h = "";
+  if (state === "draft" || state === "checked"){
+    h += uiButton("Check", {level: "secondary", onclick: `capCheck('${esc(id)}')`});
+    h += uiButton("Reject draft", {level: "secondary", danger: true, onclick: `capReject('${esc(id)}')`});
+    h += uiButton("Review and publish", {level: "primary", onclick: `capOpenPublish('${esc(id)}')`});
+  } else if (state === "publish_unknown"){
+    h += uiButton("Reconcile", {level: "primary", onclick: `capReconcile('${esc(id)}')`});
+    h += `<label class="cap-field" for="cap-resolve-url"><span class="cap-kicker">Record issue URL</span>
+      <input type="text" id="cap-resolve-url" value="${esc(CAP.resolveUrl || "")}" oninput="capSetResolveUrl(this.value)" placeholder="https://github.com/owner/name/issues/123" autocomplete="off" spellcheck="false">
+    </label>`;
+    h += uiButton("Resolve URL", {level: "secondary", onclick: `capResolveUrl('${esc(id)}')`});
+    h += uiButton("Not created", {level: "secondary", onclick: `capResolveNotCreated('${esc(id)}')`});
+  } else if (state === "published"){
+    const url = capSafeUrl(req.url);
+    h += url
+      ? `<a class="link cap-url" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`
+      : `<div class="cap-muted">Published without a recorded URL.</div>`;
+  } else if (state === "rejected"){
+    h += `<div class="cap-muted">Rejected. Nothing was published.</div>`;
+  }
+  return h;
+}
+function capDialogHtml(req){
+  const state = req.state || "draft";
+  const verdict = req.verdict || "";
+  const needsUnchecked = state === "draft" ||
+    (state === "checked" && verdict !== "new" && verdict !== "related" && verdict !== "duplicate");
+  const hasDuplicate = state === "checked" && verdict === "duplicate";
+  const target = req.target_repo || "";
+  return `<h2 class="cap-title">Publish this public issue?</h2>
+    <p class="cap-muted">This action would send the following bytes to <strong id="cap-dialog-target">${esc(target)}</strong>. Only this local human action calls the publisher.</p>
+    <div class="cap-dialog-row"><strong>Exact title</strong><span class="cap-mono">${esc(req.title || "")}</span></div>
+    <div class="cap-dialog-row"><strong>Duplicate evidence</strong>${capEvidence(req) || `<span class="cap-muted">No completed check evidence. An unchecked override is required.</span>`}</div>
+    <div class="cap-kicker cap-dialog-label">Exact issue body</div>
+    <pre class="cap-confirm-body">${esc(req.issue_body || "")}</pre>
+    <label class="cap-field" for="cap-publish-repo"><span class="cap-kicker">Repository override</span>
+      <input type="text" id="cap-publish-repo" value="${esc(target)}" oninput="capPublishRepoChanged()" autocomplete="off" spellcheck="false">
+      <span class="meta">Sent only when changed from ${esc(target)}.</span>
+    </label>
+    <div id="cap-override-unchecked"${needsUnchecked ? "" : " hidden"}>
+      <label class="cap-check"><input type="checkbox" id="cap-allow-unchecked"><span>Publish without a completed check or with an unknown verdict (allow unchecked).</span></label>
+    </div>
+    <div id="cap-override-duplicate"${hasDuplicate ? "" : " hidden"}>
+      <label class="cap-check"><input type="checkbox" id="cap-allow-duplicate"><span>Publish even though the check found a duplicate (allow duplicate).</span></label>
+    </div>
+    <label class="cap-check"><input type="checkbox" id="cap-reviewed" onchange="capPublishReviewed(this.checked)"><span>I reviewed the target, title, body, and duplicate evidence.</span></label>
+    <div class="dialog-foot">
+      ${uiButton("Cancel", {onclick: "closeDialog()"})}
+      ${uiButton("Publish issue", {level: "primary", onclick: "capDoPublish()", attrs: 'id="cap-publish-go" disabled'})}
+    </div>`;
+}
+function capOpenPublish(id){
+  const req = (CAP.data || []).find(item => item.request_id === id);
+  if (!req) return;
+  CAP.dialogReq = req;
+  openDialog(capDialogHtml(req), {wide: true, label: "Publish capability request",
+    onClose: () => { CAP.dialogReq = null; }});
+}
+function capPublishRepoChanged(){
+  const req = CAP.dialogReq;
+  if (!req) return;
+  const input = document.getElementById("cap-publish-repo");
+  const value = input ? input.value.trim() : "";
+  const stored = req.target_repo || "";
+  const differs = value !== stored;
+  const targetEl = document.getElementById("cap-dialog-target");
+  if (targetEl) targetEl.textContent = value || stored;
+  const state = req.state || "draft";
+  const verdict = req.verdict || "";
+  const baseUnchecked = state === "draft" ||
+    (state === "checked" && verdict !== "new" && verdict !== "related" && verdict !== "duplicate");
+  const showUnchecked = baseUnchecked || differs;
+  const showDuplicate = state === "checked" && verdict === "duplicate" && !differs;
+  const uncheckedRow = document.getElementById("cap-override-unchecked");
+  const duplicateRow = document.getElementById("cap-override-duplicate");
+  if (uncheckedRow){
+    uncheckedRow.hidden = !showUnchecked;
+    if (!showUnchecked){ const cb = document.getElementById("cap-allow-unchecked"); if (cb) cb.checked = false; }
+  }
+  if (duplicateRow){
+    duplicateRow.hidden = !showDuplicate;
+    if (!showDuplicate){ const cb = document.getElementById("cap-allow-duplicate"); if (cb) cb.checked = false; }
+  }
+  const reviewed = document.getElementById("cap-reviewed");
+  if (reviewed) reviewed.checked = false;
+  const button = document.getElementById("cap-publish-go");
+  if (button) button.disabled = true;
+}
+function capPublishReviewed(checked){
+  const button = document.getElementById("cap-publish-go");
+  if (button) button.disabled = !checked;
+}
+async function capDoPublish(){
+  const req = CAP.dialogReq;
+  if (!req) return;
+  const reviewed = document.getElementById("cap-reviewed");
+  if (!reviewed || !reviewed.checked) return;
+  const repoInput = document.getElementById("cap-publish-repo");
+  const repoValue = repoInput ? repoInput.value.trim() : "";
+  const snapshotTarget = req.target_repo || "";
+  const body = {action: "capability_publish", request_id: req.request_id, confirm: true,
+    expected_title: req.title || "", expected_body: req.issue_body || "",
+    expected_target: repoValue || snapshotTarget};
+  if (repoValue && repoValue !== snapshotTarget) body.repo = repoValue;
+  const unchecked = document.getElementById("cap-allow-unchecked");
+  if (unchecked && unchecked.checked && !unchecked.closest("[hidden]")) body.allow_unchecked = true;
+  const duplicate = document.getElementById("cap-allow-duplicate");
+  if (duplicate && duplicate.checked && !duplicate.closest("[hidden]")) body.allow_duplicate = true;
+  const button = document.getElementById("cap-publish-go");
+  if (button) button.disabled = true;
+  const res = await capPost(body);
+  closeDialog();
+  capNotice(res && res.ok ? "ok" : "failed",
+    (res && (res.message || res.error)) || "Publication failed.");
+  await loadCapabilityList(false);
+}
+async function capRun(payload, pendingText){
+  if (pendingText){ capNotice("note", pendingText); render(); }
+  const res = await capPost(payload);
+  capNotice(res && res.ok ? "ok" : "failed",
+    (res && (res.message || res.error)) || "Capability request action failed.");
+  await loadCapabilityList(false);
+  return res;
+}
+function capCheck(id){ return capRun({action: "capability_check", request_id: id},
+  "Checking capability request " + id + "… (read-only GitHub search)"); }
+function capReject(id){ return capRun({action: "capability_reject", request_id: id},
+  "Rejecting capability request " + id + "…"); }
+function capReconcile(id){ return capRun({action: "capability_reconcile", request_id: id},
+  "Reconciling capability request " + id + "…"); }
+function capSetResolveUrl(value){ CAP.resolveUrl = value; }
+function capResolveUrl(id){
+  const input = document.getElementById("cap-resolve-url");
+  const url = (input ? input.value : CAP.resolveUrl || "").trim();
+  if (!url){
+    capNotice("warn", "Enter the issue URL, or choose Not created.");
+    render();
+    return null;
+  }
+  CAP.resolveUrl = "";
+  return capRun({action: "capability_resolve", request_id: id, url: url},
+    "Recording the issue URL for " + id + "…");
+}
+function capResolveNotCreated(id){
+  CAP.resolveUrl = "";
+  return capRun({action: "capability_resolve", request_id: id, not_created: true},
+    "Recording that no issue was created for " + id + "…");
+}
+VIEWS.capability = function(D, sub){
+  if (!CAP.loading && Date.now() - CAP.at > 5000) deferBg(loadCapabilityList);
+  let h = `<div class="cap-page-cap">Review what Waku could not do, inspect duplicate evidence, and decide what becomes public. Capability requests stay local until you confirm a publication.</div>`;
+  if (CAP.notice) h += uiNotice(CAP.notice.level, esc(CAP.notice.text));
+  if (CAP.error){
+    h += uiNotice("failed", esc(CAP.error));
+    h += uiCard(`${uiButton("Retry", {level: "primary", size: "sm", onclick: "capReload()"})}`);
+    return h;
+  }
+  if (CAP.data === null) return h + uiCard(`<span class="empty">reading capability requests…</span>`);
+  if (!CAP.data.length){
+    return h + uiCard(`<span class="empty">No capability requests yet</span>
+      <div class="meta">Ask Waku in chat to draft a capability request when a goal is blocked by a missing tool. Drafts stay local under <code>.waku/capability-requests/</code> until you review and publish one.</div>`);
+  }
+  const req = capSelected();
+  if (!req) return h + uiCard(`<span class="empty">No capability requests yet</span>`);
+  h += `<div class="cap-workspace">
+    <section class="cap-panel cap-panel-list" aria-label="Capability requests">
+      <div class="cap-kicker">Requests</div>
+      <div class="cap-list">${CAP.data.map(item =>
+        capRequestItem(item, item.request_id === req.request_id)).join("")}</div>
+    </section>
+    <section class="cap-panel cap-panel-detail" aria-label="Request detail">
+      <div class="cap-kicker">Human review</div>
+      <h2 class="cap-title">${esc(req.title || "")}</h2>
+      <div class="cap-mono">Target: ${esc(req.target_repo || "")}</div>
+      ${capSteps(req)}
+      ${capEvidence(req)}
+      <div class="cap-detail-body">
+        <div class="cap-kicker">Exact public issue preview</div>
+        <pre class="cap-body">${esc(req.issue_body || "")}</pre>
+      </div>
+    </section>
+    <aside class="cap-panel cap-panel-side" aria-label="Before publication">
+      <div class="cap-kicker">External effect</div>
+      <h2 class="cap-title">Before publication</h2>
+      <p class="cap-muted">The chat model cannot publish this issue. Only this local human action or the interactive CLI can call the publisher.</p>
+      <div class="cap-side-row"><strong>Destination</strong><span class="cap-mono">${esc(req.target_repo || "")}</span></div>
+      <div class="cap-side-row"><strong>Duplicate evidence</strong>${capEvidenceSummary(req)}</div>
+      <div class="cap-side-row"><strong>Issue metadata</strong><span class="cap-muted">No labels, assignees, mentions, or comments.</span></div>
+      <div class="cap-actions">${capActions(req)}</div>
+      <p class="cap-muted">CLI equivalent:<br><span class="cap-mono">${esc(capCliHint(req))}</span></p>
+    </aside>
+  </div>`;
+  return h;
+};

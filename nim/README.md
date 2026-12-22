@@ -432,8 +432,10 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   override, and records the publication. A failed or unparseable run records
   `publish_unknown` and blocks retries; `reconcile` accepts exactly one
   matching issue and `resolve` records a supplied issue URL or a not-created
-  assertion. The dashboard publication panel is pending T6, and the model tool
-  still carries no publication action. The bundled `capability-request` skill
+  assertion. The local dashboard panel offers the same review, confirmation,
+  overrides and recovery; the hosted gateway refuses publication and manual
+  recovery, and the model tool still carries no publication action. The bundled
+  `capability-request` skill
   guides when to draft.
 - `src/gmail.nim` ports the Gmail tools: `gmail_search`, `gmail_read` and
   `gmail_send` behind `WAKU_GMAIL` and, for sending, `WAKU_GMAIL_SEND`. It reads

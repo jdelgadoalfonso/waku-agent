@@ -304,7 +304,7 @@ proc nowStamp(seams: CapabilityRequestSeams): string =
 proc newId(seams: CapabilityRequestSeams): string =
   if not seams.newId.isNil: seams.newId() else: randomRequestId()
 
-proc publishedUrl(doc: JsonNode): string =
+proc publishedUrl*(doc: JsonNode): string =
   ## Read the recorded URL without assuming one future publication shape.
   let publication = doc.jget("publication")
   if publication.kind == JString:

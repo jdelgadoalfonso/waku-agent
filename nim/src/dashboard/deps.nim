@@ -156,9 +156,9 @@ type
       ## resolved, and with none available the action answers honestly
       ## without running gh or writing the draft.
     ghRun*: GhRunner
-      ## S21 rehearsal `gh` seam: when set, approve rehearsals run
-      ## github_read through it (tests inject a recording); nil
-      ## resolves the live runner at rehearsal time.
+      ## `gh` seam shared by capability_check/publish/reconcile and S21
+      ## rehearsal: when set, those actions run through it (tests inject
+      ## a recording); nil resolves the live runner at use time.
     gitlabGet*: GitlabGetFn
       ## S22 rehearsal GitLab seam, same pattern: nil resolves
       ## the live GET at rehearsal time.
