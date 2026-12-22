@@ -146,6 +146,8 @@ The CLI accepts `--repo owner/name`, `--allow-unchecked`, and `--allow-duplicate
 
 The local dashboard presents the same full preview and evidence. Its publication button opens a confirmation view that names the target repository and shows the exact issue bytes. Equivalent controls handle unchecked and duplicate overrides. The hosted gateway refuses publication and manual publication recovery; it never exposes local `gh` credentials to a tenant.
 
+The selected UX direction uses `design/capability-request/01-guided-review.html` as the dashboard base and `design/capability-request/02-conversation-journey.html` as the conversation-led explanation inside chat. `03-cli-workbench.html` remains the CLI reference. This selection guides Phase 3 without authorizing it.
+
 ### 4.7 The publisher handles uncertain results without blind retries
 
 After human confirmation, the publisher validates the frozen request again and invokes `gh` directly without a shell:
