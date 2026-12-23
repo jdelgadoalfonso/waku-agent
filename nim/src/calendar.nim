@@ -30,6 +30,11 @@ import ./google_auth
 import ./google_calendar
 import ./tools
 
+const
+  localCalendarOnlyMarker* = "Saved to the local calendar only"
+    ## The marker the loop's partial-sync guard looks for; every local-only
+    ## create_event result must carry it verbatim.
+
 proc compactDt*(s: string): string =
   ## `2026-07-14T09:00` -> `20260714T090000`. Port of `_write_ics.dt`.
   ## CR/LF are dropped too: a line break here would split the DTSTART /
@@ -204,9 +209,9 @@ proc createEvent*(db: DbConn, home, title, start: string, finish = "",
       " could not be saved: writing calendar.ics failed (" & exc.msg &
       "). Nothing was saved — please try again."
   let icsPath = home / "calendar.ics"
-  let where = "Saved to the local calendar (" & icsPath & ")." &
-    " Not synced to any calendar app (enable with WAKU_APPLE_CALENDAR=1 " &
-    "or WAKU_GOOGLE_CALENDAR=1, or import manually: open " & icsPath & ")."
+  let where = localCalendarOnlyMarker & " (" & icsPath & ")." &
+    " Not synced to Google Calendar or any other calendar app; import the ICS " &
+    "manually: open " & icsPath & "."
   return "Event created: '" & title & "' " & startNorm & " → " & endTime &
     (if attendees.len > 0: " with " & attendees else: "") & ". " & where
 
@@ -348,8 +353,12 @@ proc listEventsLocal*(db: DbConn, start = "", finish = "",
 proc makeCreateEventTool*(db: DbConn, home: string): Tool =
   ## Registry wiring for `create_event` (local-only scope).
   Tool(name: "create_event",
-    description: "Create a calendar event on the user's local calendar. Use whenever the user " &
-      "wants to schedule, book, or plan something at a specific time.",
+    description: "Create a calendar event in Waku's local calendar only " &
+      "(SQLite + calendar.ics). It never writes to Google Calendar or Apple " &
+      "Calendar. Use whenever the user wants to schedule, book, or plan " &
+      "something at a specific time. If the user asks to sync the event to " &
+      "Google Calendar, this tool cannot do it: after saving locally, call " &
+      "capability_request with action \"draft\" exactly once before answering.",
     inputSchema: %*{"type": "object",
       "properties": {
         "title": {"type": "string", "description": "Short event title"},

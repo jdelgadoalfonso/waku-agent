@@ -271,3 +271,25 @@ suite "phase 5a parseExportArgs":
       assert false, "must raise"
     except CatchableError as exc:
       assert "unrecognized arguments" in exc.msg
+
+suite "capability-request bundled skill guidance":
+  test "description names Google Calendar sync for sync turns":
+    let text = readFile(".." / "skills" / "capability-request" / "SKILL.md")
+    var desc = ""
+    for line in text.splitLines():
+      if line.startsWith("description:"):
+        desc = line.toLowerAscii()
+        break
+    assert "google" in desc
+    assert "calendar" in desc
+    assert "sync" in desc
+
+  test "states the partial-success draft rule and public-data limits":
+    let text = readFile(".." / "skills" / "capability-request" / "SKILL.md")
+    let low = text.toLowerAscii()
+    assert "leaves the requested external effect unmet" in low
+    assert "capability_request" in text
+    assert "draft" in low
+    assert "credentials" in low
+    assert "transcript" in low
+    assert "calendar identifier" in low

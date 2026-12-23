@@ -9,6 +9,7 @@ import db_connector/db_sqlite
 
 import ../src/db
 import ../src/memory
+from ../src/memory_admin import nil
 import ../src/session
 
 proc freshHome(name: string): string =
@@ -23,6 +24,12 @@ proc testSettings(home: string, historyTurns = 12): Settings =
            historyTurns: historyTurns)
 
 suite "phase 4b soul file":
+  test "both default SOUL copies carry the partial-success draft rule":
+    assert defaultSoul == memory_admin.defaultSoul
+    assert "requested external effect" in defaultSoul
+    assert "capability_request" in defaultSoul
+    assert "draft" in defaultSoul
+
   test "load_soul creates SOUL.md with DEFAULT_SOUL on first run":
     let home = freshHome("waku-sess-soul")
     let text = loadSoul(home)

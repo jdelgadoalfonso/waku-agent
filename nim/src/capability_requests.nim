@@ -1717,9 +1717,13 @@ proc makeCapabilityRequestTool*(home: string, configuredRepo: string = "",
   let capturedSeams = seams
   Tool(name: "capability_request",
     description: "Draft a local capability request when the user asks for " &
-      "a missing feature or a goal is blocked by an absent tool. action " &
-      "draft writes one local JSON document under .waku/capability-requests " &
-      "and sends nothing; action check runs the bounded read-only GitHub " &
+      "a missing feature, or when a tool result leaves a requested external " &
+      "effect unmet (for example create_event saves only locally when the " &
+      "user asked to sync an event to Google Calendar). In that partial-" &
+      "success case do not answer with prose alone: call action draft " &
+      "exactly once from the blocked request before replying. action draft " &
+      "writes one local JSON document under .waku/capability-requests and " &
+      "sends nothing; action check runs the bounded read-only GitHub " &
       "duplicate analyst and records its verdict and evidence without " &
       "publishing anything. This tool has no credentials, no issue-creation " &
       "action, and no publication action.",

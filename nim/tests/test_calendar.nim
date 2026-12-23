@@ -25,10 +25,12 @@ suite "phase 2b create_event":
     let msg = db.createEvent(home, "Dentist", "2026-07-14T09:00", "",
                              "amy", "bring card")
     assert msg == "Event created: 'Dentist' 2026-07-14T09:00 → 2026-07-14T10:00" &
-      " with amy. Saved to the local calendar (" & home / "calendar.ics" & ")." &
-      " Not synced to any calendar app (enable with WAKU_APPLE_CALENDAR=1 " &
-      "or WAKU_GOOGLE_CALENDAR=1, or import manually: open " &
-      home / "calendar.ics" & ")."
+      " with amy. Saved to the local calendar only (" & home / "calendar.ics" & ")." &
+      " Not synced to Google Calendar or any other calendar app; import the ICS " &
+      "manually: open " & home / "calendar.ics" & "."
+    assert "WAKU_GOOGLE_CALENDAR" notin msg
+    assert "WAKU_APPLE_CALENDAR" notin msg
+    assert "Saved to the local calendar only" in msg
     assert db.getValue(sql"SELECT COUNT(*) FROM calendar_events") == "1"
     let ics = readFile(home / "calendar.ics")
     assert "BEGIN:VCALENDAR" in ics
@@ -90,6 +92,16 @@ suite "phase 2b list_events":
     removeDir(home)
 
 suite "phase 2b registry wiring":
+  test "create_event description is local-only and points to capability_request":
+    let (home, db) = freshDb("waku-cal-desc")
+    let desc = makeCreateEventTool(db, home).description
+    assert "local calendar only" in desc
+    assert "never writes to Google Calendar" in desc
+    assert "capability_request" in desc
+    assert "WAKU_GOOGLE_CALENDAR" notin desc
+    db.close()
+    removeDir(home)
+
   test "tools run through the registry with JSON args":
     let (home, db) = freshDb("waku-cal-reg")
     var reg: ToolRegistry

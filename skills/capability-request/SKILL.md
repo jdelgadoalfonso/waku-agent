@@ -1,6 +1,6 @@
 ---
 name: capability-request
-description: Capability request: feature request, missing capability, missing tool, add support, Waku lacks, blocked goals, draft request.
+description: Capability request: feature request, missing capability, missing tool, add support, Waku lacks, blocked goals, draft request, Google Calendar sync.
 ---
 
 # Capability requests
@@ -16,6 +16,11 @@ the available tools.
   PDF".
 - An implicit request needs a concrete user goal plus either a blocked
   attempt or a visible absence in the available tools.
+- A tool result that leaves the requested external effect unmet (for example,
+  `create_event` saving only locally when the user asked to sync the event to
+  Google Calendar) requires a draft, not only prose. Call `capability_request`
+  with `action: "draft"` exactly once from the blocked request before
+  answering, and say plainly what stayed local.
 - Ask one focused question first when the goal or the expected outcome is
   unclear. Do not guess.
 
@@ -43,9 +48,9 @@ fields. Only a `draft` or `checked` request can be revised.
 ## Public fields and limits
 
 Every field above can become public in the generated issue body. Never put
-credentials, tokens, API keys, private memory, or unrelated personal data in
-any field. Do not copy a conversation transcript or file contents into a
-draft automatically.
+credentials, tokens, API keys, private memory, real calendar identifiers,
+email addresses, or unrelated personal data in any field. Do not copy a
+conversation transcript or file contents into a draft automatically.
 
 Report the gap from what the tool returned. Waku does not claim that one
 failed attempt proves no possible capability exists.

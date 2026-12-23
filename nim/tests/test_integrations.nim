@@ -97,6 +97,11 @@ suite "phase 5d1 static registry":
     assert findRow(INTEGRATIONS, "apple_calendar").extra == ""
     assert findRow(INTEGRATIONS, "otel").importName == "opentelemetry"
 
+  test "google_calendar row what is truthful for both halves":
+    let what = findRow(INTEGRATIONS, "google_calendar").what
+    assert what == "Lets Waku read Google Calendar events; only the Python " &
+      "half can also create and update them."
+
 suite "phase 5d1 enabled predicates":
   test "telegram toggles on its token":
     let row = findRow(INTEGRATIONS, "telegram")
@@ -297,7 +302,7 @@ WAKU_PROVIDER=anthropic
 # ── Calendar & Productivity ──
 
 # ── Google Calendar ──
-# Lets Waku create and update Google Calendar events.
+# Lets Waku read Google Calendar events; only the Python half can also create and update them.
 # Install: pip install -e '.[gcal]'
 # Setup: https://developers.google.com/calendar/api/quickstart/python
 # Set to 1 to enable.
