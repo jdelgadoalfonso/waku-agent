@@ -467,24 +467,52 @@ suite "slice 2 Google Calendar sync on create_event":
     db.close()
     removeDir(home)
 
-  test "duplicate and invalid paths never sync even when enabled":
+  test "enabled duplicate syncs existing row to current choice; disabled stays local":
     let (home, db) = freshDb("waku-cal-gcal-skip")
     googleToken(home)
-    var calls = 0
+    var calls: seq[tuple[url, meth, body, bearer: string]]
+    var fail = false
     let fetch: GoogleHttpFn = proc(url, meth, body, bearer: string): tuple[
         status: int, text: string] {.closure.} =
-      inc calls
+      calls.add((url, meth, body, bearer))
+      if "/users/me/calendarList" in url:
+        return (200, """{"items": [{"id": "work@example.com", "summary": "Trabajo"}]}""")
+      if fail: return (403, """{"error": {"message": "denied"}}""")
       (200, """{"id": "ev-1"}""")
-    discard db.createEvent(home, "Standup", "2026-07-14T09:00")
+    discard db.createEvent(home, "Standup", "2026-07-14T09:00",
+      "2026-07-14T11:30", "amy@example.com", "bring card")
+    let off = db.createEvent(home, "Standup", "2026-07-14T09:00",
+      enabled = false, fetch = fetch)
+    assert off == "Event 'Standup' at 2026-07-14T09:00 already exists (not duplicated)."
+    assert calls.len == 0
     let dup = db.createEvent(home, "Standup", "2026-07-14T09:00",
+      "2026-07-14T12:00", "bob@example.com", "other", enabled = true,
+      calendarId = "primary", fetch = fetch,
+      clock = proc(): int64 = nowUnix, calendarChoice = "Trabajo")
+    assert dup == "Event 'Standup' at 2026-07-14T09:00 already exists (not duplicated)." &
+      " Saved to the local calendar (" & home / "calendar.ics" & "). Also added" &
+      " to Google Calendar (calendar 'work@example.com'; attendee notifications" &
+      " suppressed)."
+    assert "Saved to the local calendar only" notin dup
+    assert calls.len == 2 and calls[1].meth == "POST" and
+      calls[1].url == insertEventUrl("work@example.com")
+    let body = parseJson(calls[1].body)
+    assert body["end"]["dateTime"].getStr() == "2026-07-14T11:30:00+02:00" and
+      body["description"].getStr() == "bring card" and
+      body["attendees"][0]["email"].getStr() == "amy@example.com"
+    fail = true
+    let failed = db.createEvent(home, "Standup", "2026-07-14T09:00",
       enabled = true, calendarId = "primary", fetch = fetch,
       clock = proc(): int64 = nowUnix)
-    assert dup == "Event 'Standup' at 2026-07-14T09:00 already exists (not duplicated)."
+    assert failed.startsWith("Event 'Standup' at 2026-07-14T09:00 already exists " &
+      "(not duplicated). Saved to the local calendar (" & home / "calendar.ics" & "). ")
+    assert "Google Calendar sync FAILED (HTTP 403: denied" in failed and
+      "Saved to the local calendar only" notin failed
     let invalid = db.createEvent(home, "", "2026-07-14T09:00",
       enabled = true, calendarId = "primary", fetch = fetch,
       clock = proc(): int64 = nowUnix)
     assert invalid.startsWith("create_event needs at least a title and a start time")
-    assert calls == 0
+    assert calls.len == 3
     db.close()
     removeDir(home)
 

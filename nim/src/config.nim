@@ -254,9 +254,10 @@ proc loadFromEnv*(s: var Settings) =
   s.gmail = getEnv("WAKU_GMAIL") in ["1", "true", "yes"]
   s.gmailSend = getEnv("WAKU_GMAIL_SEND") in ["1", "true", "yes"]
   s.googleCalendar = getEnv("WAKU_GOOGLE_CALENDAR") in ["1", "true", "yes"]
-  # `envOrDefault`, not `getEnv`: a blank Connections field stores `''` and
-  # must mean the `primary` alias, not an empty calendar id.
-  s.googleCalendarId = envOrDefault("WAKU_GOOGLE_CALENDAR_ID", "primary")
+  # Read and strip raw: a blank Connections field stores `''` and must
+  # mean the `primary` alias, not an empty calendar id.
+  let rawCalendarId = getEnv("WAKU_GOOGLE_CALENDAR_ID").strip()
+  s.googleCalendarId = if rawCalendarId.len == 0: "primary" else: rawCalendarId
   let rawPlugins = getEnv("WAKU_PLUGINS").strip()
   if rawPlugins.len > 0:
     var seen: seq[string] = @[]

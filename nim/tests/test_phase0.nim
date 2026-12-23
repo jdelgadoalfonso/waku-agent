@@ -95,10 +95,10 @@ suite "phase 0 config":
       putEnv("WAKU_GOOGLE_CALENDAR", raw)
       s.loadFromEnv()
       assert not s.googleCalendar, raw
-    putEnv("WAKU_GOOGLE_CALENDAR_ID", "   ")
-    s.loadFromEnv()
-    assert s.googleCalendarId == "primary",
-      "a blank calendar id is absent, not an empty id"
+    for blankId in ["", "   ", "\t "]:
+      putEnv("WAKU_GOOGLE_CALENDAR_ID", blankId)
+      s.loadFromEnv()
+      assert s.googleCalendarId == "primary", blankId
     putEnv("WAKU_GOOGLE_CALENDAR_ID", "team@example.com")
     s.loadFromEnv()
     assert s.googleCalendarId == "team@example.com"

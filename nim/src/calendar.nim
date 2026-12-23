@@ -183,7 +183,17 @@ proc createEvent*(db: DbConn, home, title, start: string, finish = "",
       regenerateIcs(db, home)
     except CatchableError:
       discard  # DB truth stands; the next retry regenerates again
-    return "Event '" & title & "' at " & startNorm & " already exists (not duplicated)."
+    if not enabled:
+      return "Event '" & title & "' at " & startNorm & " already exists (not duplicated)."
+    let row = db.getAllRows(sql"""SELECT title, start, "end", attendees, notes
+      FROM calendar_events WHERE id = ?""", existing)[0]
+    let sync = syncToGoogleCalendar(fetch, home, row[0], row[1], row[2],
+      row[3], row[4],
+      (if calendarId.strip().len == 0: "primary" else: calendarId),
+      (if clock == nil: getTime().toUnix else: clock()), calendarChoice)
+    return "Event '" & title & "' at " & startNorm &
+      " already exists (not duplicated). Saved to the local calendar (" &
+      home / "calendar.ics" & "). " & sync
   try:
     db.exec(sql"""INSERT INTO calendar_events (title, start, "end", attendees, notes)
                   VALUES (?,?,?,?,?)""",

@@ -442,17 +442,44 @@ suite "google calendar: per-request calendar resolution":
     assert "socket down" in got.detail
     assert rec.calls.len == 1
 
-  test "partial list results stay usable after a later page fails":
+  test "partial list label match is inconclusive, unique exact ID resolves":
     let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
       if "pageToken" in url:
         return (500, """{"error": {"message": "page failed"}}""")
       (200, $ %*{"items": @[%*{"id": "work@example.com",
         "summary": "Trabajo"}], "nextPageToken": "p2"}))
-    let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "trabajo",
+    let byLabel = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "trabajo",
       "configured@example.com")
-    assert got.id == "work@example.com"
-    assert got.detail == ""
-    assert rec.calls.len == 2
+    assert byLabel.id == "" and "could not be confirmed" in byLabel.detail
+    assert "incomplete" in byLabel.detail and
+      "labels seen so far: Trabajo" in byLabel.detail
+    let byId = resolveGoogleCalendarId(rec.fetchOf(), "access-1",
+      "WORK@EXAMPLE.COM", "configured@example.com")
+    assert byId.id == "work@example.com" and byId.detail == ""
+    assert rec.calls.len == 4
+
+  test "ambiguous label or ID matches refuse to resolve and list labels only":
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (200, """{"items": [
+        {"id": "a@example.com", "summary": "Trabajo"},
+        {"id": "b@example.com", "summary": "Trabajo"},
+        {"id": "x@example.com", "summary": "Ventas"},
+        {"id": "ventas", "summary": "Otro"},
+        {"id": "dup@example.com", "summary": "Uno"},
+        {"id": "dup@example.com", "summary": "Dos"},
+        {"id": "real-id", "summary": "alias@example.com"}]}"""))
+    for (choice, hints) in [("Trabajo", "Trabajo"), ("Ventas", "Ventas, Otro"),
+        ("DUP@EXAMPLE.COM", "Uno, Dos")]:
+      let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", choice,
+        "configured@example.com")
+      assert got.id == "" and "calendar '" & choice &
+        "' matches multiple calendars" in got.detail
+      assert hints in got.detail
+    let byLabelOnly = resolveGoogleCalendarId(rec.fetchOf(), "access-1",
+      "alias@example.com", "configured@example.com")
+    assert byLabelOnly.id == "" and "not found" in byLabelOnly.detail
+    assert "real-id" notin byLabelOnly.detail
+    assert rec.calls.len == 4
 
   test "a unique substring against a partial list is inconclusive":
     let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =

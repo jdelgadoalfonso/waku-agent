@@ -352,8 +352,8 @@ proc resolveGoogleCalendarId(fetch: GoogleHttpFn, bearer, choice,
   ## Resolve the user's per-request calendar words against the signed-in
   ## calendar list. Empty/blank keeps the configured setting (blank-safe to
   ## `primary`); primary aliases need no list call. Every other choice —
-  ## including email-like IDs — must match a listed calendar exactly: exact
-  ## label first, then exact ID (both case-insensitive), never a substring.
+  ## including email-like IDs — must match a listed calendar exactly by label
+  ## or ID (both case-insensitive), never a substring; multiple hits refuse.
   ## `detail` is empty on success and carries the failure reason on failure;
   ## a not-found detail names the available labels, never raw email-like IDs.
   ## When the list itself failed (even partially), a missing match is
@@ -376,23 +376,36 @@ proc resolveGoogleCalendarId(fetch: GoogleHttpFn, bearer, choice,
     result.detail = googleCalendarUnavailablePrefix & " (" & exc.msg & ")"
     result.transportFailure = true
     return
-  var match = -1
+  var labelHits, idHits: seq[int] = @[]
   for i, cal in listed.calendars:
-    if cal.label.toLowerAscii() == lower:
-      match = i
-      break
-  if match < 0:
-    for i, cal in listed.calendars:
-      if cal.id.toLowerAscii() == lower:
-        match = i
-        break
-  if match >= 0:
-    result.id = listed.calendars[match].id
-    return
+    if cal.label.toLowerAscii() == lower: labelHits.add(i)
+    if cal.id.toLowerAscii() == lower: idHits.add(i)
+  let byId = '@' in lower
+  let collision = not byId and labelHits.len == 1 and idHits.len == 1 and
+    listed.calendars[idHits[0]].id != listed.calendars[labelHits[0]].id
   var labels: seq[string] = @[]
   for cal in listed.calendars:
-    if '@' notin cal.label:
-      labels.add(cal.label)
+    if '@' notin cal.label: labels.add(cal.label)
+  if idHits.len > 1 or collision or (not byId and labelHits.len > 1):
+    var matched: seq[string] = @[]
+    for i in labelHits & idHits:
+      let lab = listed.calendars[i].label
+      if '@' notin lab and lab notin matched: matched.add(lab)
+    result.detail = "calendar '" & wanted & "' matches multiple calendars; " &
+      "labels: " & (if matched.len > 0: matched.join(", ") else: labels.join(", "))
+    return
+  if byId:
+    if idHits.len == 1:
+      result.id = listed.calendars[idHits[0]].id
+      return
+  elif labelHits.len == 1:
+    if listed.failure.len == 0 and (idHits.len == 0 or
+        listed.calendars[idHits[0]].id == listed.calendars[labelHits[0]].id):
+      result.id = listed.calendars[labelHits[0]].id
+      return
+  elif idHits.len == 1:
+    result.id = listed.calendars[idHits[0]].id
+    return
   if listed.failure.len > 0:
     let labelText = if labels.len > 0: labels.join(", ") else: "none"
     result.detail = "calendar '" & wanted &
