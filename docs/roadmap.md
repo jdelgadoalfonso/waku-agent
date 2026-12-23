@@ -63,7 +63,7 @@ proposal are deliberately waiting:
 | Default (zero setup) | Upgrade | How |
 |---|---|---|
 | SQLite FTS5 keyword memory | Supabase pgvector semantic search | `WAKU_SEMANTIC_STORE=supabase` + [sql/init_supabase.sql](../sql/init_supabase.sql) — the exact schema from [launch-rag](https://github.com/ShenSeanChen/launch-rag)/[launch-agentic-rag](https://github.com/ShenSeanChen/launch-agentic-rag) |
-| Mock calendar (ICS + SQLite) | Apple / Google Calendar | The frozen Python half syncs creates with `WAKU_APPLE_CALENDAR=1` (macOS) or `WAKU_GOOGLE_CALENDAR=1` (also needs `pip install -e '.[gcal]'`); the Nim binary reads Google Calendar when signed in but does not write to it yet — the tool schema stays |
+| Mock calendar (ICS + SQLite) | Apple / Google Calendar | Both halves sync Google Calendar creates with `WAKU_GOOGLE_CALENDAR=1` (`WAKU_GOOGLE_CALENDAR_ID` picks the calendar; the Nim binary reads and writes after `waku connect google` grants the write scope and a TLS build, the frozen Python half also needs `pip install -e '.[gcal]'`). The frozen Python half syncs Apple Calendar creates with `WAKU_APPLE_CALENDAR=1` (macOS). |
 | Hand-built memory pillars | mem0 / Zep / LangMem | set `WAKU_SEMANTIC_STORE` and race them in the Arena's Memory tab; the frozen Python half also needs `pip install -e '.[arena]'`. [Where to see your memories in each provider's own console](memory-backends-playbook.md) |
 | Local memory on one machine | Waku Memory, shared across agents | `./nim/waku connect waku-memory` — see [integrations](integrations.md#share-one-memory-with-your-other-agents-waku-memory) |
 

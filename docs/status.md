@@ -93,7 +93,7 @@ nobody has written the tenant firewall rules in `deploy/firewall.sh`.
   untested.
 - **Live Google calls need a TLS-enabled build.** `make nim-build` builds with `-d:ssl -d:wakuTls`, so its binary can reach `https://` endpoints. A bare
   `nimble build` inside `nim/` has no TLS context and refuses every `https://` call before any byte goes out. `gmail.nim` (search/read/send behind
-  `WAKU_GMAIL`/`WAKU_GMAIL_SEND`) and `google_calendar.nim` (`list_events`) read their own `~/.waku/` token via `google_auth.nim`.
+  `WAKU_GMAIL`/`WAKU_GMAIL_SEND`) and `google_calendar.nim` (`list_events` plus `create_event`'s Google sync behind `WAKU_GOOGLE_CALENDAR` after `waku connect google` grants the write scope) read and write their own `~/.waku/` token via `google_auth.nim`.
 
 - **The judge evals are not in CI.** `make gate` runs deterministic evals at
   100% plus a judge threshold, and CI runs only the first half. The judge tier

@@ -139,7 +139,7 @@ help = "Without '+' prefix. Empty = answer anyone."
 halves = ["python", "nim"]
 group = "Calendar & Productivity"
 name = "Google Calendar"
-what = "Lets Waku read Google Calendar events; only the Python half can also create and update them."
+what = "Lets Waku read and create Google Calendar events."
 extra = "gcal"
 import_name = "googleapiclient"
 setup_url = "https://developers.google.com/calendar/api/quickstart/python"

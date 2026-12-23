@@ -99,8 +99,7 @@ suite "phase 5d1 static registry":
 
   test "google_calendar row what is truthful for both halves":
     let what = findRow(INTEGRATIONS, "google_calendar").what
-    assert what == "Lets Waku read Google Calendar events; only the Python " &
-      "half can also create and update them."
+    assert what == "Lets Waku read and create Google Calendar events."
 
 suite "phase 5d1 enabled predicates":
   test "telegram toggles on its token":
@@ -302,7 +301,7 @@ WAKU_PROVIDER=anthropic
 # ── Calendar & Productivity ──
 
 # ── Google Calendar ──
-# Lets Waku read Google Calendar events; only the Python half can also create and update them.
+# Lets Waku read and create Google Calendar events.
 # Install: pip install -e '.[gcal]'
 # Setup: https://developers.google.com/calendar/api/quickstart/python
 # Set to 1 to enable.

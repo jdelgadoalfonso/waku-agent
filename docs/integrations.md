@@ -84,11 +84,31 @@ It runs through the normal harness, so it animates on the dashboard like any tur
 
 ## Mirror created events to Google Calendar
 
-**This is the frozen half's section.** The Nim binary reads every signed-in
-Google calendar, primary first, and keeps every new event in its own local
-database; it does not write to Google Calendar. The local SQLite database and `calendar.ics` stay
-authoritative. To also write `create_event` results to Google Calendar, install
-the opt-in extra and configure
+Both halves sync created events to Google Calendar with `WAKU_GOOGLE_CALENDAR=1`.
+The local SQLite database and `calendar.ics` stay authoritative; Google failures
+never roll back the local event, and attendee notifications are suppressed
+(`sendUpdates=none`).
+
+The Nim binary reads every signed-in Google calendar, primary first, and
+inserts created events through `waku connect google` (one consent asks for the
+calendar read/write scopes alongside Gmail). Its live calls need a TLS build
+(`make nim-build`):
+
+```bash
+./nim/waku connect google
+WAKU_GOOGLE_CALENDAR=1 ./nim/waku
+```
+
+A token consented before the write scope existed keeps reading, but its inserts
+fail with `Google Calendar sync FAILED` and reconnect guidance until you run
+`waku connect google` again.
+
+The single consent caches the same combined token record in both
+`~/.waku/google-token.json` and `~/.waku/gmail-token.json`, so either file
+carries the write-capable scopes; each capability reads its own file, so
+removing one revokes only that capability.
+
+The frozen Python half needs the opt-in extra and
 [Application Default Credentials](https://cloud.google.com/docs/authentication/provide-credentials-adc):
 
 ```bash
@@ -107,11 +127,10 @@ also blocks `credentials.json` and `*token*.json` as a second line of defence.)
 
 The target defaults to the signed-in user's `primary` calendar; set
 `WAKU_GOOGLE_CALENDAR_ID` for another calendar. `list_events` reads every
-connected source and says which is which: the signed-in `primary` calendar
-when `~/.waku/google-token.json` exists, plus waku's own local database, so
-"no events found" is never an answer about a calendar nobody opened. Google
-failures never roll back the local event, and attendee notifications are
-suppressed (`sendUpdates=none`).
+connected source and says which is which: every signed-in Google calendar,
+primary first, when `~/.waku/google-token.json` exists, plus waku's own local
+database, so "no events found" is never an answer about a calendar nobody
+opened.
 
 ## Read and answer mail (Gmail)
 
@@ -126,9 +145,10 @@ WAKU_GMAIL=1 ./nim/waku      # gmail_search and gmail_read join the prompt
 The frozen half reuses the libraries the calendar already pulled in, after
 `pip install -e '.[gcal]'`, and runs the same two commands.
 
-`./nim/waku connect google` asks for mail access in a second, separate approval and
-caches `~/.waku/gmail-token.json` with the `gmail.readonly` and `gmail.send`
-scopes. Revoking mail therefore leaves the calendar working, and vice versa.
+`./nim/waku connect google` asks for the calendar read/write and Gmail scopes
+in one consent and caches `~/.waku/gmail-token.json` with the `gmail.readonly`
+and `gmail.send` scopes. Revoking mail therefore leaves the calendar working,
+and vice versa.
 Like the calendar's sign-in it needs your own Desktop OAuth client at
 `~/.waku/credentials.json` until a project-owned one ships.
 
@@ -147,11 +167,12 @@ answers with the command that fixes it instead of reporting an empty mailbox.
 The Nim port carries the same three tools: `WAKU_GMAIL=1` in `nim/` too,
 reading the same `~/.waku/gmail-token.json` and refreshing it without a browser.
 `gmail_send` registers with them and delivers only under `WAKU_GMAIL_SEND`,
-drafting into `~/.waku/outbox/` otherwise. The port reads the calendar the same
-way: `list_events` asks the signed-in `primary` Google calendar (its own
-`~/.waku/google-token.json`) and labels each source. Creating and syncing
-events is not ported, so the port keeps them in its local database only. The
-port's live calls need a TLS build — `nimble buildTls` writes `./waku_tls`, and
+drafting into `~/.waku/outbox/` otherwise. The port reads and writes the
+calendar the same way: `list_events` reads every signed-in Google calendar,
+primary first (its own `~/.waku/google-token.json`), and labels each source,
+and `WAKU_GOOGLE_CALENDAR=1` inserts `create_event` results into
+`WAKU_GOOGLE_CALENDAR_ID` (default `primary`) after `waku connect google`
+grants the write scope. The port's live calls need a TLS build — `nimble buildTls` writes `./waku_tls`, and
 the default `waku` binary cannot dial `https://` at all. Both capabilities share
 one refresh path (`nim/src/google_auth.nim`): the token endpoint is the one
 Google call that takes a form body, and sending it as JSON made every refresh
