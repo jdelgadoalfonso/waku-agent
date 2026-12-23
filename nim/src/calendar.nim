@@ -1,14 +1,17 @@
 ## Calendar tools — port of `waku/tools/calendar.py`'s local paths plus the
-## Google READ side.
+## Google read/write sides.
 ##
-## `createEvent` writes SQLite + `calendar.ics` and returns the exact local-only
-## strings. The Apple sync branch and the Google WRITE branch
-## (`sync_to_google_calendar`) are OUT of scope and land with the gateway
-## phases: the local-only create output IS the exact Python output when both
-## sync flags are off, so parity holds for the ported scope.
+## `createEvent` writes SQLite + `calendar.ics`, then returns the exact
+## local-only string when Google sync is off (the slice-1 marker the loop's
+## partial-sync guard looks for). With `enabled=true` it inserts the event
+## into Google Calendar through `syncToGoogleCalendar` after the local write
+## succeeded: success appends Python's "Also added..." sentence, failure
+## appends the FAILED sentence and leaves the local event untouched. Neither
+## enabled string carries the local-only marker. The Apple sync branch stays
+## out of scope.
 ##
-## `list_events` is whole: `google_calendar.nim` reads the signed-in primary
-## calendar and this module composes the sections, so the reply names every
+## `list_events` is whole: `google_calendar.nim` reads every signed-in
+## Google calendar, primary first, and this module composes the sections, so the reply names every
 ## source it actually consulted instead of calling an unread calendar empty.
 ##
 ## Known subset: the default `end` (start + 1h) is computed on the wall clock
@@ -29,6 +32,11 @@ import ./atomicwrite
 import ./google_auth
 import ./google_calendar
 import ./tools
+
+const
+  localCalendarOnlyMarker* = "Saved to the local calendar only"
+    ## The marker the loop's partial-sync guard looks for; every local-only
+    ## create_event result must carry it verbatim.
 
 proc compactDt*(s: string): string =
   ## `2026-07-14T09:00` -> `20260714T090000`. Port of `_write_ics.dt`.
@@ -144,10 +152,17 @@ proc defaultEnd*(start: string): string =
     initDuration(hours = 1), "yyyy-MM-dd'T'HH:mm")
 
 proc createEvent*(db: DbConn, home, title, start: string, finish = "",
-                  attendees = "", notes = ""): string =
-  ## Port of `create_event` with both sync flags off: title/start guard,
-  ## `[:16]` normalization, title+start idempotence, SQLite + ICS write,
-  ## and the exact local-only return strings.
+                  attendees = "", notes = "",
+                  enabled = false, calendarId = "primary",
+                  fetch: GoogleHttpFn = nil,
+                  clock: GoogleClockFn = nil,
+                  calendarChoice = ""): string =
+  ## Port of `create_event`: title/start guard, `[:16]` normalization,
+  ## title+start idempotence, SQLite + ICS write. The default `enabled=false`
+  ## keeps the exact slice-1 local-only string with its marker; when enabled,
+  ## the Google insert runs only after both local writes succeeded and a sync
+  ## failure never rolls the local event back. `calendarChoice` is the user's
+  ## per-request destination words and is ignored while sync is disabled.
   if title.len == 0 or start.len == 0:
     return "create_event needs at least a title and a start time " &
       "(ISO 8601, e.g. 2026-07-14T09:00). Please call it again with both."
@@ -168,7 +183,17 @@ proc createEvent*(db: DbConn, home, title, start: string, finish = "",
       regenerateIcs(db, home)
     except CatchableError:
       discard  # DB truth stands; the next retry regenerates again
-    return "Event '" & title & "' at " & startNorm & " already exists (not duplicated)."
+    if not enabled:
+      return "Event '" & title & "' at " & startNorm & " already exists (not duplicated)."
+    let row = db.getAllRows(sql"""SELECT title, start, "end", attendees, notes
+      FROM calendar_events WHERE id = ?""", existing)[0]
+    let sync = syncToGoogleCalendar(fetch, home, row[0], row[1], row[2],
+      row[3], row[4],
+      (if calendarId.strip().len == 0: "primary" else: calendarId),
+      (if clock == nil: getTime().toUnix else: clock()), calendarChoice)
+    return "Event '" & title & "' at " & startNorm &
+      " already exists (not duplicated). Saved to the local calendar (" &
+      home / "calendar.ics" & "). " & sync
   try:
     db.exec(sql"""INSERT INTO calendar_events (title, start, "end", attendees, notes)
                   VALUES (?,?,?,?,?)""",
@@ -204,11 +229,19 @@ proc createEvent*(db: DbConn, home, title, start: string, finish = "",
       " could not be saved: writing calendar.ics failed (" & exc.msg &
       "). Nothing was saved — please try again."
   let icsPath = home / "calendar.ics"
-  let where = "Saved to the local calendar (" & icsPath & ")." &
-    " Not synced to any calendar app (enable with WAKU_APPLE_CALENDAR=1 " &
-    "or WAKU_GOOGLE_CALENDAR=1, or import manually: open " & icsPath & ")."
-  return "Event created: '" & title & "' " & startNorm & " → " & endTime &
-    (if attendees.len > 0: " with " & attendees else: "") & ". " & where
+  let base = "Event created: '" & title & "' " & startNorm & " → " & endTime &
+    (if attendees.len > 0: " with " & attendees else: "") & ". "
+  if not enabled:
+    let where = localCalendarOnlyMarker & " (" & icsPath & ")." &
+      " Not synced to Google Calendar or any other calendar app; import the ICS " &
+      "manually: open " & icsPath & "."
+    return base & where
+  let targetCalendar = if calendarId.strip().len == 0: "primary"
+                      else: calendarId
+  let nowUnix = if clock == nil: getTime().toUnix else: clock()
+  let sync = syncToGoogleCalendar(fetch, home, title, startNorm, endTime,
+    attendees, notes, targetCalendar, nowUnix, calendarChoice)
+  return base & "Saved to the local calendar (" & icsPath & "). " & sync
 
 proc localEvents*(db: DbConn, start = "", finish = "", limit = 20): string =
   ## Port of `local_events`: date-windowed rows oldest-first by start,
@@ -345,22 +378,45 @@ proc listEventsLocal*(db: DbConn, start = "", finish = "",
   ## cannot drift between the two callers.
   listEventsComposed(db, "", nil, 0, start, finish, limit)
 
-proc makeCreateEventTool*(db: DbConn, home: string): Tool =
-  ## Registry wiring for `create_event` (local-only scope).
+proc makeCreateEventTool*(db: DbConn, home: string,
+    enabled = false, calendarId = "primary",
+    fetch: GoogleHttpFn = nil, clock: GoogleClockFn = nil): Tool =
+  ## Registry wiring for `create_event`: local-only by default, Google sync
+  ## when the caller passes the settings gate, calendar id, fetch and clock.
+  let targetCalendar = if calendarId.strip().len == 0: "primary"
+                      else: calendarId
+  let description = if enabled:
+    "Create a calendar event in Waku's local calendar and sync it to Google " &
+      "Calendar (configured calendar '" & targetCalendar & "'). Use whenever " &
+      "the user wants to schedule, book, or plan something at a specific time. " &
+      "If the user names a calendar, pass their words in `calendar` (a " &
+      "calendar name, \"primary\", or a raw calendar ID); omit it to use the " &
+      "configured calendar. The reply says whether Google Calendar sync " &
+      "succeeded or FAILED; relay it exactly and never claim sync unless the " &
+      "result says it was added."
+  else:
+    "Create a calendar event in Waku's local calendar only " &
+      "(SQLite + calendar.ics). It never writes to Google Calendar or Apple " &
+      "Calendar. Use whenever the user wants to schedule, book, or plan " &
+      "something at a specific time. If the user asks to sync the event to " &
+      "Google Calendar, this tool cannot do it: after saving locally, call " &
+      "capability_request with action \"draft\" exactly once before answering."
   Tool(name: "create_event",
-    description: "Create a calendar event on the user's local calendar. Use whenever the user " &
-      "wants to schedule, book, or plan something at a specific time.",
+    description: description,
     inputSchema: %*{"type": "object",
       "properties": {
         "title": {"type": "string", "description": "Short event title"},
         "start": {"type": "string", "description": "Start time, ISO 8601, e.g. 2026-07-14T09:00"},
         "end": {"type": "string", "description": "End time, ISO 8601. Defaults to start + 1h."},
         "attendees": {"type": "string", "description": "Comma-separated names/emails"},
-        "notes": {"type": "string", "description": "Optional context for the event"}},
+        "notes": {"type": "string", "description": "Optional context for the event"},
+        "calendar": {"type": "string", "description": "Optional Google Calendar destination: calendar name, \"primary\", or ID. Omit to use the configured calendar."}},
       "required": ["title", "start"]},
     fn: proc(args: JsonNode): string =
       createEvent(db, home, strArg(args, "title"), strArg(args, "start"),
-                  strArg(args, "end"), strArg(args, "attendees"), strArg(args, "notes")))
+                  strArg(args, "end"), strArg(args, "attendees"),
+                  strArg(args, "notes"), enabled, targetCalendar, fetch, clock,
+                  strArg(args, "calendar")))
 
 type
   LocalEventsFn* = proc(start, finish: string, limit: int): string {.closure.}

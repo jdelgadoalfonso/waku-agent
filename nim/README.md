@@ -369,9 +369,9 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   `schemas`, `execute` with errors-as-text) plus JSON arg helpers and the
   shared subprocess runner with an explicit deadline.
 - `src/registry.nim` ports `build_registry` in the same order (calendar,
-  notes, messages, search, memory trio, experimental/apple/github/gitlab
-  opt-ins, connected MCP tools) — every side effect injected, like everywhere
-  else.
+  notes, messages, search, memory trio, always-on `capability_request`,
+  experimental/apple/github/gitlab opt-ins, connected MCP tools) — every side
+  effect injected, like everywhere else.
 - `src/search.nim` (`search_web`: Tavily when keyed, DuckDuckGo scrape
   otherwise), `src/github.nim` (`github_read` over the `gh` CLI allowlist),
   `src/gitlab.nim` (`gitlab_read` over the GitLab REST `/api/v4` allowlist,
@@ -391,14 +391,20 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   races need API keys, everything else is offline-testable.
 - `src/calendar.nim` ports `create_event` (guard, +1h default, idempotence,
   SQLite + ICS) and `list_events`' composition: every connected source,
-  labelled, plus the sentence naming which ones were consulted.
+  labelled, plus the sentence naming which ones were consulted. With
+  `WAKU_GOOGLE_CALENDAR=1` (and `WAKU_GOOGLE_CALENDAR_ID`, default `primary`)
+  it also inserts the event into Google Calendar after the local writes,
+  keeps the local event on any sync failure, and keeps the local-only marker
+  out of both the success and FAILED replies.
 - `src/google_auth.nim` is the Google half both tools share: the cached-token
   read, the refresh over one injected seam, the integer-or-RFC-3339 `expiry`
   both ports leave behind, and Google's own `error.message` carried back as a
-  sentence. `src/google_calendar.nim` is the calendar READ side on top of it
-  (`calendar.events.readonly`, its own `google-token.json`, `singleEvents=true`
-  so a recurring meeting is the instance that falls in the window). Creating
-  and syncing events (`sync_to_google_calendar`) is still unported.
+  sentence. `src/google_calendar.nim` is the calendar read/write side on top
+  of it (`calendar.events.readonly` reads and `calendar.events` inserts behind
+  the write consent, its own `google-token.json`, `singleEvents=true` so a
+  recurring meeting is the instance that falls in the window; inserted events
+  send `sendUpdates=none` and mirror Python's body shape). Creating and
+  syncing events (`sync_to_google_calendar`) is ported.
 - `src/notes.nim`, `src/messages.nim`, `src/memory_admin.nim` port the local
   tools: `save_note`, `send_message` (outbox drafts), `manage_memory`,
   `update_soul` (+ `SOUL.md` default) and `create_skill` (+ SKILL.md
@@ -413,6 +419,30 @@ episode; `settle` waits for the graph to stop growing, not just the episodes.
   `triage` refused, tool/fetch plugins behind `WAKU_EXPERIMENTAL` —
   wired live only in the dashboard (`runGather` in-process, plugins
   via `pluginGraphTurn`); elsewhere it answers unavailable honestly.
+- `src/capability_requests.nim` is new, not a port: the local draft store and
+  the always-registered `capability_request` tool (tagged `capability`).
+  `draft` validates public fields, writes one atomic JSON
+  document under `.waku/capability-requests/<request-id>.json`, deduplicates
+  by a SHA-256 fingerprint over normalized target, goal and missing
+  capability, and returns the stored artifact without rewriting it. `check`
+  runs one bounded read-only duplicate analyst with a scoped `github_read`
+  registry (at most 8 reads and 5 `issue view` calls), searches open and
+  closed issues in the stored target repository, and records a validated
+  verdict with its evidence, content hash and timestamp in `checked`; a
+  failed read or malformed response leaves the draft unchanged. It carries no
+  credentials and no publication action. The store also supports store-level
+  rejection and human-confirmed CLI publication: `publishCapabilityRequest`
+  re-validates the stored request and runs `gh issue create` without a shell;
+  the CLI previews the exact repository, title, body and evidence, requires an
+  interactive confirmation or explicit `--allow-unchecked`/`--allow-duplicate`
+  override, and records the publication. A failed or unparseable run records
+  `publish_unknown` and blocks retries; `reconcile` accepts exactly one
+  matching issue and `resolve` records a supplied issue URL or a not-created
+  assertion. The local dashboard panel offers the same review, confirmation,
+  overrides and recovery; the hosted gateway refuses publication and manual
+  recovery, and the model tool still carries no publication action. The bundled
+  `capability-request` skill
+  guides when to draft.
 - `src/gmail.nim` ports the Gmail tools: `gmail_search`, `gmail_read` and
   `gmail_send` behind `WAKU_GMAIL` and, for sending, `WAKU_GMAIL_SEND`. It reads
   `.waku/gmail-token.json` (never the calendar's file), refreshes it without a

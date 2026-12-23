@@ -141,6 +141,9 @@ BACKGROUND_AWARE = {
     "observe.js": {
         "loadObservability": r'background\s*\?\s*\{headers:\s*BG\}\s*:\s*undefined',
     },
+    "views.js": {
+        "loadCapabilityList": r'postJSON\("/api/session",\s*\{action:\s*"capability_list"\},\s*background\s*\?\s*BG\s*:\s*\{\}\)',
+    },
 }
 
 def _read(name: str) -> str:
@@ -278,6 +281,10 @@ NETWORK_CALLERS = {
     ("observe.js", "loadObservability"): "background",
     ("observe.js", "obsJudge"): "user",   # spec 015: the "Judge this turn" click
     ("main.js", "stopMic"): "user",
+    # the Capability requests panel: list loads ride the 5s refresh as
+    # background; every mutation is a click through capPost
+    ("views.js", "loadCapabilityList"): "background",
+    ("views.js", "capPost"): "user",
     ("memory.js", "saveFact"): "user",
     ("memory.js", "delMem"): "user",
     ("memory.js", "saveSoul"): "user",

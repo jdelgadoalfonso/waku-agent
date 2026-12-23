@@ -43,17 +43,18 @@
 ##   plus the `waku_memory.status` seam, both outside this unit's surfaces.
 ## - The apply-path tracer event (`config` provider switch) has no seam
 ##   and is skipped.
-## - The `google_calendar` row's text promises create/update, which the port
-##   does NOT do: `create_event` writes the local SQLite + ICS only, and
-##   Python's `sync_to_google_calendar` is unported. The row text stays byte-
-##   identical anyway, because `renderEnvExampleBlock` must reproduce
-##   `.env.example`, and that file is the PYTHON half's render (provider rows
+## - The `google_calendar` row's shared text says read and create because both
+##   halves implement Google Calendar reads and event inserts, and neither
+##   implements update: Python through `sync_to_google_calendar`, Nim through
+##   `google_calendar.nim` behind `WAKU_GOOGLE_CALENDAR` and the write-consented
+##   token.
+##   `renderEnvExampleBlock` must reproduce `.env.example`, which is generated
+##   from this same registry (`scripts/generate_env_example.py`; provider rows
 ##   from `data/providers.toml` plus the rows `data/integrations.toml` marks
 ##   for Python, which is why it names notion, treg and typesafe but never
-##   obsidian). A per-port string would break that. The READ half IS ported: `google_calendar.nim` answers
-##   `list_events` from every signed-in Google calendar, primary first, so
-##   the sentence a Nim user reads on screen overstates the WRITE path only.
-##   See `nim/README.md` and `docs/integrations.md`.
+##   obsidian), so the shared wording stays identical in both renders. Both
+##   halves port the calendar READ side (`list_events`) and the insert sync in
+##   `create_event`. See `nim/README.md` and `docs/integrations.md`.
 ##
 ## Name mapping for the underscored Python helpers: `_configured` is
 ## `fieldConfigured`, `_status` is `integrationStatus` and `_positive_int`

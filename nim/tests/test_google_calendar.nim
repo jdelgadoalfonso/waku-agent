@@ -9,6 +9,7 @@ import std/json
 import std/os
 import std/strutils
 import std/times
+import std/unicode
 import std/unittest
 
 import db_connector/db_sqlite
@@ -65,6 +66,15 @@ proc withPrimaryCalendarList(events: Answer): Answer =
         "summary": "ana@example.com", "primary": true}]))
     events(url)
 
+proc sampleCalendarList(url: string): tuple[status: int, text: string] =
+  ## One primary plus two named calendars, enough to exercise every match
+  ## tier of per-request calendar resolution.
+  (200, itemsBody(@[
+    %*{"id": "ana@example.com", "summary": "ana@example.com",
+      "primary": true},
+    %*{"id": "work@example.com", "summary": "Trabajo"},
+    %*{"id": "team-calendar", "summary": "Equipo"}]))
+
 # 2026-10-28T10:38:12Z, the instant the port's own connect wrote in the
 # Gmail tests. Madrid is +01:00 then, so the local day is 2026-10-28 too.
 const nowUnix = 1793183892'i64
@@ -105,6 +115,407 @@ suite "google calendar: the window and the URL":
       "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=250"
     # `encodeUrl` writes a query space as `+`, which decodes back to one.
     assert calendarListUrl("next page").endsWith("&pageToken=next+page")
+
+suite "google calendar: write sync inserts (slice 2)":
+
+  test "the insert URL names the encoded calendar and suppresses updates":
+    assert insertEventUrl() == googleCalendarApiBase &
+      "/calendars/primary/events?sendUpdates=none"
+    assert insertEventUrl("team@example.com") == googleCalendarApiBase &
+      "/calendars/team%40example.com/events?sendUpdates=none"
+
+  test "the event body maps normalized local times with the local offset":
+    let body = googleEventBody("Dentist", "2026-07-14T09:00",
+      "2026-07-14T10:00", "Alice <alice@example.com>, bob@example.com, Carol",
+      "bring card", nowUnix)
+    assert body["summary"].getStr() == "Dentist"
+    assert body["start"]["dateTime"].getStr() == "2026-07-14T09:00:00+02:00"
+    assert body["end"]["dateTime"].getStr() == "2026-07-14T10:00:00+02:00"
+    assert body["description"].getStr() == "bring card"
+    assert body["attendees"].len == 2
+    assert body["attendees"][0]["email"].getStr() == "alice@example.com"
+    assert body["attendees"][1]["email"].getStr() == "bob@example.com"
+
+  test "the event offset follows the event date, not the clock":
+    let julyBody = googleEventBody("Dentist", "2026-07-14T09:00",
+      "2026-07-14T10:00", "", "", nowUnix)
+    assert julyBody["start"]["dateTime"].getStr() ==
+      "2026-07-14T09:00:00+02:00"
+    let januaryBody = googleEventBody("Dentist", "2026-01-14T09:00",
+      "2026-01-14T10:00", "", "", nowUnix)
+    assert januaryBody["start"]["dateTime"].getStr() ==
+      "2026-01-14T09:00:00+01:00"
+    assert januaryBody["end"]["dateTime"].getStr() ==
+      "2026-01-14T10:00:00+01:00"
+    let januaryClock = parse("2026-01-14T12:00:00",
+      "yyyy-MM-dd'T'HH:mm:ss", utc()).toTime.toUnix
+    let julyFromJanuaryClock = googleEventBody("Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "", "", januaryClock)
+    assert julyFromJanuaryClock["start"]["dateTime"].getStr() ==
+      "2026-07-14T09:00:00+02:00"
+    let julyClock = parse("2026-07-14T12:00:00",
+      "yyyy-MM-dd'T'HH:mm:ss", utc()).toTime.toUnix
+    let januaryFromJulyClock = googleEventBody("Dentist",
+      "2026-01-14T09:00", "2026-01-14T10:00", "", "", julyClock)
+    assert januaryFromJulyClock["start"]["dateTime"].getStr() ==
+      "2026-01-14T09:00:00+01:00"
+
+  test "empty notes and attendees without an address are omitted":
+    let body = googleEventBody("Dentist", "2026-07-14T09:00",
+      "2026-07-14T10:00", "Alice, Bob <not-an-email>, ,", "", nowUnix)
+    assert not body.hasKey("description")
+    assert not body.hasKey("attendees")
+
+  test "a successful insert posts the body with the token bearer":
+    let (home, db) = freshHome("waku-gcal-insert-ok")
+    tokenFile(home, nowUnix + 3600)
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (200, """{"id": "ev-1"}"""))
+    let msg = syncToGoogleCalendar(rec.fetchOf(), home, "Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "ana@example.com", "notes",
+      "team@example.com", nowUnix)
+    assert msg == "Also added to Google Calendar (calendar 'team@example.com'; " &
+      "attendee notifications suppressed)."
+    assert rec.calls.len == 1
+    assert rec.calls[0].meth == "POST"
+    assert rec.calls[0].url == insertEventUrl("team@example.com")
+    assert rec.calls[0].bearer == "access-1"
+    let sent = parseJson(rec.calls[0].body)
+    assert sent["summary"].getStr() == "Dentist"
+    assert sent["attendees"][0]["email"].getStr() == "ana@example.com"
+    db.close()
+    removeDir(home)
+
+  test "no token fails honestly and guides reconnecting":
+    let (home, db) = freshHome("waku-gcal-insert-notoken")
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (599, "must not be called"))
+    let msg = syncToGoogleCalendar(rec.fetchOf(), home, "Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "", "", "primary", nowUnix)
+    assert msg.startsWith("Google Calendar sync FAILED (")
+    assert "waku connect google" in msg
+    assert msg.endsWith("— the event is still in the local calendar.")
+    assert rec.calls.len == 0
+    db.close()
+    removeDir(home)
+
+  test "403 failure carries Google's reason and the reconnect guidance":
+    let (home, db) = freshHome("waku-gcal-insert-403")
+    tokenFile(home, nowUnix + 3600)
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (403, """{"error": {"message": "Request had insufficient authentication scopes."}}"""))
+    let msg = syncToGoogleCalendar(rec.fetchOf(), home, "Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "", "", "primary", nowUnix)
+    assert msg.startsWith("Google Calendar sync FAILED (")
+    assert "HTTP 403" in msg
+    assert "insufficient authentication scopes" in msg
+    assert "waku connect google" in msg
+    assert msg.endsWith("— the event is still in the local calendar.")
+    assert rec.calls.len == 1
+    db.close()
+    removeDir(home)
+
+  test "long failure detail is cut to 160 chars like Python":
+    let (home, db) = freshHome("waku-gcal-insert-long")
+    tokenFile(home, nowUnix + 3600)
+    let long = "x".repeat(300)
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (500, long))
+    let msg = syncToGoogleCalendar(rec.fetchOf(), home, "Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "", "", "primary", nowUnix)
+    let open = msg.find('(')
+    let close = msg.find(')')
+    assert open >= 0 and close > open
+    let detail = msg[open + 1 ..< close]
+    assert detail.len == 160, $detail.len
+    assert detail.startsWith("HTTP 500: ")
+    db.close()
+    removeDir(home)
+
+  test "long non-ASCII failure detail is cut on a UTF-8 boundary":
+    let (home, db) = freshHome("waku-gcal-insert-utf8")
+    tokenFile(home, nowUnix + 3600)
+    let long = "a" & "é".repeat(200)
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (500, long))
+    let msg = syncToGoogleCalendar(rec.fetchOf(), home, "Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "", "", "primary", nowUnix)
+    let open = msg.find('(')
+    let close = msg.find(')')
+    assert open >= 0 and close > open
+    let detail = msg[open + 1 ..< close]
+    assert detail.len <= 160, $detail.len
+    assert validateUtf8(detail) == -1,
+      "invalid UTF-8 at byte " & $validateUtf8(detail)
+    assert detail.startsWith("HTTP 500: ")
+    db.close()
+    removeDir(home)
+
+  test "nil transport failure carries reconnect guidance":
+    let (home, db) = freshHome("waku-gcal-insert-nilfetch")
+    tokenFile(home, nowUnix + 3600)
+    let msg = syncToGoogleCalendar(nil, home, "Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "", "", "primary", nowUnix)
+    assert msg.startsWith("Google Calendar sync FAILED (")
+    assert "HTTP transport is not configured" in msg
+    assert "waku connect google" in msg
+    assert msg.endsWith("— the event is still in the local calendar.")
+    db.close()
+    removeDir(home)
+
+  test "network and transport-exception failures carry reconnect guidance":
+    let (home, db) = freshHome("waku-gcal-insert-network")
+    tokenFile(home, nowUnix + 3600)
+    let recZero = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (0, "connection refused"))
+    let zeroMsg = syncToGoogleCalendar(recZero.fetchOf(), home, "Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "", "", "primary", nowUnix)
+    assert zeroMsg.startsWith("Google Calendar sync FAILED (")
+    assert "HTTP 0: connection refused" in zeroMsg
+    assert "waku connect google" in zeroMsg
+    let recExc = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      raise newException(IOError, "socket down"))
+    let excMsg = syncToGoogleCalendar(recExc.fetchOf(), home, "Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "", "", "primary", nowUnix)
+    assert excMsg.startsWith("Google Calendar sync FAILED (")
+    assert "HTTP 0: socket down" in excMsg
+    assert "waku connect google" in excMsg
+    db.close()
+    removeDir(home)
+
+  test "calendar list transport failure during resolution carries reconnect guidance":
+    let (home, db) = freshHome("waku-gcal-resolve-transport")
+    tokenFile(home, nowUnix + 3600)
+    let recHttp = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (500, """{"error": {"message": "boom"}}"""))
+    let httpMsg = syncToGoogleCalendar(recHttp.fetchOf(), home, "Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "", "", "primary", nowUnix,
+      "Trabajo")
+    assert httpMsg.startsWith("Google Calendar sync FAILED (")
+    assert "HTTP 500: boom" in httpMsg
+    assert "waku connect google" in httpMsg
+    assert recHttp.calls.len == 1
+    assert recHttp.calls[0].meth == "GET"
+    let recExc = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      raise newException(IOError, "socket down"))
+    let excMsg = syncToGoogleCalendar(recExc.fetchOf(), home, "Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "", "", "primary", nowUnix,
+      "Trabajo")
+    assert excMsg.startsWith("Google Calendar sync FAILED (")
+    assert "socket down" in excMsg
+    assert "waku connect google" in excMsg
+    assert recExc.calls.len == 1
+    db.close()
+    removeDir(home)
+
+  test "a definitive not-found calendar does not carry reconnect guidance":
+    let (home, db) = freshHome("waku-gcal-resolve-missing")
+    tokenFile(home, nowUnix + 3600)
+    let rec = newRecorder(sampleCalendarList)
+    let msg = syncToGoogleCalendar(rec.fetchOf(), home, "Dentist",
+      "2026-07-14T09:00", "2026-07-14T10:00", "", "", "primary", nowUnix,
+      "Ventas")
+    assert msg.startsWith("Google Calendar sync FAILED (")
+    assert "not found; available calendars: Primary, Trabajo, Equipo" in msg
+    assert "waku connect google" notin msg
+    assert rec.calls.len == 1
+    db.close()
+    removeDir(home)
+
+suite "google calendar: per-request calendar resolution":
+
+  test "empty or blank choice uses the configured calendar, blank falls back to primary":
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (599, "must not be called"))
+    let configured = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "",
+      "team@example.com")
+    assert configured.id == "team@example.com"
+    assert configured.detail == ""
+    let blank = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "   ",
+      "  ")
+    assert blank.id == "primary"
+    assert blank.detail == ""
+    assert rec.calls.len == 0
+
+  test "primary aliases resolve without listing calendars":
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (599, "must not be called"))
+    for alias in ["primary", "PRIMARY", "principal", " Principal "]:
+      let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", alias,
+        "team@example.com")
+      assert got.id == "primary", alias
+      assert got.detail == "", alias
+    assert rec.calls.len == 0
+
+  test "a raw ID containing @ resolves only by exact listed ID match":
+    let rec = newRecorder(sampleCalendarList)
+    let listed = resolveGoogleCalendarId(rec.fetchOf(), "access-1",
+      "WORK@EXAMPLE.COM", "configured@example.com")
+    assert listed.id == "work@example.com"
+    assert listed.detail == ""
+    assert rec.calls.len == 1
+    assert "/users/me/calendarList" in rec.calls[0].url
+
+  test "an unlisted raw ID containing @ is not used directly":
+    let rec = newRecorder(sampleCalendarList)
+    let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1",
+      "other@example.com", "configured@example.com")
+    assert got.id == ""
+    assert got.detail == "calendar 'other@example.com' not found; available " &
+      "calendars: Primary, Trabajo, Equipo"
+    assert "ana@example.com" notin got.detail
+    assert "work@example.com" notin got.detail
+    assert rec.calls.len == 1
+    assert "/users/me/calendarList" in rec.calls[0].url
+
+  test "exact label match is case-insensitive and returns the calendar ID":
+    let rec = newRecorder(sampleCalendarList)
+    let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "trabajo",
+      "configured@example.com")
+    assert got.id == "work@example.com"
+    assert got.detail == ""
+    assert rec.calls.len == 1
+    assert "/users/me/calendarList" in rec.calls[0].url
+    assert rec.calls[0].bearer == "access-1"
+
+  test "exact ID match is case-insensitive":
+    let rec = newRecorder(sampleCalendarList)
+    let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1",
+      "TEAM-CALENDAR", "configured@example.com")
+    assert got.id == "team-calendar"
+    assert got.detail == ""
+    assert rec.calls.len == 1
+
+  test "a unique substring of label or ID no longer resolves":
+    let rec = newRecorder(sampleCalendarList)
+    let byLabel = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "bajo",
+      "configured@example.com")
+    assert byLabel.id == ""
+    assert byLabel.detail == "calendar 'bajo' not found; available calendars: " &
+      "Primary, Trabajo, Equipo"
+    let byId = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "team-cal",
+      "configured@example.com")
+    assert byId.id == ""
+    assert byId.detail == "calendar 'team-cal' not found; available calendars: " &
+      "Primary, Trabajo, Equipo"
+    assert rec.calls.len == 2
+
+  test "not found lists available labels, never raw IDs":
+    let rec = newRecorder(sampleCalendarList)
+    let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "Ventas",
+      "configured@example.com")
+    assert got.id == ""
+    assert got.detail == "calendar 'Ventas' not found; available calendars: " &
+      "Primary, Trabajo, Equipo"
+    assert "ana@example.com" notin got.detail
+    assert "work@example.com" notin got.detail
+    assert rec.calls.len == 1
+
+  test "a substring is never a match and lists labels":
+    let rec = newRecorder(sampleCalendarList)
+    let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "a",
+      "configured@example.com")
+    assert got.id == ""
+    assert got.detail == "calendar 'a' not found; available calendars: " &
+      "Primary, Trabajo, Equipo"
+    assert rec.calls.len == 1
+
+  test "calendar list failure surfaces the failure and resolves nothing":
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (500, """{"error": {"message": "boom"}}"""))
+    let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "Trabajo",
+      "configured@example.com")
+    assert got.id == ""
+    assert "could not be confirmed" in got.detail
+    assert "incomplete" in got.detail
+    assert "labels seen so far: none" in got.detail
+    assert "HTTP 500: boom" in got.detail
+    assert rec.calls.len == 1
+
+  test "a transport exception while listing surfaces as unavailable":
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      raise newException(IOError, "socket down"))
+    let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "Trabajo",
+      "configured@example.com")
+    assert got.id == ""
+    assert got.detail.startsWith(googleCalendarUnavailablePrefix)
+    assert "socket down" in got.detail
+    assert rec.calls.len == 1
+
+  test "partial list label match is inconclusive, unique exact ID resolves":
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      if "pageToken" in url:
+        return (500, """{"error": {"message": "page failed"}}""")
+      (200, $ %*{"items": @[%*{"id": "work@example.com",
+        "summary": "Trabajo"}], "nextPageToken": "p2"}))
+    let byLabel = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "trabajo",
+      "configured@example.com")
+    assert byLabel.id == "" and "could not be confirmed" in byLabel.detail
+    assert "incomplete" in byLabel.detail and
+      "labels seen so far: Trabajo" in byLabel.detail
+    let byId = resolveGoogleCalendarId(rec.fetchOf(), "access-1",
+      "WORK@EXAMPLE.COM", "configured@example.com")
+    assert byId.id == "work@example.com" and byId.detail == ""
+    assert rec.calls.len == 4
+
+  test "ambiguous label or ID matches refuse to resolve and list labels only":
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      (200, """{"items": [
+        {"id": "a@example.com", "summary": "Trabajo"},
+        {"id": "b@example.com", "summary": "Trabajo"},
+        {"id": "x@example.com", "summary": "Ventas"},
+        {"id": "ventas", "summary": "Otro"},
+        {"id": "dup@example.com", "summary": "Uno"},
+        {"id": "dup@example.com", "summary": "Dos"},
+        {"id": "real-id", "summary": "alias@example.com"}]}"""))
+    for (choice, hints) in [("Trabajo", "Trabajo"), ("Ventas", "Ventas, Otro"),
+        ("DUP@EXAMPLE.COM", "Uno, Dos")]:
+      let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", choice,
+        "configured@example.com")
+      assert got.id == "" and "calendar '" & choice &
+        "' matches multiple calendars" in got.detail
+      assert hints in got.detail
+    let byLabelOnly = resolveGoogleCalendarId(rec.fetchOf(), "access-1",
+      "alias@example.com", "configured@example.com")
+    assert byLabelOnly.id == "" and "not found" in byLabelOnly.detail
+    assert "real-id" notin byLabelOnly.detail
+    assert rec.calls.len == 4
+
+  test "a unique substring against a partial list is inconclusive":
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      if "pageToken" in url:
+        return (500, """{"error": {"message": "page failed"}}""")
+      (200, $ %*{"items": @[%*{"id": "work@example.com",
+        "summary": "Trabajo"}], "nextPageToken": "p2"}))
+    let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "bajo",
+      "configured@example.com")
+    assert got.id == ""
+    assert "could not be confirmed" in got.detail
+    assert "incomplete" in got.detail
+    assert "not found" notin got.detail
+    assert "labels seen so far: Trabajo" in got.detail
+    assert rec.calls.len == 2
+
+  test "partial list with no match is inconclusive, not a definitive not-found":
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      if "pageToken" in url:
+        return (500, """{"error": {"message": "page failed"}}""")
+      (200, $ %*{"items": @[
+        %*{"id": "ana@example.com", "summary": "ana@example.com",
+          "primary": true},
+        %*{"id": "work@example.com", "summary": "Trabajo"}],
+        "nextPageToken": "p2"}))
+    let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "Ventas",
+      "configured@example.com")
+    assert got.id == ""
+    assert "could not be confirmed" in got.detail
+    assert "incomplete" in got.detail
+    assert "not found" notin got.detail
+    assert "labels seen so far: Primary, Trabajo" in got.detail
+    assert "ana@example.com" notin got.detail
+    assert "work@example.com" notin got.detail
+    assert "HTTP 500: page failed" in got.detail
+    assert rec.calls.len == 2
 
 suite "google calendar: the token refresh it shares with Gmail":
 

@@ -314,3 +314,41 @@ def test_a_path_with_no_entry_passes():
     container provides it. At worst a new upstream route spends that tenant's
     own quota."""
     assert policy.decide("GET", "/something-waku-grows-later").verdict == "pass"
+
+
+@pytest.mark.parametrize("action", [
+    "capability_publish", "capability_reconcile", "capability_resolve",
+])
+def test_capability_publication_actions_are_refused_on_hosted(action):
+    """Publication, reconciliation and manual resolution depend on the local
+    gh credentials. A hosted tenant never has them, so POST /api/session
+    refuses these actions in policy rather than forwarding to the container."""
+    outcome = policy.decide("POST", "/api/session", {"action": action})
+    assert outcome.verdict == "refuse" and outcome.status == 403
+    assert outcome.message == policy.CAPABILITY_PUBLICATION_REFUSED
+    assert outcome.route == "/api/session"
+
+
+def test_get_api_session_still_passes():
+    """The read routes keep PASS: only the three publication actions are
+    refused, and only on POST."""
+    assert policy.decide("GET", "/api/session").verdict == "pass"
+    assert policy.decide("GET", "/api/session?action=state").verdict == "pass"
+    assert policy.decide("GET", "/api/session",
+                         {"action": "capability_publish"}).verdict == "pass"
+
+
+@pytest.mark.parametrize("action", [
+    "capability_check", "capability_reject", "capability_list",
+])
+def test_read_and_local_capability_actions_pass_through(action):
+    """Check reads GitHub with the tenant's own connection, reject and list
+    touch only local files; only publication and its recovery are refused."""
+    assert policy.decide("POST", "/api/session", {"action": action}).verdict == "pass"
+
+
+def test_unknown_session_action_passes_to_existing_handling():
+    """Policy does not invent a new action router: anything outside the three
+    refused actions reaches the dashboard's existing unknown-action answer."""
+    assert policy.decide("POST", "/api/session", {"action": "levitate"}).verdict == "pass"
+    assert policy.decide("POST", "/api/session", {}).verdict == "pass"

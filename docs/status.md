@@ -6,7 +6,7 @@
 Read this before opening a PR or filing an issue: most of what is already
 known-broken is below, and half of it already has a fix in flight.
 
-**Last updated:** 2026-12-17
+**Last updated:** 2026-12-22
 
 ---
 
@@ -63,6 +63,8 @@ revoking it leaves the calendar alone.
 turn runs it headless instead of the loop. The Memory tab proposes, approves and
 forks skills home; a compiled skill skips streaming, the research reads and the MCP filter.
 
+**Capability requests have local drafts, bounded duplicate checks and CLI and dashboard publication in Phase 3.** `capability_request` drafts one JSON file under `.waku/capability-requests/` and sends nothing on `draft`; `check` runs a read-only agent with only `github_read` (at most 8 reads and 5 `issue view` calls), searches open and closed issues in the stored target repository, and records a validated verdict and evidence in `checked`. `waku capability-request list`, `show`, `reject` and `check` inspect, reject or check local drafts, and the dashboard's `capability_check` action on `/api/session` runs the same check. `waku capability-request publish` previews the exact issue bytes and publishes only after an interactive confirmation, with explicit `--allow-unchecked` and `--allow-duplicate` overrides; `reconcile` and `resolve` recover a `publish_unknown` result. The local dashboard panel reads `capability_list` on `POST /api/session` and offers review, check, reject, dialog-confirmed publication with the same overrides, reconcile and manual resolve; hosted policy refuses `capability_publish`, `capability_reconcile` and `capability_resolve` while `capability_list`, `capability_check` and `capability_reject` stay allowed. The model still has only `draft` and `check`.
+
 ## Known broken
 
 Nothing here is a surprise. If you hit one of these, the issue exists.
@@ -91,7 +93,7 @@ nobody has written the tenant firewall rules in `deploy/firewall.sh`.
   untested.
 - **Live Google calls need a TLS-enabled build.** `make nim-build` builds with `-d:ssl -d:wakuTls`, so its binary can reach `https://` endpoints. A bare
   `nimble build` inside `nim/` has no TLS context and refuses every `https://` call before any byte goes out. `gmail.nim` (search/read/send behind
-  `WAKU_GMAIL`/`WAKU_GMAIL_SEND`) and `google_calendar.nim` (`list_events`) read their own `~/.waku/` token via `google_auth.nim`.
+  `WAKU_GMAIL`/`WAKU_GMAIL_SEND`) and `google_calendar.nim` (`list_events` plus `create_event`'s Google sync behind `WAKU_GOOGLE_CALENDAR` after `waku connect google` grants the write scope) read and write their own `~/.waku/` token via `google_auth.nim`.
 
 - **The judge evals are not in CI.** `make gate` runs deterministic evals at
   100% plus a judge threshold, and CI runs only the first half. The judge tier

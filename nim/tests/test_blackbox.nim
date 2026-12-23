@@ -52,6 +52,7 @@ import std/[algorithm, os, osproc, re, sequtils, sets, streams, strtabs,
   strutils, times, unittest]
 
 import ../src/dashboard
+from ../src/mcp import sha256Hex
 
 type
   Run = tuple[code: int, outText, errText: string]
@@ -92,7 +93,8 @@ const
     "TELEGRAM_BOT_TOKEN", "DISCORD_BOT_TOKEN",
     "WHATSAPP_TOKEN", "WHATSAPP_PHONE_NUMBER_ID",
     "WHATSAPP_VERIFY_TOKEN", "WHATSAPP_APP_SECRET",
-    "WAKU_STT_COMMAND", "WAKU_MIC_COMMAND", "WAKU_TTS_COMMAND"
+    "WAKU_STT_COMMAND", "WAKU_MIC_COMMAND", "WAKU_TTS_COMMAND",
+    "WAKU_GH_TOOL", "WAKU_GH_REPO"
   ]
     ## Every variable a command pinned below reads to decide whether it
     ## can run. Each one goes into the child's env as EMPTY, so "no
@@ -147,6 +149,19 @@ proc discardHome(path: string) =
   ## owns.
   if dirExists(path):
     removeDir(path)
+
+proc treeSnapshot(home: string, omitRel: string = ""): seq[string] =
+  ## Every regular file under `home` as `relative-path=content`, sorted.
+  ## `omitRel` excludes the one file whose transition a pin expects; any
+  ## other added, removed or edited file still changes the snapshot.
+  for path in walkDirRec(home):
+    if not fileExists(path):
+      continue
+    let rel = relativePath(path, home)
+    if rel == omitRel:
+      continue
+    result.add(rel & "=" & readFile(path))
+  result.sort()
 
 proc blackboxEnv(): StringTableRef =
   ## The environment every child in this suite sees — this table, not
@@ -296,6 +311,7 @@ suite "phase 9c black-box process pins":
       # its rows would still carry the line above.
       assert "connections" in run.outText and "telegram" in run.outText,
         run.outText
+      assert "capability-request" in run.outText, run.outText
 
   test "--help exits 0 with the command list (a declared divergence)":
     if not needBinary():
@@ -308,6 +324,9 @@ suite "phase 9c black-box process pins":
       let run = runBinary(@["--help"], tmpHome("help"))
       assert run.code == 0, "exit " & $run.code & ", stdout: " & run.outText
       assert "Usage: waku <command>" in run.outText, run.outText
+      assert "  capability-request\n" in run.outText, run.outText
+      assert "  waku capability-request list|show <request-id>|reject <request-id>|check <request-id>|publish <request-id>|reconcile <request-id>|resolve <request-id>\n" in run.outText,
+        run.outText
       assert "Run 'waku --version' for the port version." in run.outText,
         run.outText
 
@@ -486,6 +505,214 @@ suite "phase 9c black-box process pins":
       assert "ANTHROPIC_API_KEY=" in seen, seen
       assert "WAKU_PROVIDER=" & provider in seen, seen
       assert "OPENROUTER_API_KEY" notin seen, seen
+
+  test "capability-request list, show and reject over the real binary":
+    if not needBinary():
+      skip()
+    else:
+      let home = tmpHome("capability-request")
+      let id = "cr_0000000000000001"
+      let missingId = "cr_0000000000000099"
+      let rel = "capability-requests/" & id & ".json"
+      let path = home / rel
+      let body = "<!-- waku-capability-request: " & id &
+        " -->\n\nBody line.\n"
+      createDir(home / "capability-requests")
+      var doc = newJObject()
+      doc["schema_version"] = %1
+      doc["request_id"] = %id
+      doc["fingerprint"] = %"fixture-fingerprint"
+      doc["state"] = %"draft"
+      doc["title"] = %"Add RSS"
+      doc["goal"] = %"Read RSS feeds"
+      doc["missing_capability"] = %"RSS reader"
+      doc["expected_outcome"] = %"Waku lists feed entries"
+      doc["attempted_tools"] = newJArray()
+      doc["acceptance_criteria"] = newJArray()
+      doc["footprint_rung"] = %""
+      doc["target_repo"] = %"o/r"
+      doc["issue_body"] = %body
+      doc["created_at"] = %"2000-01-01T00:00:00Z"
+      doc["updated_at"] = %"2000-01-01T00:00:00Z"
+      doc["dedupe"] = newJNull()
+      doc["publication"] = newJNull()
+      writeFile(path, pretty(doc, 2) & "\n")
+      writeFile(home / "unrelated.txt", "keep me\n")
+      let before = treeSnapshot(home)
+      let beforeOthers = treeSnapshot(home, rel)
+
+      let listed = runBinary(@["capability-request", "list"], home)
+      assert listed.code == 0, "exit " & $listed.code & ", stderr: " &
+        listed.errText
+      assert listed.outText == id & "  draft  Add RSS  o/r\n",
+        listed.outText
+      assert listed.errText == "", listed.errText
+      assert treeSnapshot(home) == before
+
+      let shown = runBinary(@["capability-request", "show", id], home)
+      assert shown.code == 0, "exit " & $shown.code & ", stderr: " &
+        shown.errText
+      assert shown.outText == "Request: " & id &
+        "\nState: draft\nTarget: o/r\nTitle: Add RSS\n\n" & body,
+        shown.outText
+      assert shown.errText == "", shown.errText
+      assert treeSnapshot(home) == before
+
+      let rejected = runBinary(@["capability-request", "reject", id], home)
+      assert rejected.code == 0, "exit " & $rejected.code & ", stderr: " &
+        rejected.errText
+      assert rejected.outText == "Rejected " & id & ".\n", rejected.outText
+      assert rejected.errText == "", rejected.errText
+      let afterReject = treeSnapshot(home)
+      let stored = parseJson(readFile(path))
+      assert stored["state"].getStr() == "rejected"
+      assert stored["title"].getStr() == "Add RSS"
+      assert stored["goal"].getStr() == "Read RSS feeds"
+      assert stored["issue_body"].getStr() == body
+      assert stored["created_at"].getStr() == "2000-01-01T00:00:00Z"
+      assert stored["updated_at"].getStr() != "2000-01-01T00:00:00Z"
+      assert treeSnapshot(home, rel) == beforeOthers,
+        "reject touched a file other than the request"
+      assert afterReject.len == before.len
+      assert afterReject != before
+
+      let again = runBinary(@["capability-request", "reject", id], home)
+      assert again.code == 0, "exit " & $again.code & ", stderr: " &
+        again.errText
+      assert again.outText == "Capability request '" & id &
+        "' is already rejected.\n", again.outText
+      assert again.errText == "", again.errText
+      assert treeSnapshot(home) == afterReject
+
+      let relisted = runBinary(@["capability-request", "list"], home)
+      assert relisted.code == 0, "exit " & $relisted.code & ", stderr: " &
+        relisted.errText
+      assert relisted.outText == id & "  rejected  Add RSS  o/r\n",
+        relisted.outText
+      assert relisted.errText == "", relisted.errText
+      assert treeSnapshot(home) == afterReject
+
+      let unknown = runBinary(@["capability-request", "show", missingId],
+        home)
+      assert unknown.code == 1, "exit " & $unknown.code
+      assert unknown.outText == "", unknown.outText
+      assert unknown.errText == "Capability request '" & missingId &
+        "' was not found. Nothing was saved.\n", unknown.errText
+      assert treeSnapshot(home) == afterReject
+      discardHome(home)
+
+  test "capability-request check refuses when GitHub is disabled":
+    if not needBinary():
+      skip()
+    else:
+      let home = tmpHome("capability-check-disabled")
+      let id = "cr_0000000000000001"
+      let path = home / "capability-requests" / (id & ".json")
+      createDir(home / "capability-requests")
+      var doc = newJObject()
+      doc["schema_version"] = %1
+      doc["request_id"] = %id
+      doc["fingerprint"] = %"fixture-fingerprint"
+      doc["state"] = %"draft"
+      doc["title"] = %"Add RSS"
+      doc["goal"] = %"Read RSS feeds"
+      doc["missing_capability"] = %"RSS reader"
+      doc["expected_outcome"] = %"Waku lists feed entries"
+      doc["attempted_tools"] = newJArray()
+      doc["acceptance_criteria"] = newJArray()
+      doc["footprint_rung"] = %""
+      doc["target_repo"] = %"o/r"
+      doc["issue_body"] = %"Body.\n"
+      doc["created_at"] = %"2000-01-01T00:00:00Z"
+      doc["updated_at"] = %"2000-01-01T00:00:00Z"
+      doc["dedupe"] = newJNull()
+      doc["publication"] = newJNull()
+      writeFile(path, pretty(doc, 2) & "\n")
+      let beforeHash = sha256Hex(readFile(path))
+      let before = treeSnapshot(home)
+      let run = runBinary(@["capability-request", "check", id], home)
+      assert run.code == 1, "exit " & $run.code & ", stdout: " & run.outText
+      assert run.outText == "", run.outText
+      assert run.errText == "Duplicate check unavailable: GitHub tool is " &
+        "disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved.\n",
+        run.errText
+      assert sha256Hex(readFile(path)) == beforeHash
+      assert treeSnapshot(home) == before
+      discardHome(home)
+
+  test "capability-request publish refuses when GitHub is disabled":
+    if not needBinary():
+      skip()
+    else:
+      let home = tmpHome("capability-publish-disabled")
+      let id = "cr_0000000000000001"
+      let path = home / "capability-requests" / (id & ".json")
+      createDir(home / "capability-requests")
+      var doc = newJObject()
+      doc["schema_version"] = %1
+      doc["request_id"] = %id
+      doc["fingerprint"] = %"fixture-fingerprint"
+      doc["state"] = %"checked"
+      doc["title"] = %"Add RSS"
+      doc["goal"] = %"Read RSS feeds"
+      doc["missing_capability"] = %"RSS reader"
+      doc["expected_outcome"] = %"Waku lists feed entries"
+      doc["attempted_tools"] = newJArray()
+      doc["acceptance_criteria"] = newJArray()
+      doc["footprint_rung"] = %""
+      doc["target_repo"] = %"o/r"
+      doc["issue_body"] = %"Body.\n"
+      doc["created_at"] = %"2000-01-01T00:00:00Z"
+      doc["updated_at"] = %"2000-01-01T00:00:00Z"
+      doc["dedupe"] = %*{"verdict": "new", "candidates": []}
+      doc["publication"] = newJNull()
+      writeFile(path, pretty(doc, 2) & "\n")
+      let before = treeSnapshot(home)
+      let run = runBinary(@["capability-request", "publish", id], home)
+      assert run.code == 1, "exit " & $run.code & ", stdout: " & run.outText
+      assert run.outText == "", run.outText
+      assert run.errText == "Publication unavailable: GitHub tool is " &
+        "disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved.\n",
+        run.errText
+      assert treeSnapshot(home) == before
+      discardHome(home)
+
+  test "capability-request publish refuses non-interactive stdin":
+    if not needBinary():
+      skip()
+    else:
+      let home = tmpHome("capability-publish-notty")
+      let id = "cr_0000000000000001"
+      let path = home / "capability-requests" / (id & ".json")
+      createDir(home / "capability-requests")
+      var doc = newJObject()
+      doc["schema_version"] = %1
+      doc["request_id"] = %id
+      doc["fingerprint"] = %"fixture-fingerprint"
+      doc["state"] = %"checked"
+      doc["title"] = %"Add RSS"
+      doc["goal"] = %"Read RSS feeds"
+      doc["missing_capability"] = %"RSS reader"
+      doc["expected_outcome"] = %"Waku lists feed entries"
+      doc["attempted_tools"] = newJArray()
+      doc["acceptance_criteria"] = newJArray()
+      doc["footprint_rung"] = %""
+      doc["target_repo"] = %"o/r"
+      doc["issue_body"] = %"Body.\n"
+      doc["created_at"] = %"2000-01-01T00:00:00Z"
+      doc["updated_at"] = %"2000-01-01T00:00:00Z"
+      doc["dedupe"] = %*{"verdict": "new", "candidates": []}
+      doc["publication"] = newJNull()
+      writeFile(path, pretty(doc, 2) & "\n")
+      let before = treeSnapshot(home)
+      let run = runBinary(@["capability-request", "publish", id], home,
+        extra = @[("WAKU_GH_TOOL", "1")])
+      assert run.code == 1, "exit " & $run.code & ", stdout: " & run.outText
+      assert run.outText == "", run.outText
+      assert run.errText == "Publication requires an interactive terminal. " &
+        "Nothing was sent.\n", run.errText
+      assert treeSnapshot(home) == before
+      discardHome(home)
 
 suite "phase 9c pinned-surface divergence":
   test "the mirrored GET set matches the contract":

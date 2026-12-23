@@ -95,6 +95,21 @@ proc meteredClient*(client: LlmClient, kind, model: string,
 const iterationLimitReply* =
   "(I hit my iteration limit before finishing — try breaking the request into smaller steps.)"
 
+const
+  createEventLocalOnlyMarker = "Saved to the local calendar only"
+    ## Same marker `calendar.localCalendarOnlyMarker` puts in every local-only
+    ## create_event result; the guard checks it for the blocked Google sync.
+  partialSyncRuntimeNote* =
+    "[Runtime note, not from the user] The user asked to sync an event to " &
+    "Google Calendar, but create_event saved it only in the local calendar " &
+    "and did not sync it. Before answering, call capability_request with " &
+    "action \"draft\" exactly once, filling title, goal, missing_capability, " &
+    "expected_outcome and attempted_tools from this blocked request (name " &
+    "create_event and that it saved locally only). Do not include credentials, " &
+    "tokens, the conversation transcript, or real calendar identifiers or " &
+    "email addresses. Then tell the user the draft path and that nothing was " &
+    "published; do not create a GitHub issue or call any publication action."
+
 const limitNote* =
   "You have reached the step limit for this turn and cannot call any more " &
   "tools. Answer now from what you already gathered; say plainly what is " &
@@ -226,11 +241,31 @@ proc finalAnswer*(client: LlmClient, model, system: string,
     text.add(b.jget("text").getStr())
   text
 
+proc isGoogleSyncIntent(text: string): bool =
+  ## Deterministic text signal for the opt-in partial-sync guard: "google"
+  ## plus sync intent in either language, or naming the unported tool.
+  let low = text.toLowerAscii()
+  if "sync_to_google_calendar" in low:
+    return true
+  "google" in low and ("sync" in low or "sincron" in low)
+
+proc lastUserText(messages: seq[JsonNode]): string =
+  ## The current turn's user message: the last user-role string content at
+  ## loop entry, before tool results and runtime notes enter the history.
+  for i in countdown(messages.high, 0):
+    let m = messages[i]
+    if m.kind == JObject and m.jget("role").getStr() == "user":
+      let content = m.jget("content")
+      if content.kind == JString:
+        return content.getStr()
+  ""
+
 proc runLoop*(client: LlmClient, model, system: string,
               messages: var seq[JsonNode], tools: ToolRegistry,
               maxIter = 10, maxTok = 2048, observer: Observer = nil,
               stream = false, trim: Trim = nil,
-              taskTags: seq[string] = @[]): LoopResult =
+              taskTags: seq[string] = @[],
+              partialSyncGuard = false): LoopResult =
   ## Run one agent turn. `messages` is mutated in place — after the call it
   ## holds the full working memory of the turn. Port of `run_loop`.
   ## `trim`, when given, may shorten tool results the model has already
@@ -244,10 +279,20 @@ proc runLoop*(client: LlmClient, model, system: string,
   ## signal is allow-by-default (§4.4) and sends the full set —
   ## the registry itself is untouched, so `execute` still runs
   ## a tool the filter held back.
+  ##
+  ## `partialSyncGuard` is the opt-in top-level chat guard: when the user
+  ## asked for Google sync, create_event returned its local-only marker this
+  ## turn, and capability_request has not been called yet, ONE runtime-note
+  ## message asks the model to draft that capability request before it
+  ## answers. Off by default, so sub-loops and graph nodes stay unchanged.
   let notify: Observer = if observer.isNil:
     proc(kind: string, ev: JsonNode) = discard
   else:
     observer
+  let googleSyncIntent = isGoogleSyncIntent(lastUserText(messages))
+  var partialSyncNoteSent = false
+  var capabilityRequestCalled = false
+  var createEventLocalOnly = false
   let canStream = stream and not client.stream.isNil
   # The turn's view of the registry, computed once: the same
   # filtered set goes out on every call this turn, including
@@ -317,11 +362,16 @@ proc runLoop*(client: LlmClient, model, system: string,
       # `notify` passthrough for `wantsNotify` tools is deferred with those
       # tools (none registered yet); the registry contract carries the flag.
       let started = epochTime()
-      let output = tools.execute(call.jget("name").getStr(),
+      let toolName = call.jget("name").getStr()
+      let output = tools.execute(toolName,
                                  call.jget("input"))
+      if toolName == "capability_request":
+        capabilityRequestCalled = true
+      if toolName == "create_event" and createEventLocalOnlyMarker in output:
+        createEventLocalOnly = true
       # Spec 012: how long the call took, for the trace — stamped on the
       # event the turn keeps AND the one observers see (same node, both).
-      let event = %*{"tool": call.jget("name").getStr(),
+      let event = %*{"tool": toolName,
         "args": call.jget("input"), "output": output,
         "call_id": call.jget("id").getStr(),
         "duration_ms": max(0,
@@ -331,6 +381,10 @@ proc runLoop*(client: LlmClient, model, system: string,
       toolResults.add(%*{"type": "tool_result",
         "tool_use_id": call.jget("id").getStr(), "content": output})
     messages.add(%*{"role": "user", "content": toolResults})
+    if partialSyncGuard and not partialSyncNoteSent and googleSyncIntent and
+        createEventLocalOnly and not capabilityRequestCalled:
+      messages.add(%*{"role": "user", "content": partialSyncRuntimeNote})
+      partialSyncNoteSent = true
   # ---- guardrail 2: ran out of iterations. Everything gathered so
   # far is in `messages`, so ask once more with tools off for an
   # answer from it, rather than throwing it away. If that call

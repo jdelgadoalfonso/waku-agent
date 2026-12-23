@@ -1,9 +1,15 @@
 ## Phase 3d tests: the loop against scripted clients. Pure and offline.
 
 import std/json
+import std/os
 import std/strutils
 import std/unittest
 
+import db_connector/db_sqlite
+
+import ../src/calendar
+import ../src/db
+import ../src/google_auth
 import ../src/loop
 import ../src/sse
 import ../src/tools
@@ -522,3 +528,177 @@ suite "spec 012 tool stamps":
                       echoRegistry())
     assert res.toolCalls[0]["call_id"].getStr() == "t9"
     assert res.toolCalls[0]["duration_ms"].getInt() >= 0
+
+const localOnlyEventResult =
+  "Event created: 'X' 2026-07-14T09:00 → 2026-07-14T10:00. " &
+  "Saved to the local calendar only (/tmp/calendar.ics). " &
+  "Not synced to Google Calendar or any other calendar app; " &
+  "import the ICS manually: open /tmp/calendar.ics."
+
+proc guardRegistry(createResult = localOnlyEventResult): ToolRegistry =
+  result.register(Tool(name: "create_event", description: "e",
+    inputSchema: %*{"type": "object"},
+    fn: proc(args: JsonNode): string = createResult))
+  result.register(Tool(name: "capability_request", description: "c",
+    inputSchema: %*{"type": "object"},
+    fn: proc(args: JsonNode): string =
+      "Draft saved. Nothing was published."))
+
+proc runtimeNoteCount(messages: seq[JsonNode]): int =
+  for m in messages:
+    if m.kind == JObject and m.hasKey("role") and
+        m["role"].kind == JString and m["role"].getStr() == "user":
+      let c = m["content"]
+      if c.kind == JString and
+          "not from the user" in c.getStr().toLowerAscii():
+        inc result
+
+suite "partial-sync capability draft guard":
+  test "fires on Google sync intent plus a local-only create_event result":
+    let script = Script(items: @[
+      toolResp("t1", "create_event", %*{"title": "Demo"}),
+      textResp("Saved locally; drafted.")])
+    var messages = @[%*{"role": "user",
+      "content": "Create an event for Friday and sync it to Google Calendar"}]
+    let res = runLoop(scriptedClient(script), "m", "sys", messages,
+                      guardRegistry(), 10, 2048,
+                      partialSyncGuard = true)
+    assert res.reply == "Saved locally; drafted."
+    assert res.iterations == 2
+    assert script.reqs.len == 2
+    assert runtimeNoteCount(messages) == 1
+    let note = messages[3]["content"].getStr()
+    assert "not from the user" in note.toLowerAscii()
+    assert "capability_request" in note
+    assert "draft" in note
+    assert script.reqs[1]["messages"][3]["content"].getStr() == note
+
+  test "names sync_to_google_calendar or Spanish sincron as sync intent":
+    for prompt in ["run sync_to_google_calendar for this event",
+                   "crea el evento y sincronizalo con Google Calendar"]:
+      let script = Script(items: @[
+        toolResp("t1", "create_event", %*{"title": "Demo"}),
+        textResp("Done")])
+      var messages = @[%*{"role": "user", "content": prompt}]
+      discard runLoop(scriptedClient(script), "m", "sys", messages,
+                      guardRegistry(), 10, 2048,
+                      partialSyncGuard = true)
+      assert runtimeNoteCount(messages) == 1, prompt
+
+  test "does not fire for a plain local event request":
+    let script = Script(items: @[
+      toolResp("t1", "create_event", %*{"title": "Dentist"}),
+      textResp("Saved locally.")])
+    var messages = @[%*{"role": "user",
+      "content": "Schedule a dentist appointment on Friday at 9am"}]
+    discard runLoop(scriptedClient(script), "m", "sys", messages,
+                    guardRegistry(), 10, 2048,
+                    partialSyncGuard = true)
+    assert runtimeNoteCount(messages) == 0
+
+  test "is off by default and does not fire without opt-in":
+    let script = Script(items: @[
+      toolResp("t1", "create_event", %*{"title": "Demo"}),
+      textResp("Saved locally.")])
+    var messages = @[%*{"role": "user",
+      "content": "Create an event and sync it to Google Calendar"}]
+    discard runLoop(scriptedClient(script), "m", "sys", messages,
+                    guardRegistry(), 10, 2048)
+    assert runtimeNoteCount(messages) == 0
+
+  test "does not fire when capability_request was already called this turn":
+    let script = Script(items: @[
+      toolResp("t0", "capability_request", %*{"action": "draft"}),
+      toolResp("t1", "create_event", %*{"title": "Demo"}),
+      textResp("Done")])
+    var messages = @[%*{"role": "user",
+      "content": "Create an event and sync it to Google Calendar"}]
+    let res = runLoop(scriptedClient(script), "m", "sys", messages,
+                      guardRegistry(), 10, 2048,
+                      partialSyncGuard = true)
+    assert res.toolCalls.len == 2
+    assert runtimeNoteCount(messages) == 0
+
+  test "fires at most once even if create_event repeats":
+    let script = Script(items: @[
+      toolResp("t1", "create_event", %*{"title": "Demo"}),
+      toolResp("t2", "create_event", %*{"title": "Demo again"}),
+      textResp("Done")])
+    var messages = @[%*{"role": "user",
+      "content": "Create an event and sync it to Google Calendar"}]
+    discard runLoop(scriptedClient(script), "m", "sys", messages,
+                    guardRegistry(), 10, 2048,
+                    partialSyncGuard = true)
+    assert runtimeNoteCount(messages) == 1
+    assert script.reqs.len == 3
+
+  test "does not fire when the create_event result lacks the marker":
+    let script = Script(items: @[
+      toolResp("t1", "create_event", %*{"title": "Demo"}),
+      textResp("Already exists.")])
+    var messages = @[%*{"role": "user",
+      "content": "Create an event and sync it to Google Calendar"}]
+    discard runLoop(scriptedClient(script), "m", "sys", messages,
+                    guardRegistry("Event 'Demo' already exists (not duplicated)."),
+                    10, 2048, partialSyncGuard = true)
+    assert runtimeNoteCount(messages) == 0
+
+  test "does not fire for a sync-enabled success result that lacks the marker":
+    let home = getTempDir() / "waku-loop-sync-ok"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    let db = connectDb(home)
+    writeFile(home / "google-token.json", $ %*{"token": "access-1",
+      "refresh_token": "refresh-1",
+      "token_uri": "https://oauth2.googleapis.com/token",
+      "client_id": "cid", "client_secret": "secret",
+      "expiry": 1793183892'i64 + 3600})
+    let fetch: GoogleHttpFn = proc(url, meth, body, bearer: string): tuple[
+        status: int, text: string] {.closure.} =
+      (200, """{"id": "ev-1"}""")
+    let created = db.createEvent(home, "Demo", "2026-07-14T09:00", "",
+      "", "", enabled = true, calendarId = "primary", fetch = fetch,
+      clock = proc(): int64 = 1793183892'i64)
+    assert "Also added to Google Calendar" in created
+    assert "Saved to the local calendar only" notin created
+    let script = Script(items: @[
+      toolResp("t1", "create_event", %*{"title": "Demo"}),
+      textResp("Synced.")])
+    var messages = @[%*{"role": "user",
+      "content": "Create an event and sync it to Google Calendar"}]
+    discard runLoop(scriptedClient(script), "m", "sys", messages,
+                    guardRegistry(created), 10, 2048, partialSyncGuard = true)
+    assert runtimeNoteCount(messages) == 0
+    db.close()
+    removeDir(home)
+
+  test "does not fire for a sync-enabled FAILED result that lacks the marker":
+    let home = getTempDir() / "waku-loop-sync-fail"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    let db = connectDb(home)
+    writeFile(home / "google-token.json", $ %*{"token": "access-1",
+      "refresh_token": "refresh-1",
+      "token_uri": "https://oauth2.googleapis.com/token",
+      "client_id": "cid", "client_secret": "secret",
+      "expiry": 1793183892'i64 + 3600})
+    let fetch: GoogleHttpFn = proc(url, meth, body, bearer: string): tuple[
+        status: int, text: string] {.closure.} =
+      (403, """{"error": {"message": "Insufficient Permission"}}""")
+    let created = db.createEvent(home, "Demo", "2026-07-14T09:00", "",
+      "", "", enabled = true, calendarId = "primary", fetch = fetch,
+      clock = proc(): int64 = 1793183892'i64)
+    assert "Google Calendar sync FAILED" in created
+    assert "Saved to the local calendar only" notin created
+    let script = Script(items: @[
+      toolResp("t1", "create_event", %*{"title": "Demo"}),
+      textResp("Failed.")])
+    var messages = @[%*{"role": "user",
+      "content": "Create an event and sync it to Google Calendar"}]
+    discard runLoop(scriptedClient(script), "m", "sys", messages,
+                    guardRegistry(created), 10, 2048, partialSyncGuard = true)
+    assert runtimeNoteCount(messages) == 0
+    db.close()
+    removeDir(home)

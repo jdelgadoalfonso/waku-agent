@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Waku — Guided capability request review</title>
+<style>
+:root{color-scheme:light;--surface-bg:#E1E1D9;--text-ink:#161614;--surface-paper:color-mix(in srgb,var(--text-ink) 4%,var(--surface-bg));--surface-raised:color-mix(in srgb,var(--text-ink) 8%,var(--surface-bg));--surface-sunk:color-mix(in srgb,var(--text-ink) 12%,var(--surface-bg));--text-muted:color-mix(in srgb,var(--text-ink) 82%,var(--surface-bg));--text-faint:color-mix(in srgb,var(--text-ink) 62%,var(--surface-bg));--rule:color-mix(in srgb,var(--text-ink) 19%,var(--surface-bg));--rule-hard:color-mix(in srgb,var(--text-ink) 42%,var(--surface-bg));--accent:#E1AE05;--accent-fg:#735903;--accent-ink:#161614;--ok:#2B7754;--warn:#8C5617;--bad:#AA2E11;--scrim:rgb(0 0 0/.40);--face-sans:"Instrument Sans","Helvetica Neue",Arial,sans-serif;--face-mono:"JetBrains Mono",ui-monospace,Menlo,monospace;--face-display:"Playfair Display SC",Georgia,serif;--text-xs:12px;--text-sm:13px;--text-base:15px;--text-lg:20px;--text-xl:27px;--text-2xl:36px;--leading-tight:1.12;--leading-snug:1.3;--leading-normal:1.55;--tracking-label:.16em;--space-2:8px;--space-3:12px;--space-4:16px;--space-6:24px;--space-8:32px;--radius:2px;--shape-pill:999px;--motion-fast:.18s;--motion-ease:ease}
+*{box-sizing:border-box}body{margin:0;background:var(--surface-bg);color:var(--text-ink);font:var(--text-base)/var(--leading-normal) var(--face-sans)}button,input{font:inherit}button{min-height:44px;border:1px solid var(--rule-hard);border-radius:var(--radius);padding:var(--space-2) var(--space-4);background:var(--surface-paper);color:var(--text-ink);cursor:pointer;transition:background var(--motion-fast) var(--motion-ease)}button:hover{background:var(--surface-raised)}button:active{background:var(--surface-sunk)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}button:disabled{cursor:not-allowed;background:var(--surface-raised);color:var(--text-faint);border-color:var(--rule)}.preview{padding:var(--space-2) var(--space-4);background:var(--accent);color:var(--accent-ink);font:var(--text-xs) var(--face-mono);letter-spacing:var(--tracking-label);text-align:center}.shell{display:grid;grid-template-columns:220px 1fr;min-height:100vh}.sidebar{border-right:1px solid var(--rule);padding:var(--space-6) var(--space-4);background:var(--surface-paper)}.brand{font:var(--text-xl) var(--face-display);margin:0 0 var(--space-8)}.nav-label,.label{font:var(--text-xs) var(--face-mono);letter-spacing:var(--tracking-label);text-transform:uppercase;color:var(--text-faint)}.nav-label{margin:var(--space-6) 0 var(--space-2)}.nav{display:grid;gap:var(--space-2)}.nav span{padding:var(--space-2) var(--space-3);border-radius:var(--radius)}.nav .active{background:var(--surface-sunk);border-left:3px solid var(--accent);font-weight:600}.main{padding:var(--space-8);max-width:1500px;width:100%}.page-head{display:flex;justify-content:space-between;gap:var(--space-6);align-items:start;margin-bottom:var(--space-6)}h1,h2,h3,p{margin-top:0}h1{font:var(--text-2xl)/var(--leading-tight) var(--face-display);margin-bottom:var(--space-2)}h2{font-size:var(--text-xl);line-height:var(--leading-tight);margin-bottom:var(--space-2)}h3{font-size:var(--text-lg);line-height:var(--leading-snug)}.muted{color:var(--text-muted)}.mono{font-family:var(--face-mono);font-size:var(--text-sm);overflow-wrap:anywhere}.workspace{display:grid;grid-template-columns:250px minmax(380px,1fr) 280px;gap:var(--space-6);align-items:start}.panel{background:var(--surface-paper);border:1px solid var(--rule);border-radius:var(--radius);padding:var(--space-4)}.request-list{display:grid;gap:var(--space-2);margin-top:var(--space-4)}.request{border:1px solid var(--rule);background:transparent;text-align:left;padding:var(--space-3);height:auto}.request.selected{border-left:3px solid var(--accent);background:var(--surface-raised)}.request strong,.request span{display:block}.request span{margin-top:var(--space-2);font-size:var(--text-sm);color:var(--text-muted)}.badge{display:inline-flex;align-items:center;width:max-content;border:1px solid var(--rule-hard);border-radius:var(--shape-pill);padding:2px var(--space-2);font:var(--text-xs) var(--face-mono);text-transform:uppercase;letter-spacing:.04em}.badge.ok{color:var(--ok);border-color:var(--ok)}.badge.warn{color:var(--warn);border-color:var(--warn)}.badge.bad{color:var(--bad);border-color:var(--bad)}.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--space-2);margin:var(--space-4) 0 var(--space-6)}.step{border-top:3px solid var(--rule);padding-top:var(--space-2);font-size:var(--text-sm);color:var(--text-muted)}.step.done{border-color:var(--ok)}.step.current{border-color:var(--accent);color:var(--text-ink);font-weight:600}.issue{border:1px solid var(--rule);padding:var(--space-4);margin-top:var(--space-4);background:var(--surface-bg)}.issue h3{font-size:var(--text-base);margin:var(--space-4) 0 var(--space-2)}.issue h3:first-child{margin-top:0}.issue p,.issue li{font-size:var(--text-sm)}.issue ul{padding-left:var(--space-6);margin-bottom:0}.evidence{margin-top:var(--space-4);border-left:3px solid var(--accent);padding:var(--space-2) var(--space-3);background:var(--surface-raised)}.review{display:grid;gap:var(--space-4)}.review-row{border-bottom:1px solid var(--rule);padding-bottom:var(--space-3)}.review-row:last-child{border-bottom:0;padding-bottom:0}.review-row strong{display:block;margin-bottom:var(--space-2)}.actions{display:grid;gap:var(--space-2)}.note{font-size:var(--text-sm);color:var(--text-muted);margin:0}.toast{position:fixed;right:var(--space-6);bottom:var(--space-6);max-width:420px;padding:var(--space-4);background:var(--text-ink);color:var(--surface-bg);border-radius:var(--radius);z-index:60}.toast[hidden]{display:none}dialog{width:min(680px,calc(100% - var(--space-8)));max-height:85vh;border:1px solid var(--rule-hard);border-radius:var(--radius);padding:var(--space-6);background:var(--surface-paper);color:var(--text-ink)}dialog::backdrop{background:var(--scrim)}.confirm-body{white-space:pre-wrap;border:1px solid var(--rule);background:var(--surface-bg);padding:var(--space-4);max-height:260px;overflow:auto;font:var(--text-sm)/var(--leading-normal) var(--face-mono)}.check{display:flex;gap:var(--space-3);align-items:start;margin:var(--space-4) 0}.check input{width:20px;height:20px;accent-color:var(--accent)}.dialog-actions{display:flex;justify-content:flex-end;gap:var(--space-2);flex-wrap:wrap}
+@media(max-width:1150px){.workspace{grid-template-columns:220px 1fr}.review{grid-column:2}.shell{grid-template-columns:190px 1fr}.main{padding:var(--space-6)}}
+@media(max-width:800px){.shell{display:block}.sidebar{border-right:0;border-bottom:1px solid var(--rule);padding:var(--space-4)}.brand{margin-bottom:var(--space-4)}.nav-label{display:none}.nav{display:flex;flex-wrap:wrap;gap:var(--space-2)}.nav span{white-space:normal}.nav .secondary{display:none}.main{padding:var(--space-4)}.page-head{display:block}.workspace{display:block}.workspace>.panel{margin-bottom:var(--space-4)}.steps{grid-template-columns:1fr 1fr}.review{display:grid}.toast{right:var(--space-4);left:var(--space-4);bottom:var(--space-4)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="preview">DESIGN PREVIEW — CAPABILITY REQUESTS ARE NOT IMPLEMENTED</div>
+<div class="shell">
+<aside class="sidebar" aria-label="Waku navigation">
+  <p class="brand">Waku</p>
+  <p class="nav-label">Workspace</p>
+  <nav class="nav" aria-label="Workspace"><span>Chat</span><span>Memory</span><span>Skills</span><span class="active" aria-current="page">Capability requests</span></nav>
+  <p class="nav-label">System</p>
+  <nav class="nav secondary" aria-label="System"><span>Traces</span><span>Connections</span><span>Settings</span></nav>
+</aside>
+<main class="main">
+<header class="page-head"><div><p class="label">Self-improvement backlog</p><h1>Capability requests</h1><p class="muted">Review what Waku could not do, inspect duplicate evidence, and decide what becomes public.</p></div><span class="badge ok">Local drafts protected</span></header>
+<div class="workspace">
+<section class="panel" aria-labelledby="requests-title">
+  <h2 id="requests-title" class="label">Requests</h2>
+  <div class="request-list">
+    <button class="request selected" aria-pressed="true"><strong>Play a named Spotify playlist</strong><span class="mono">cr_01JSPOTIFY</span><span class="badge warn">Related issue</span></button>
+    <button class="request" data-demo="The CalDAV draft is unchecked. Its publication would require an explicit unchecked override."><strong>Read CalDAV calendars</strong><span class="mono">cr_01JCALDAV</span><span class="badge">Unchecked draft</span></button>
+    <button class="request" data-demo="The Hue request has a duplicate verdict. Waku has not rejected or published it automatically."><strong>Control Philips Hue lights</strong><span class="mono">cr_01JHUE</span><span class="badge bad">Duplicate found</span></button>
+  </div>
+</section>
+<section class="panel" aria-labelledby="detail-title">
+  <p class="label">Human review</p><h2 id="detail-title">Play a named Spotify playlist</h2><p class="mono muted">Target: ShenSeanChen/waku-agent</p>
+  <div class="steps" aria-label="Request progress"><div class="step done">1. Draft saved</div><div class="step done">2. Duplicates checked</div><div class="step current">3. Human review</div><div class="step">4. Publication</div></div>
+  <div class="evidence"><strong>Related, not duplicate: #477 “Read Spotify playlists”</strong><p class="note">The existing issue requests read access. This request asks Waku to start playback of a playlist named by the user.</p></div>
+  <article class="issue" aria-label="Exact public issue preview">
+    <h3>What you're trying to do</h3><p>Ask Waku to play my Spotify focus playlist. The available tools cannot control Spotify playback.</p>
+    <h3>Expected outcome</h3><p>Waku starts the named playlist in the person's selected Spotify client and reports which playlist started.</p>
+    <h3>Acceptance criteria</h3><ul><li>Waku resolves “focus playlist” to the intended playlist.</li><li>Waku never starts playback without the person's request.</li><li>Waku reports an unavailable Spotify connection honestly.</li></ul>
+    <h3>Where it belongs on the footprint ladder</h3><p>Suggested: an opt-in Spotify integration. A maintainer makes the final decision.</p>
+    <h3>Who else needs this?</h3><p>Not provided.</p><h3>Would you want to build it?</h3><p>Not provided.</p>
+  </article>
+</section>
+<aside class="panel review" aria-labelledby="publish-title">
+  <div><p class="label">External effect</p><h2 id="publish-title">Before publication</h2><p class="note">The chat model cannot publish this issue. Only this local human action or the interactive CLI can call the publisher.</p></div>
+  <div class="review-row"><strong>Destination</strong><span class="mono">ShenSeanChen/waku-agent</span></div>
+  <div class="review-row"><strong>Duplicate evidence</strong><span>Checked 22 Dec 2026</span><p class="note">One related open issue. No exact duplicate.</p></div>
+  <div class="review-row"><strong>Issue metadata</strong><span>No labels, assignees, mentions, or comments.</span></div>
+  <div class="actions"><button class="primary" id="open-dialog">Review and publish</button><button data-demo="Design preview: the draft was not rejected and no file changed.">Reject draft</button></div>
+  <p class="note">CLI equivalent:<br><span class="mono">waku capability-request publish cr_01JSPOTIFY</span></p>
+</aside>
+</div>
+</main>
+</div>
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <h2 id="confirm-title">Publish this public issue?</h2><p class="muted">This action would send the following bytes to <strong>ShenSeanChen/waku-agent</strong>. In this design preview, no request leaves your machine.</p>
+  <div class="confirm-body">Title: Play a named Spotify playlist
+
+Goal: Ask Waku to play my Spotify focus playlist. The available tools cannot control Spotify playback.
+
+Evidence: Related issue #477 requests read access, not playback.
+
+&lt;!-- waku-capability-request: cr_01JSPOTIFY --&gt;</div>
+  <label class="check"><input type="checkbox" id="reviewed"><span>I reviewed the target, title, body, and duplicate evidence.</span></label>
+  <div class="dialog-actions"><button id="cancel">Cancel</button><button class="primary" id="publish" disabled>Publish issue</button></div>
+</dialog>
+<div class="toast" id="toast" role="status" hidden></div>
+<script>
+const toast=document.getElementById('toast');let toastTimer;
+function showToast(message){clearTimeout(toastTimer);toast.textContent=message;toast.hidden=false;toastTimer=setTimeout(()=>toast.hidden=true,5000)}
+document.querySelectorAll('[data-demo]').forEach(button=>button.addEventListener('click',()=>showToast(button.dataset.demo)));
+const dialog=document.getElementById('confirm'),open=document.getElementById('open-dialog'),reviewed=document.getElementById('reviewed'),publish=document.getElementById('publish');
+open.addEventListener('click',()=>{reviewed.checked=false;publish.disabled=true;dialog.showModal()});
+document.getElementById('cancel').addEventListener('click',()=>dialog.close());
+reviewed.addEventListener('change',()=>publish.disabled=!reviewed.checked);
+publish.addEventListener('click',()=>{dialog.close();showToast('Design preview: no issue was created and no file changed.')});
+dialog.addEventListener('close',()=>open.focus());
+</script>
+</body>
+</html>

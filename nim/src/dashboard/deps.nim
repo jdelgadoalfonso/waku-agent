@@ -150,10 +150,15 @@ type
       ## installed plugin through it (tests inject a scripted client);
       ## when nil, rehearsal resolves the box's real client, and with
       ## none available it is skipped fail-open.
+    capabilityClient*: LlmClient
+      ## Phase 2 capability check seam: when set, session action
+      ## `capability_check` uses it; when nil, the box's own client is
+      ## resolved, and with none available the action answers honestly
+      ## without running gh or writing the draft.
     ghRun*: GhRunner
-      ## S21 rehearsal `gh` seam: when set, approve rehearsals run
-      ## github_read through it (tests inject a recording); nil
-      ## resolves the live runner at rehearsal time.
+      ## `gh` seam shared by capability_check/publish/reconcile and S21
+      ## rehearsal: when set, those actions run through it (tests inject
+      ## a recording); nil resolves the live runner at use time.
     gitlabGet*: GitlabGetFn
       ## S22 rehearsal GitLab seam, same pattern: nil resolves
       ## the live GET at rehearsal time.

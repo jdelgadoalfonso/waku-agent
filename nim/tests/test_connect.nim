@@ -120,6 +120,8 @@ suite "connect google":
     let msg = googleConnect(home, googleSeams(doc))
     assert "connected (via credentials.json override)" in msg
     assert "google-token.json" in msg
+    assert "read-only" notin msg
+    assert "write" in msg.toLowerAscii()
     let cached = parseJson(readFile(home / "google-token.json"))
     assert cached["token"].getStr() == "ya"
     assert cached["refresh_token"].getStr() == "rt"
@@ -251,6 +253,19 @@ suite "connect google":
     assert encodeUrl(googleScope) in url
     for scope in gmailScopes:
       assert encodeUrl(scope) in url
+
+  test "one consent asks for the calendar write scope alongside the read scopes":
+    let scopes = googleConsentScopes()
+    assert googleWriteScope ==
+      "https://www.googleapis.com/auth/calendar.events"
+    assert googleWriteScope in scopes
+    assert googleScope in scopes
+    assert googleCalendarListScope in scopes
+    for scope in gmailScopes:
+      assert scope in scopes
+    let url = googleAuthUrl(%*{"client_id": "cid", "client_secret": "cs"},
+      "http://localhost:1")
+    assert encodeUrl(googleWriteScope) in url
 
 suite "connect google: OAUTH state, PKCE and endpoint pins (AWRITES/OAUTH)":
   test "a callback with no state is rejected before any token exchange":

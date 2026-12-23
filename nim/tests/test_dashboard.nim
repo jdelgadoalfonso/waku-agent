@@ -95,6 +95,41 @@ proc testDeps(home, staticDir: string): DashboardDeps =
     probes: initTable[string, ProbeFn](), providerProbe: nil,
     rebuild: nil, gatewayReload: nil, gatewayStatus: nil)
 
+proc seedDashCapabilityRequest(home, requestId, state: string,
+    target = "o/r", title = "Add RSS", verdict = "",
+    publicationUrl = ""): string =
+  let dir = home / "capability-requests"
+  createDir(dir)
+  result = dir / (requestId & ".json")
+  var doc = newJObject()
+  doc["schema_version"] = %1
+  doc["request_id"] = %requestId
+  doc["fingerprint"] = %("fp-" & requestId)
+  doc["state"] = %state
+  doc["title"] = %title
+  doc["goal"] = %"Read RSS feeds"
+  doc["missing_capability"] = %"RSS reader"
+  doc["expected_outcome"] = %"Waku lists feed entries"
+  doc["attempted_tools"] = newJArray()
+  doc["acceptance_criteria"] = newJArray()
+  doc["footprint_rung"] = %""
+  doc["target_repo"] = %target
+  doc["issue_body"] = %"Body.\n"
+  doc["created_at"] = %"2000-01-01T00:00:00Z"
+  doc["updated_at"] = %"2000-01-01T00:00:00Z"
+  if verdict.len > 0:
+    doc["dedupe"] = %*{"verdict": verdict, "candidates": [],
+      "content_hash": "hash", "checked_at": "2000-01-01T00:00:00Z",
+      "target_repo": target}
+  else:
+    doc["dedupe"] = newJNull()
+  if publicationUrl.len > 0:
+    doc["publication"] = %*{"url": publicationUrl, "number": 1,
+      "source": "dashboard", "published_at": "2000-01-01T00:00:00Z"}
+  else:
+    doc["publication"] = newJNull()
+  writeFile(result, pretty(doc, 2) & "\n")
+
 suite "phase 8a static content types":
   test "known suffixes match Python STATIC_TYPES":
     assert contentTypeFor("app.js") == "text/javascript"
@@ -1882,6 +1917,556 @@ suite "phase 8b POST /api/session":
     let (_, _, body) = handlePost(d, "/api/session",
       """{"action": "levitate"}""")
     assert "unknown action" in parseJson(body)["error"].getStr()
+    removeDir(root)
+
+suite "Phase 2 capability_check dashboard action":
+  test "capability_check runs with stubbed gh and client seams":
+    let root = freshDir("waku-dash-capcheck-ok")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "draft")
+    var d = testDeps(root, root / "static")
+    var ghCalls: seq[seq[string]] = @[]
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      ghCalls.add(argv)
+      (true, """[{"number": 7, "title": "Read RSS", "state": "closed",
+        "author": {"login": "ana"},
+        "updatedAt": "2026-10-01T00:00:00Z",
+        "url": "https://github.com/o/r/issues/7"}]""")
+    var calls = 0
+    d.capabilityClient = LlmClient(create: proc(req: JsonNode): JsonNode {.closure.} =
+      inc calls
+      if calls == 1:
+        %*{"stop_reason": "tool_use", "usage": {"in": 1, "out": 1},
+           "content": [{"type": "tool_use", "id": "t1",
+             "name": "github_read",
+             "input": {"command": "issue search", "query": "RSS reader",
+                       "state": "all"}}]}
+      else:
+        %*{"stop_reason": "end_turn", "usage": {"in": 1, "out": 1},
+           "content": [{"type": "text", "text":
+             "{\"verdict\":\"duplicate\",\"candidates\":[{\"number\":7,\"url\":\"https://github.com/o/r/issues/7\",\"state\":\"closed\",\"title\":\"Read RSS\",\"reason\":\"same goal\"}]}"}]})
+    let payload = $(%*{"action": "capability_check", "request_id": id})
+    let node = parseJson(handlePost(d, "/api/session", payload)[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node["verdict"].getStr() == "duplicate"
+    assert node["candidates"].len == 1
+    assert node["candidates"][0]["number"].getInt() == 7
+    assert node["state"].getStr() == "checked"
+    assert not node["published"].getBool()
+    assert node["message"].getStr().endsWith("Nothing was published.")
+    assert ghCalls.len == 1
+    assert ghCalls[0] == @["gh", "issue", "list", "--search=RSS reader",
+      "--state", "all", "--repo", "o/r", "--limit", "10",
+      "--json", "number,title,state,author,updatedAt,url"], $ghCalls[0]
+    let stored = parseJson(readFile(path))
+    assert stored["state"].getStr() == "checked"
+    assert stored["dedupe"]["verdict"].getStr() == "duplicate"
+    removeDir(root)
+
+  test "capability_check is honest when deps lack gh or client":
+    let root = freshDir("waku-dash-capcheck-unavail")
+    createDir(root / "static")
+    let id = "cr_0000000000000002"
+    let path = seedDashCapabilityRequest(root, id, "draft")
+    let before = readFile(path)
+    var d = testDeps(root, root / "static")
+    let payload = $(%*{"action": "capability_check", "request_id": id})
+    let node = parseJson(handlePost(d, "/api/session", payload)[2])
+    assert not node["ok"].getBool()
+    assert node["error"].getStr() == "Duplicate check unavailable: " &
+      "GitHub tool is disabled (set WAKU_GH_TOOL=1 to enable it). " &
+      "Nothing was saved."
+    assert readFile(path) == before
+    var d2 = testDeps(root, root / "static")
+    d2.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      raise newException(ValueError, "gh must not run")
+    let node2 = parseJson(handlePost(d2, "/api/session", payload)[2])
+    assert not node2["ok"].getBool()
+    assert node2["error"].getStr() == "Duplicate check unavailable: " &
+      "no model client is configured. Nothing was saved."
+    assert readFile(path) == before
+    removeDir(root)
+
+  test "ensureWaku registry carries the live client into capability_request check":
+    let root = freshDir("waku-dash-ensure-client")
+    createDir(root / "static")
+    let id = "cr_0000000000000003"
+    discard seedDashCapabilityRequest(root, id, "draft", target = "o/r")
+    var settings = defaultSettings()
+    settings.home = root
+    settings.provider = "demo"
+    settings.model = "capability-test-model"
+    settings.smallModel = "capability-test-model"
+    settings.ghTool = true
+    settings.ghRepo = "o/r"
+    var provider = Provider(name: "demo", kind: "openai",
+      keyEnv: "DEMO_API_KEY", baseUrl: "gopher://invalid")
+    provider.model = "capability-test-model"
+    provider.smallModel = "capability-test-model"
+    let box = WakuBox(providers: @[provider], dotenvPath: "",
+      settings: settings, apiKey: "fixture")
+    ensureWaku(box)
+    assert box.buildError == "", box.buildError
+    let text = box.waku.tools.execute("capability_request",
+      %*{"action": "check", "request_id": id})
+    assert "no model client is configured" notin text, text
+    assert "duplicate-analysis agent failed" in text, text
+    assert "only http:// and https://" in text, text
+    removeDir(root)
+
+suite "Phase 3 capability dashboard actions":
+  test "capability_list returns stored fields sorted by request id":
+    let root = freshDir("waku-dash-caplist")
+    createDir(root / "static")
+    let id1 = "cr_0000000000000001"
+    let id2 = "cr_0000000000000002"
+    let id3 = "cr_0000000000000003"
+    let url = "https://github.com/o/r/issues/42"
+    discard seedDashCapabilityRequest(root, id2, "draft", title = "Draft one")
+    discard seedDashCapabilityRequest(root, id1, "checked", title = "Checked one",
+      verdict = "new")
+    discard seedDashCapabilityRequest(root, id3, "published", title = "Published one",
+      publicationUrl = url)
+    var d = testDeps(root, root / "static")
+    let payload = """{"action": "capability_list"}"""
+    let node = parseJson(handlePost(d, "/api/session", payload)[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    let rows = node["requests"]
+    assert rows.len == 3
+    assert rows[0]["request_id"].getStr() == id1
+    assert rows[0]["state"].getStr() == "checked"
+    assert rows[0]["title"].getStr() == "Checked one"
+    assert rows[0]["target_repo"].getStr() == "o/r"
+    assert rows[0]["verdict"].getStr() == "new"
+    assert rows[0]["url"].getStr() == ""
+    assert rows[0]["issue_body"].getStr() == "Body.\n"
+    assert rows[1]["request_id"].getStr() == id2
+    assert rows[1]["state"].getStr() == "draft"
+    assert rows[1]["verdict"].getStr() == ""
+    assert rows[1]["url"].getStr() == ""
+    assert rows[2]["request_id"].getStr() == id3
+    assert rows[2]["state"].getStr() == "published"
+    assert rows[2]["verdict"].getStr() == ""
+    assert rows[2]["url"].getStr() == url
+    removeDir(root)
+
+  test "capability_list reports a scan error honestly":
+    let root = freshDir("waku-dash-caplist-bad")
+    createDir(root / "static")
+    let dir = root / "capability-requests"
+    createDir(dir)
+    let badPath = dir / "cr_0000000000000009.json"
+    writeFile(badPath, "{not json")
+    var d = testDeps(root, root / "static")
+    let node = parseJson(handlePost(d, "/api/session",
+      """{"action": "capability_list"}""")[2])
+    assert not node["ok"].getBool()
+    assert "Could not scan capability requests at " & badPath in node["error"].getStr()
+    assert "invalid JSON" in node["error"].getStr()
+    assert not node.hasKey("requests")
+    removeDir(root)
+
+  test "capability_publish publishes once with source dashboard":
+    let root = freshDir("waku-dash-cappub-ok")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "checked", verdict = "new")
+    var d = testDeps(root, root / "static")
+    var ghCalls: seq[seq[string]] = @[]
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      ghCalls.add(argv)
+      (true, "https://github.com/o/r/issues/42\n")
+    let payload = $(%*{"action": "capability_publish", "request_id": id,
+      "confirm": true, "expected_title": "Add RSS",
+      "expected_body": "Body.\n", "expected_target": "o/r"})
+    let node = parseJson(handlePost(d, "/api/session", payload)[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node["request_id"].getStr() == id
+    assert node["url"].getStr() == "https://github.com/o/r/issues/42"
+    assert node["state"].getStr() == "published"
+    assert node["published"].getBool()
+    assert not node["already_published"].getBool()
+    assert node["message"].getStr().startsWith("Published capability request")
+    assert ghCalls.len == 1
+    assert ghCalls[0].len == 9
+    assert ghCalls[0][0 .. 6] == @["gh", "issue", "create", "--repo", "o/r",
+      "--title", "Add RSS"]
+    assert ghCalls[0][7] == "--body-file"
+    assert ghCalls[0][8].endsWith(".md")
+    let stored = parseJson(readFile(path))
+    assert stored["state"].getStr() == "published"
+    assert stored["publication"]["source"].getStr() == "dashboard"
+    assert stored["publication"]["url"].getStr() ==
+      "https://github.com/o/r/issues/42"
+    assert stored["publication"]["number"].getInt() == 42
+    removeDir(root)
+
+  test "capability_publish requires confirm true and changes nothing otherwise":
+    let root = freshDir("waku-dash-cappub-noconfirm")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "checked", verdict = "new")
+    let before = readFile(path)
+    var d = testDeps(root, root / "static")
+    var ghCalls = 0
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      inc ghCalls
+      (true, "https://github.com/o/r/issues/42")
+    for payloadBody in [
+      %*{"action": "capability_publish", "request_id": id},
+      %*{"action": "capability_publish", "request_id": id, "confirm": false},
+      %*{"action": "capability_publish", "request_id": id, "confirm": "true"}
+    ]:
+      let node = parseJson(handlePost(d, "/api/session", $payloadBody)[2])
+      assert not node["ok"].getBool()
+      assert node["error"].getStr() ==
+        "Publication requires explicit confirmation from the review dialog. Nothing was sent."
+      assert node["request_id"].getStr() == id
+    assert ghCalls == 0
+    assert readFile(path) == before
+    # A repo override without confirmation must not rewrite the stored target.
+    let node = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_publish", "request_id": id,
+          "repo": "new/repo"}))[2])
+    assert not node["ok"].getBool()
+    assert ghCalls == 0
+    assert readFile(path) == before
+    removeDir(root)
+
+  test "capability_publish refuses missing overrides without calling gh":
+    let root = freshDir("waku-dash-cappub-overrides")
+    createDir(root / "static")
+    let draftId = "cr_0000000000000001"
+    let draftPath = seedDashCapabilityRequest(root, draftId, "draft")
+    let draftBefore = readFile(draftPath)
+    let dupId = "cr_0000000000000002"
+    let dupPath = seedDashCapabilityRequest(root, dupId, "checked",
+      verdict = "duplicate")
+    let dupBefore = readFile(dupPath)
+    var d = testDeps(root, root / "static")
+    var ghCalls = 0
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      inc ghCalls
+      (true, "https://github.com/o/r/issues/42")
+    let draftNode = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_publish", "request_id": draftId,
+          "confirm": true, "expected_title": "Add RSS",
+          "expected_body": "Body.\n", "expected_target": "o/r"}))[2])
+    assert not draftNode["ok"].getBool()
+    assert draftNode["error"].getStr() == "Capability request '" & draftId &
+      "' has no completed check or an unknown verdict; pass --allow-unchecked to publish it anyway. Nothing was sent."
+    let dupNode = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_publish", "request_id": dupId,
+          "confirm": true, "expected_title": "Add RSS",
+          "expected_body": "Body.\n", "expected_target": "o/r"}))[2])
+    assert not dupNode["ok"].getBool()
+    assert dupNode["error"].getStr() == "Capability request '" & dupId &
+      "' has verdict duplicate; pass --allow-duplicate to publish it anyway. Nothing was sent."
+    assert ghCalls == 0
+    assert readFile(draftPath) == draftBefore
+    assert readFile(dupPath) == dupBefore
+    removeDir(root)
+
+  test "capability_publish honors explicit overrides and a repo override":
+    let root = freshDir("waku-dash-cappub-flags")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "checked",
+      verdict = "duplicate")
+    var d = testDeps(root, root / "static")
+    var ghCalls: seq[seq[string]] = @[]
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      ghCalls.add(argv)
+      (true, "https://github.com/new/repo/issues/9")
+    let payload = $(%*{"action": "capability_publish", "request_id": id,
+      "confirm": true, "repo": "new/repo", "allow_unchecked": true,
+      "expected_title": "Add RSS", "expected_body": "Body.\n",
+      "expected_target": "new/repo"})
+    let node = parseJson(handlePost(d, "/api/session", payload)[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node["url"].getStr() == "https://github.com/new/repo/issues/9"
+    assert ghCalls.len == 1
+    assert ghCalls[0][4] == "new/repo"
+    let stored = parseJson(readFile(path))
+    assert stored["target_repo"].getStr() == "new/repo"
+    assert stored["state"].getStr() == "published"
+    assert stored["publication"]["target_repo"].getStr() == "new/repo"
+    assert stored["publication"]["source"].getStr() == "dashboard"
+    removeDir(root)
+
+  test "capability_publish keeps a published request idempotent with zero calls":
+    let root = freshDir("waku-dash-cappub-published")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let url = "https://github.com/o/r/issues/42"
+    let path = seedDashCapabilityRequest(root, id, "published", publicationUrl = url)
+    let before = readFile(path)
+    var d = testDeps(root, root / "static")
+    var ghCalls = 0
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      inc ghCalls
+      (true, url)
+    let node = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_publish", "request_id": id,
+          "confirm": true, "expected_title": "Add RSS",
+          "expected_body": "Body.\n", "expected_target": "o/r"}))[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node["url"].getStr() == url
+    assert node["state"].getStr() == "published"
+    assert node["published"].getBool()
+    assert node["already_published"].getBool()
+    assert ghCalls == 0
+    assert readFile(path) == before
+    removeDir(root)
+
+  test "capability_publish refuses a stale preview title or body":
+    let root = freshDir("waku-dash-cappub-stale")
+    createDir(root / "static")
+    var d = testDeps(root, root / "static")
+    var ghCalls = 0
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      inc ghCalls
+      (true, "https://github.com/o/r/issues/42")
+    for i, field in ["title", "issue_body"]:
+      let id = if i == 0: "cr_0000000000000001" else: "cr_0000000000000002"
+      let path = seedDashCapabilityRequest(root, id, "checked", verdict = "new")
+      let seeded = parseJson(readFile(path))
+      let expectedTitle = seeded["title"].getStr()
+      let expectedBody = seeded["issue_body"].getStr()
+      let expectedTarget = seeded["target_repo"].getStr()
+      seeded[field] = %(if field == "title": "Changed title" else: "Changed body.\n")
+      let mutated = pretty(seeded, 2) & "\n"
+      writeFile(path, mutated)
+      let node = parseJson(handlePost(d, "/api/session",
+        $(%*{"action": "capability_publish", "request_id": id, "confirm": true,
+            "expected_title": expectedTitle, "expected_body": expectedBody,
+            "expected_target": expectedTarget}))[2])
+      assert not node["ok"].getBool()
+      assert node["error"].getStr() == "Capability request '" & id &
+        "' changed since it was previewed. Nothing was sent."
+      assert readFile(path) == mutated
+    assert ghCalls == 0
+    removeDir(root)
+
+  test "capability_publish requires string preview fields and an existing request":
+    let root = freshDir("waku-dash-cappub-snapshot")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "checked", verdict = "new")
+    let before = readFile(path)
+    var d = testDeps(root, root / "static")
+    var ghCalls = 0
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      inc ghCalls
+      (true, "https://github.com/o/r/issues/42")
+    let missingMessage = "Publication requires string preview fields expected_title, expected_body and expected_target. Nothing was sent."
+    let base = %*{"action": "capability_publish", "request_id": id,
+      "confirm": true, "expected_title": "Add RSS", "expected_body": "Body.\n",
+      "expected_target": "o/r"}
+    for missing in ["expected_title", "expected_body", "expected_target"]:
+      var payload = copy(base)
+      payload.delete(missing)
+      let node = parseJson(handlePost(d, "/api/session", $payload)[2])
+      assert not node["ok"].getBool()
+      assert node["error"].getStr() == missingMessage
+    var wrongType = copy(base)
+    wrongType["expected_title"] = %1
+    let typed = parseJson(handlePost(d, "/api/session", $wrongType)[2])
+    assert not typed["ok"].getBool()
+    assert typed["error"].getStr() == missingMessage
+    let absentId = "cr_0000000000000009"
+    let absent = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_publish", "request_id": absentId,
+          "confirm": true, "expected_title": "Add RSS",
+          "expected_body": "Body.\n", "expected_target": "o/r"}))[2])
+    assert not absent["ok"].getBool()
+    assert absent["error"].getStr() == "Capability request '" & absentId &
+      "' changed since it was previewed. Nothing was sent."
+    assert ghCalls == 0
+    assert readFile(path) == before
+    removeDir(root)
+
+  test "capability_publish refuses an expected target differing from the repo override":
+    let root = freshDir("waku-dash-cappub-target-stale")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "checked", verdict = "new")
+    let before = readFile(path)
+    var d = testDeps(root, root / "static")
+    var ghCalls = 0
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      inc ghCalls
+      (true, "https://github.com/new/repo/issues/9")
+    let node = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_publish", "request_id": id, "confirm": true,
+          "repo": "new/repo", "expected_title": "Add RSS",
+          "expected_body": "Body.\n", "expected_target": "o/r"}))[2])
+    assert not node["ok"].getBool()
+    assert node["error"].getStr() == "Capability request '" & id &
+      "' changed since it was previewed. Nothing was sent."
+    assert ghCalls == 0
+    assert readFile(path) == before
+    removeDir(root)
+
+  test "capability_publish refuses a disabled GitHub tool without writes":
+    let root = freshDir("waku-dash-cappub-disabled")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "checked", verdict = "new")
+    let before = readFile(path)
+    var d = testDeps(root, root / "static")
+    let node = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_publish", "request_id": id,
+          "confirm": true, "expected_title": "Add RSS",
+          "expected_body": "Body.\n", "expected_target": "o/r"}))[2])
+    assert not node["ok"].getBool()
+    assert node["error"].getStr() == "Publication unavailable: GitHub tool is " &
+      "disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved."
+    assert readFile(path) == before
+    removeDir(root)
+
+  test "capability_reconcile accepts exactly one matching issue":
+    let root = freshDir("waku-dash-capreconcile")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "publish_unknown")
+    var d = testDeps(root, root / "static")
+    var ghCalls: seq[seq[string]] = @[]
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      ghCalls.add(argv)
+      (true, "[{\"number\": 42, \"title\": \"Add RSS\", \"state\": \"OPEN\", " &
+        "\"url\": \"https://github.com/o/r/issues/42\"}]")
+    let node = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_reconcile", "request_id": id}))[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node["url"].getStr() == "https://github.com/o/r/issues/42"
+    assert node["state"].getStr() == "published"
+    assert node["published"].getBool()
+    assert ghCalls.len == 1
+    assert ghCalls[0] == @["gh", "issue", "list", "--search=" & id,
+      "--state", "all", "--repo", "o/r", "--limit", "50", "--json",
+      "number,title,state,author,updatedAt,url"]
+    let stored = parseJson(readFile(path))
+    assert stored["state"].getStr() == "published"
+    assert stored["publication"]["source"].getStr() == "reconcile"
+    assert stored["publication"]["url"].getStr() ==
+      "https://github.com/o/r/issues/42"
+    removeDir(root)
+
+  test "capability_reconcile refuses ambiguous matches and disabled GitHub":
+    let root = freshDir("waku-dash-capreconcile-bad")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "publish_unknown")
+    let before = readFile(path)
+    var d = testDeps(root, root / "static")
+    var ghCalls = 0
+    d.ghRun = proc(argv: seq[string]): tuple[ok: bool,
+        text: string] {.closure.} =
+      inc ghCalls
+      (true, "[{\"number\": 1, \"url\": \"https://github.com/o/r/issues/1\"}, " &
+             "{\"number\": 2, \"url\": \"https://github.com/o/r/issues/2\"}]")
+    let ambiguous = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_reconcile", "request_id": id}))[2])
+    assert not ambiguous["ok"].getBool()
+    assert "2 matching issues" in ambiguous["error"].getStr()
+    assert ghCalls == 1
+    assert readFile(path) == before
+    var disabledDeps = testDeps(root, root / "static")
+    let disabled = parseJson(handlePost(disabledDeps, "/api/session",
+      $(%*{"action": "capability_reconcile", "request_id": id}))[2])
+    assert not disabled["ok"].getBool()
+    assert disabled["error"].getStr() == "Reconcile unavailable: GitHub tool " &
+      "is disabled (set WAKU_GH_TOOL=1 to enable it). Nothing was saved."
+    assert readFile(path) == before
+    removeDir(root)
+
+  test "capability_resolve records a validated URL or not-created assertion":
+    let root = freshDir("waku-dash-capresolve-url")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "publish_unknown")
+    var d = testDeps(root, root / "static")
+    let node = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_resolve", "request_id": id,
+          "url": "https://github.com/o/r/issues/12"}))[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node["url"].getStr() == "https://github.com/o/r/issues/12"
+    assert node["state"].getStr() == "published"
+    assert node["published"].getBool()
+    assert not node["not_created"].getBool()
+    let stored = parseJson(readFile(path))
+    assert stored["state"].getStr() == "published"
+    assert stored["publication"]["source"].getStr() == "manual"
+    assert stored["publication"]["number"].getInt() == 12
+    removeDir(root)
+
+    let root2 = freshDir("waku-dash-capresolve-notcreated")
+    createDir(root2 / "static")
+    let path2 = seedDashCapabilityRequest(root2, id, "publish_unknown")
+    var d2 = testDeps(root2, root2 / "static")
+    let node2 = parseJson(handlePost(d2, "/api/session",
+      $(%*{"action": "capability_resolve", "request_id": id,
+          "not_created": true}))[2])
+    assert node2["ok"].getBool(), node2["error"].getStr()
+    assert node2["state"].getStr() == "draft"
+    assert node2["not_created"].getBool()
+    assert not node2["published"].getBool()
+    let stored2 = parseJson(readFile(path2))
+    assert stored2["state"].getStr() == "draft"
+    assert stored2["publication"]["not_created"].getBool()
+    assert stored2["publication"]["source"].getStr() == "manual"
+    removeDir(root2)
+
+    let root3 = freshDir("waku-dash-capresolve-badurl")
+    createDir(root3 / "static")
+    let path3 = seedDashCapabilityRequest(root3, id, "publish_unknown")
+    let before = readFile(path3)
+    var d3 = testDeps(root3, root3 / "static")
+    let node3 = parseJson(handlePost(d3, "/api/session",
+      $(%*{"action": "capability_resolve", "request_id": id,
+          "url": "https://example.com/issues/1"}))[2])
+    assert not node3["ok"].getBool()
+    assert node3["error"].getStr() == "Invalid issue URL: expected " &
+      "https://github.com/o/r/issues/<positive number>. Nothing was saved."
+    assert readFile(path3) == before
+    removeDir(root3)
+
+  test "capability_reject rejects a draft and repeats idempotently":
+    let root = freshDir("waku-dash-capreject")
+    createDir(root / "static")
+    let id = "cr_0000000000000001"
+    let path = seedDashCapabilityRequest(root, id, "draft")
+    var d = testDeps(root, root / "static")
+    let node = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_reject", "request_id": id}))[2])
+    assert node["ok"].getBool(), node["error"].getStr()
+    assert node["state"].getStr() == "rejected"
+    assert node["changed"].getBool()
+    assert node["message"].getStr() == "Rejected " & id & "."
+    let stored = parseJson(readFile(path))
+    assert stored["state"].getStr() == "rejected"
+    let afterFirst = readFile(path)
+    let again = parseJson(handlePost(d, "/api/session",
+      $(%*{"action": "capability_reject", "request_id": id}))[2])
+    assert again["ok"].getBool(), again["error"].getStr()
+    assert again["state"].getStr() == "rejected"
+    assert not again["changed"].getBool()
+    assert again["message"].getStr() == "Capability request '" & id &
+      "' is already rejected."
+    assert readFile(path) == afterFirst
     removeDir(root)
 
 suite "phase 8b GET /api/reveal":

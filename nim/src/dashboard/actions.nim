@@ -25,6 +25,7 @@ import db_connector/db_sqlite
 
 import ../app
 import ../atomicwrite
+import ../capability_requests
 import ../episodes
 import ../arena
 import ../catalog
@@ -33,6 +34,7 @@ import ../client
 import ../db
 import ../factstore
 import ../gather
+import ../github
 import ../integrations
 import ../observability
 import ../observe
@@ -722,6 +724,181 @@ proc embedPage*(staticDir, theme: string): (bool, string) =
     embedOrigins.join(" ")).replace("<html@@THEME@@>",
     "<html" & attr & ">"))
 
+proc capabilityClientFor(d: DashboardDeps): LlmClient =
+  if not d.capabilityClient.create.isNil:
+    return d.capabilityClient
+  if d.box.isNil:
+    return
+  try:
+    var s = d.box.settings
+    let key = if d.box.apiKey.len > 0: d.box.apiKey
+              else: getEnv("WAKU_API_KEY")
+    result = clientFor(s, d.box.providers, key, d.box.dotenvPath)
+  except CatchableError:
+    discard
+
+proc capabilityCheckAction(d: DashboardDeps, payload: JsonNode): JsonNode =
+  let requestId = jsonStr(payload.jget("request_id"))
+  let ghOn = if not d.box.isNil: d.box.settings.ghTool
+             else: not d.ghRun.isNil
+  var ghRunner: GhRunner = nil
+  if ghOn:
+    if not d.ghRun.isNil:
+      ghRunner = d.ghRun
+    else:
+      ghRunner = proc(argv: seq[string]): tuple[ok: bool,
+          text: string] {.closure.} =
+        liveGhRun(argv)
+  let model = if not d.box.isNil and d.box.settings.model.len > 0:
+      d.box.settings.model else: d.model
+  let seams = CapabilityRequestSeams(ghEnabled: ghOn, ghRun: ghRunner,
+    client: capabilityClientFor(d), model: model)
+  let outcome = checkCapabilityRequest(d.home, requestId, seams)
+  if not outcome.ok:
+    return %*{"ok": false, "error": outcome.error,
+      "request_id": outcome.requestId}
+  %*{"ok": true, "request_id": outcome.requestId,
+     "verdict": outcome.verdict, "candidates": outcome.candidates,
+     "state": "checked", "published": false,
+     "message": "Checked capability request " & outcome.requestId &
+       ": verdict " & outcome.verdict & " (" & $outcome.candidates.len &
+       " candidates). Nothing was published."}
+
+proc capabilityVerdictOf(doc: JsonNode): string =
+  ## The stored duplicate verdict only while the request is still checked.
+  if doc.jget("state").getStr("draft") != "checked":
+    return ""
+  let dedupe = doc.jget("dedupe")
+  if dedupe.kind == JObject:
+    return dedupe.jget("verdict").getStr()
+  ""
+
+proc capabilitySeamsFor(d: DashboardDeps): CapabilityRequestSeams =
+  ## The same seam policy as `capability_check`: gh is enabled when box
+  ## settings say so, or when a test injected a runner without a box.
+  let ghOn = if not d.box.isNil: d.box.settings.ghTool
+             else: not d.ghRun.isNil
+  result.ghEnabled = ghOn
+  result.ghRun = d.ghRun
+
+proc capabilityListAction(d: DashboardDeps): JsonNode =
+  let listed = listCapabilityRequests(d.home)
+  if not listed.ok:
+    return %*{"ok": false, "error": listed.error}
+  var requests = newJArray()
+  for doc in listed.docs:
+    var item = copy(doc)
+    item["request_id"] = %doc.jget("request_id").getStr()
+    item["state"] = %doc.jget("state").getStr("draft")
+    item["title"] = %doc.jget("title").getStr()
+    item["target_repo"] = %doc.jget("target_repo").getStr()
+    item["verdict"] = %capabilityVerdictOf(doc)
+    item["url"] = %publishedUrl(doc)
+    requests.add(item)
+  %*{"ok": true, "requests": requests}
+
+proc capabilityPublishAction(d: DashboardDeps, payload: JsonNode): JsonNode =
+  let requestId = jsonStr(payload.jget("request_id"))
+  let confirmNode = payload.jget("confirm")
+  if confirmNode.kind != JBool or not confirmNode.getBool():
+    return %*{"ok": false,
+      "error": "Publication requires explicit confirmation from the review dialog. Nothing was sent.",
+      "request_id": requestId}
+  let titleNode = payload.jget("expected_title")
+  let bodyNode = payload.jget("expected_body")
+  let targetNode = payload.jget("expected_target")
+  if titleNode.kind != JString or bodyNode.kind != JString or
+      targetNode.kind != JString:
+    return %*{"ok": false, "request_id": requestId,
+      "error": "Publication requires string preview fields expected_title, expected_body and expected_target. Nothing was sent."}
+  let repoOverride = jsonStr(payload.jget("repo")).strip()
+  let loaded = loadCapabilityRequest(d.home, requestId)
+  if not loaded.ok:
+    return %*{"ok": false, "request_id": requestId,
+      "error": "Capability request '" & requestId &
+        "' changed since it was previewed. Nothing was sent."}
+  let storedDoc = loaded.doc
+  let storedTarget = storedDoc.jget("target_repo").getStr()
+  let effectiveTarget = if repoOverride.len > 0: repoOverride else: storedTarget
+  if titleNode.getStr() != storedDoc.jget("title").getStr() or
+      bodyNode.getStr() != storedDoc.jget("issue_body").getStr() or
+      targetNode.getStr() != effectiveTarget:
+    return %*{"ok": false, "request_id": requestId,
+      "error": "Capability request '" & requestId &
+        "' changed since it was previewed. Nothing was sent."}
+  var seams = capabilitySeamsFor(d)
+  seams.confirm = proc(): bool = true
+  let opts = CapabilityPublishOpts(
+    allowUnchecked: jsonBool(payload.jget("allow_unchecked")),
+    allowDuplicate: jsonBool(payload.jget("allow_duplicate")),
+    repoOverride: repoOverride,
+    source: "dashboard")
+  let outcome = publishCapabilityRequest(d.home, requestId, opts, seams)
+  if not outcome.ok:
+    var node = %*{"ok": false, "error": outcome.error, "request_id": requestId}
+    if outcome.publishUnknown:
+      node["publish_unknown"] = %true
+      node["state"] = %"publish_unknown"
+    elif not outcome.doc.isNil and outcome.doc.kind == JObject:
+      let state = outcome.doc.jget("state").getStr()
+      if state.len > 0:
+        node["state"] = %state
+    return node
+  if outcome.cancelled:
+    return %*{"ok": false,
+      "error": "Publication was cancelled. Nothing was sent.",
+      "request_id": requestId}
+  if outcome.alreadyPublished:
+    return %*{"ok": true, "request_id": requestId, "url": outcome.url,
+      "already_published": true, "state": "published", "published": true,
+      "message": "Capability request '" & requestId &
+        "' is already published: " & outcome.url & ". Nothing was sent."}
+  %*{"ok": true, "request_id": requestId, "url": outcome.url,
+     "already_published": false, "state": "published", "published": true,
+     "message": "Published capability request '" & requestId & "': " &
+       outcome.url}
+
+proc capabilityReconcileAction(d: DashboardDeps, payload: JsonNode): JsonNode =
+  let requestId = jsonStr(payload.jget("request_id"))
+  let seams = capabilitySeamsFor(d)
+  let outcome = reconcileCapabilityRequest(d.home, requestId, seams)
+  if not outcome.ok:
+    var node = %*{"ok": false, "error": outcome.error, "request_id": requestId}
+    if outcome.matches > 0:
+      node["matches"] = %outcome.matches
+    return node
+  %*{"ok": true, "request_id": requestId, "url": outcome.url,
+     "state": "published", "published": true,
+     "message": "Reconciled capability request '" & requestId &
+       "': published " & outcome.url}
+
+proc capabilityResolveAction(d: DashboardDeps, payload: JsonNode): JsonNode =
+  let requestId = jsonStr(payload.jget("request_id"))
+  let url = jsonStr(payload.jget("url"))
+  let notCreated = jsonBool(payload.jget("not_created"))
+  let outcome = resolveCapabilityRequest(d.home, requestId, url, notCreated)
+  if not outcome.ok:
+    return %*{"ok": false, "error": outcome.error, "request_id": requestId}
+  if notCreated:
+    return %*{"ok": true, "request_id": requestId, "url": "",
+      "state": "draft", "published": false, "not_created": true,
+      "message": "Resolved capability request '" & requestId &
+        "': not created (state draft)."}
+  %*{"ok": true, "request_id": requestId, "url": outcome.url,
+     "state": "published", "published": true, "not_created": false,
+     "message": "Resolved capability request '" & requestId &
+       "': published " & outcome.url}
+
+proc capabilityRejectAction(d: DashboardDeps, payload: JsonNode): JsonNode =
+  let requestId = jsonStr(payload.jget("request_id"))
+  let outcome = rejectCapabilityRequest(d.home, requestId)
+  if not outcome.ok:
+    return %*{"ok": false, "error": outcome.error, "request_id": requestId}
+  let message = if outcome.changed: "Rejected " & requestId & "."
+                else: "Capability request '" & requestId & "' is already rejected."
+  %*{"ok": true, "request_id": requestId, "state": "rejected",
+     "changed": outcome.changed, "message": message}
+
 proc sessionAction*(d: DashboardDeps, payload: JsonNode): JsonNode =
   ## Port of `session_action`. `history` is a direct db read (safe to
   ## poll live — it never touches the agent). `new`/`switch` mutate the
@@ -729,6 +906,18 @@ proc sessionAction*(d: DashboardDeps, payload: JsonNode): JsonNode =
   ## browser-agent lock pattern as a seam); without one, `new` still
   ## mints a dated thread and `switch` loads its history read-only.
   let action = jsonStr(payload.jget("action"))
+  if action == "capability_check":
+    return capabilityCheckAction(d, payload)
+  if action == "capability_list":
+    return capabilityListAction(d)
+  if action == "capability_publish":
+    return capabilityPublishAction(d, payload)
+  if action == "capability_reconcile":
+    return capabilityReconcileAction(d, payload)
+  if action == "capability_resolve":
+    return capabilityResolveAction(d, payload)
+  if action == "capability_reject":
+    return capabilityRejectAction(d, payload)
   if action == "list":
     let dbL = connectDb(d.home)
     let conv = conversationList(dbL)

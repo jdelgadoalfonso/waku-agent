@@ -13,15 +13,15 @@ const wakuEnvNames = ["WAKU_PROVIDER", "WAKU_API_KEY", "WAKU_MODEL", "WAKU_HOME"
   # snapshot has to cover it or a developer's real collector endpoint
   # would leak into the "unset" pin below.
   "OTEL_EXPORTER_OTLP_ENDPOINT", "WAKU_SEMANTIC_STORE", "MEM0_USER_ID",
-  "MEM0_API_KEY"]
+  "MEM0_API_KEY", "WAKU_GOOGLE_CALENDAR", "WAKU_GOOGLE_CALENDAR_ID"]
 
-proc saveEnv(): array[8, (string, bool, string)] =
+proc saveEnv(): array[10, (string, bool, string)] =
   ## Snapshot the covered vars so tests restore, never clobber, the
   ## developer's exported environment.
   for i, name in wakuEnvNames:
     result[i] = (name, existsEnv(name), getEnv(name))
 
-proc restoreEnv(saved: array[8, (string, bool, string)]) =
+proc restoreEnv(saved: array[10, (string, bool, string)]) =
   for (name, wasSet, value) in saved:
     if wasSet:
       putEnv(name, value)
@@ -77,6 +77,31 @@ suite "phase 0 config":
     putEnv("MEM0_USER_ID", "jose")
     s.loadFromEnv()
     assert s.mem0UserId == "jose"
+    restoreEnv(saved)
+
+  test "WAKU_GOOGLE_CALENDAR parses truthy values and a blank id means primary":
+    let saved = saveEnv()
+    for name in wakuEnvNames:
+      delEnv(name)
+    var s = defaultSettings()
+    s.loadFromEnv()
+    assert not s.googleCalendar
+    assert s.googleCalendarId == "primary"
+    for raw in ["1", "true", "yes"]:
+      putEnv("WAKU_GOOGLE_CALENDAR", raw)
+      s.loadFromEnv()
+      assert s.googleCalendar, raw
+    for raw in ["0", "false", "no", ""]:
+      putEnv("WAKU_GOOGLE_CALENDAR", raw)
+      s.loadFromEnv()
+      assert not s.googleCalendar, raw
+    for blankId in ["", "   ", "\t "]:
+      putEnv("WAKU_GOOGLE_CALENDAR_ID", blankId)
+      s.loadFromEnv()
+      assert s.googleCalendarId == "primary", blankId
+    putEnv("WAKU_GOOGLE_CALENDAR_ID", "team@example.com")
+    s.loadFromEnv()
+    assert s.googleCalendarId == "team@example.com"
     restoreEnv(saved)
 
   test "loadFromEnv respects every WAKU_* override":
@@ -182,12 +207,12 @@ suite "phase 0 dotenv parser":
       ("WAKU_URL", "http://x?a=b")
 
 suite "phase 0 CLI command table":
-  test "cliCommands contains all 13 command names":
+  test "cliCommands contains all 14 command names":
     let expected = [
       "chat", "dashboard", "connections", "connect", "mcp", "voice",
       "telegram", "discord", "whatsapp", "brief", "gather", "skill",
-      "evals",
+      "evals", "capability-request",
     ]
-    assert cliCommands.len == 13
+    assert cliCommands.len == 14
     for cmd in expected:
       assert cmd in cliCommands, "missing command: " & cmd

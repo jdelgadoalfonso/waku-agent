@@ -17,6 +17,7 @@ import db_connector/db_sqlite
 
 import ./apple
 import ./calendar
+import ./capability_requests
 import ./config
 import ./episodes
 import ./experimental
@@ -24,6 +25,7 @@ import ./factstore
 import ./github
 import ./gitlab
 import ./gmail
+import ./loop
 import ./run_command
 import ./rungraph
 import ./schedule
@@ -113,7 +115,10 @@ proc buildRegistry*(db: DbConn, home: string, settings: Settings,
     clock: GoogleClockFn = nil,
     browseFetch: BrowseFetchFn = nil,
     gitlabGet: GitlabGetFn = liveGitlabGet,
-    listRunnable: RunnableFn = nil, runGraph: GraphRunFn = nil): ToolRegistry =
+    listRunnable: RunnableFn = nil, runGraph: GraphRunFn = nil,
+    capabilityClient: LlmClient = LlmClient(),
+    capabilityModel: string = "",
+    capabilityObserver: Observer = nil): ToolRegistry =
   ## Port of `build_registry`. Every side effect rides an injected seam
   ## (`searchFetch`, `ghRun`, `pi`, `apple`) plus pre-connected
   ## `mcpTools` — tests record them all, the builders pass the live
@@ -123,7 +128,8 @@ proc buildRegistry*(db: DbConn, home: string, settings: Settings,
   ## today, means save_note answers "not connected" honestly. The
   ## `listRunnable`/`runGraph` pair is the same honesty pattern for
   ## graph launching: nil outside the dashboard answers unavailable.
-  result.register(makeCreateEventTool(db, home))
+  result.register(makeCreateEventTool(db, home, settings.googleCalendar,
+    settings.googleCalendarId, googleCalendarFetch, clock))
   result.register(makeListEventsTool(db, home, googleCalendarFetch, clock))
   result.register(makeSaveNoteTool(db, remember))
   result.register(makeSendMessageTool(home))
@@ -135,6 +141,16 @@ proc buildRegistry*(db: DbConn, home: string, settings: Settings,
     bundledSkillDirs()))
   result.register(makeRunGraphTool(listRunnable, runGraph,
     settings.experimental))
+  let capModel = if capabilityModel.len > 0: capabilityModel
+                 else: settings.model
+  let capabilitySeams = CapabilityRequestSeams(
+    ghEnabled: settings.ghTool,
+    ghRun: ghRun,
+    client: capabilityClient,
+    model: capModel,
+    observer: capabilityObserver)
+  result.register(makeCapabilityRequestTool(home, settings.ghRepo,
+    capabilitySeams))
   if settings.experimental:
     result.register(makeFetchTool(searchFetch))
     let bf = if browseFetch.isNil: adaptSearchFetch(searchFetch)

@@ -75,6 +75,11 @@ ARENA_BLOCKED = "The arenas are not available on hosted waku."
 VOICE_BLOCKED = "Voice is not available on hosted waku."
 WS_BLOCKED = "Live state push over WebSockets is not available on hosted waku."
 REVEAL_BLOCKED = "Opening a file in an editor only works on your own machine."
+CAPABILITY_PUBLICATION_REFUSED = ("Publishing and recovering capability requests "
+                                  "only work on your own machine.")
+CAPABILITY_PUBLICATION_ACTIONS = frozenset({
+    "capability_publish", "capability_reconcile", "capability_resolve",
+})
 PLATFORM_FIELDS_REFUSED = ("The hosted free tier's key and endpoint are set by the "
                            "platform. Pick another provider to use your own key.")
 CONNECTION_REFUSED = ("Only Tavily, Notion and your own treg key can be connected "
@@ -335,4 +340,10 @@ def decide(method: str, raw_path: str, payload: dict | None = None) -> Outcome:
         if not result.allowed:
             return Outcome("refuse", 403, result.message, route=route, streaming=streaming)
         return Outcome("rewrite", payload=result.payload, route=route, streaming=streaming)
+    if (route == "/api/session" and method.upper() == "POST"
+            and isinstance(payload, dict)
+            and isinstance(payload.get("action"), str)
+            and payload.get("action") in CAPABILITY_PUBLICATION_ACTIONS):
+        return Outcome("refuse", 403, CAPABILITY_PUBLICATION_REFUSED,
+                       route=route, streaming=streaming)
     return Outcome(PASS, route=route, streaming=streaming)

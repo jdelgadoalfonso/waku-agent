@@ -42,6 +42,7 @@ into four groups.
 | [graph-builder-a2a-design.md](graph-builder-a2a-design.md) | orchestrator-spawned graph-builder over A2A: explicit targets, curated context, single writer, human-gated compile (proposal) |
 | [mcp-per-turn-filter-design.md](mcp-per-turn-filter-design.md) | selective MCP tools: the per-turn filter and its `tasks`/`when` config |
 | [gmail-integration-design.md](gmail-integration-design.md) | Gmail as a capability: the three tools, the draft-first send guard, and its open decisions |
+| [capability-request-design.md](capability-request-design.md) | local capability drafts, read-only duplicate checks, and human-only GitHub publication through the CLI and dashboard (proposal) |
 | [providers-registry.md](providers-registry.md) | adding a model provider: one table in `data/providers.toml` |
 | [memory-backends-playbook.md](memory-backends-playbook.md) | seeing your memories in each provider's own console |
 | [benchmarks.md](benchmarks.md) | what has been measured, and how |

@@ -59,6 +59,19 @@ EVERYDAY = [
     "¿qué herramientas tienes disponibles en el garaje?",
     "lanza una moneda al aire",
     "run my errands after lunch",
+    # Near-misses for capability-request (2026-12-22): transient failures,
+    # configuration errors, denied permissions and everyday wording must not
+    # become feature requests.
+    "the API request timed out, retry it",
+    "the network is slow and my request failed again",
+    "GitHub repo is not configured, where do I set WAKU_GH_REPO",
+    "Gmail is missing its API key, how do I configure it",
+    "Spotify says permission denied when I try to play a song",
+    "calendar access was denied, fix the permissions",
+    "please add milk to my shopping list",
+    "can you request a song for me",
+    "I have a feature idea for my garden",
+    "what capability does a spider have",
 ]
 
 # Each skill must be the FIRST one loaded for its own messages. With every
@@ -114,6 +127,15 @@ MESSAGES = {
         "how do I share my memory with claude code",
         "use the same memory in codex and grok bot",
         "export my waku skills to claude code",
+    ],
+    "capability-request": [
+        "I want waku to support Spotify playlists",
+        "feature request: add support for Spotify playlists",
+        "Waku lacks a tool to export my notes as PDF",
+        "you don't have a tool to play Spotify, please request it",
+        "the missing capability is Spotify playback",
+        "please add a tool that reads my RSS feeds",
+        "I have a feature request for my smart lights",
     ],
     "research-report": [
         "research the competitors of mem0 and waku.one",

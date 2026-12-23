@@ -38,8 +38,13 @@ const
     ## What `waku connect` accepts, in registry order.
 
   googleScope* = "https://www.googleapis.com/auth/calendar.events.readonly"
-    ## The read-only scope that lets the calendar client read events on a
-    ## known calendar.
+    ## The read scope that lets the calendar client read events on a known
+    ## calendar, alongside the write scope below.
+
+  googleWriteScope* = "https://www.googleapis.com/auth/calendar.events"
+    ## The write scope `events.insert` needs for `create_event`'s Google sync.
+    ## Requested unconditionally with the read scopes: the connect flow is
+    ## the Google feature setup, so an existing token re-consents once.
 
   googleCalendarListScope* =
     "https://www.googleapis.com/auth/calendar.readonly"
@@ -172,11 +177,12 @@ proc googleClient*(home: string): tuple[found: bool, client: JsonNode,
   return (false, newJNull(), "")
 
 proc googleConsentScopes*(): seq[string] =
-  ## What one consent asks for: both calendar read scopes (events plus
-  ## calendar metadata) plus Gmail's, so a single click covers both
-  ## capabilities. A token minted before the metadata scope existed keeps
-  ## working through the `primary` fallback until the user reconnects.
-  @[googleScope, googleCalendarListScope] & gmailScopes
+  ## What one consent asks for: the calendar read/write scopes (events,
+  ## calendar.events write, and calendar metadata) plus Gmail's, so a single
+  ## click covers both capabilities. A token minted before the metadata or
+  ## write scopes existed keeps reading through the `primary` fallback; its
+  ## inserts fail with 403 until the user reconnects.
+  @[googleScope, googleWriteScope, googleCalendarListScope] & gmailScopes
 
 
 proc googleAuthUrl*(client: JsonNode, redirectUri: string,
@@ -326,7 +332,7 @@ proc googleConnect*(home: string, seams: GoogleSeams): string =
         "). A token file may have been saved — check " & path & "."
     return "Google sign-in failed or was cancelled (" & exc.msg &
       "). Nothing was saved."
-  return "Google connected (via " & source & "): calendar read-only, " &
+  return "Google connected (via " & source & "): calendar read/write, " &
     "plus the mail scopes the Gmail tools use. Token cached at " & path &
     " (mail in " & mailPath & ")."
 

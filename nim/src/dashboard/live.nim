@@ -252,7 +252,9 @@ proc ensureWaku*(box: WakuBox) =
       mcpRegistryTools(s.home, liveEnv,
         getTime().toUnix(), liveStdioFactory(), liveHttpPostFn()),
       browseFetch = liveBrowseFetch, listRunnable = listRunnable,
-      runGraph = runGraph)
+      runGraph = runGraph, capabilityClient = client,
+      capabilityModel = s.model,
+      capabilityObserver = box.waku.tracer.tracerEvent())
     # Step 3: the host table plugins call back into, then every
     # `.waku/plugins/*.so` registered as `plugin:<name>` — the same wiring
     # `buildCliApp` does, so a gateway reusing this box gets it too.
