@@ -1,21 +1,22 @@
-## Google Calendar — read the user's real schedule.
+## Google Calendar — read the user's real schedule and, when enabled, sync
+## created events.
 ##
 ## The port shipped `list_events` reading only its sqlite (`calendar.nim`),
 ## which was honest in the reply but not in the product: the Connections row
 ## promised Google Calendar and the tool answered "no events" for a calendar it
 ## never looked at. This module is the read half Python has had all along
 ## (`waku/tools/google_calendar.py` plus `list_google_events` in
-## `waku/tools/calendar.py`).
+## `waku/tools/calendar.py`), and now the create/insert half behind
+## `WAKU_GOOGLE_CALENDAR` (`sync_to_google_calendar`): an event is inserted
+## with `sendUpdates=none` only after the local SQLite + ICS write succeeded,
+## and a failed insert never rolls the local event back.
 ##
-## Read-only, like Python's default: `calendar.events.readonly`. Creating and
-## syncing events (Python's `sync_to_google_calendar`) is a WRITE path behind
-## its own switch and is deliberately not here — the blast radius of a stolen
-## token stays "someone can see your day", not "someone can move your life".
-##
-## Its own token file (`google-token.json`), never Gmail's, so revoking one
-## leaves the other working. Sign-in stays where Python put it: one `connect`
-## consent writes both files (see `connect.nim`) and asks for the metadata
-## scope CalendarList needs to enumerate every calendar.
+## Sign-in asks for both calendar read scopes and the write scope
+## (`calendar.events`), so one consent covers reads and inserts. Its own token
+## file (`google-token.json`), never Gmail's, so revoking one leaves the other
+## working. Sign-in stays where Python put it: one `connect` consent writes
+## both files (see `connect.nim`) and asks for the metadata scope CalendarList
+## needs to enumerate every calendar.
 ##
 ## Nothing here raises on the model's behalf; every failure is a sentence.
 
@@ -67,7 +68,7 @@ proc isGoogleConnected*(home: string): bool =
 
 proc googleCalendarAccessToken*(fetch: GoogleHttpFn, home: string,
     nowUnix: int64): string =
-  ## The bearer for one read, or "" when the user never signed in.
+  ## The bearer for one read or insert, or "" when the user never signed in.
   accessToken(fetch, googleCalendarTokenPath(home), nowUnix)
 
 proc trimDay*(s: string): string =
@@ -101,6 +102,134 @@ proc eventsUrl*(lo, hi: string, cap: int,
   googleCalendarApiBase & "/calendars/" & encodeUrl(calendarId) &
     "/events?" & "timeMin=" & encodeUrl(lo) & "&timeMax=" & encodeUrl(hi) &
     "&singleEvents=true&orderBy=startTime&maxResults=" & $cap
+
+proc insertEventUrl*(calendarId = googleCalendarId): string =
+  ## `events.insert` for one calendar. The calendar ID is percent-encoded
+  ## because real IDs are email-like; attendee notifications are suppressed,
+  ## matching Python's `sendUpdates="none"`.
+  googleCalendarApiBase & "/calendars/" & encodeUrl(calendarId) &
+    "/events?sendUpdates=none"
+
+proc localDateTimeWithOffset(value: string, nowUnix: int64): string =
+  ## The normalized naive local time (`YYYY-MM-DDTHH:MM`) with the UTC
+  ## offset derived from the event's own wall time, so a July event stays
+  ## +02:00 in Madrid even when the clock is in January. The base guess is
+  ## the clock's offset and the lookup runs twice so it settles across a DST
+  ## transition; the original wall-clock digits are formatted unchanged.
+  let wall = parse(value[0 ..< min(16, value.len)],
+    "yyyy-MM-dd'T'HH:mm", utc())
+  var offset = -local(fromUnix(nowUnix)).utcOffset
+  for _ in 0 ..< 2:
+    let instant = wall.toTime - initDuration(seconds = offset)
+    offset = -local(instant).utcOffset
+  let sign = if offset < 0: "-" else: "+"
+  let minutes = abs(offset) div 60
+  let two = proc(n: int): string = (if n < 10: "0" else: "") & $n
+  format(wall, "yyyy-MM-dd'T'HH:mm:ss") & sign & two(minutes div 60) & ":" &
+    two(minutes mod 60)
+
+proc attendeeEmails(attendees: string): seq[string] =
+  ## Python's `parseaddr(item.strip())[1]`, reduced to the `<addr>` extraction
+  ## and the `"@" in email` filter the event body needs.
+  for raw in attendees.split(','):
+    var item = raw.strip()
+    if item.len == 0:
+      continue
+    let lt = item.find('<')
+    let gt = item.find('>')
+    if lt >= 0 and gt > lt:
+      item = item[lt + 1 ..< gt].strip()
+    if '@' in item:
+      result.add(item)
+
+proc googleEventBody*(title, start, finish, attendees, notes: string,
+    nowUnix: int64): JsonNode =
+  ## Map the stable `create_event` fields to Google Calendar's event shape,
+  ## mirroring Python's `_google_event_body`: description only when notes are
+  ## non-empty, attendees only when at least one entry carries an address.
+  result = %*{"summary": title,
+    "start": {"dateTime": localDateTimeWithOffset(start, nowUnix)},
+    "end": {"dateTime": localDateTimeWithOffset(finish, nowUnix)}}
+  if notes.len > 0:
+    result["description"] = %notes
+  let emails = attendeeEmails(attendees)
+  if emails.len > 0:
+    var list = newJArray()
+    for email in emails:
+      list.add(%*{"email": email})
+    result["attendees"] = list
+
+proc truncateGoogleDetail(detail: string): string =
+  ## Python's `(str(exc).strip() or type(exc).__name__)[:160]`, capped at 160
+  ## bytes without splitting a UTF-8 sequence: back off to the last rune
+  ## boundary before the cap.
+  let clean = detail.strip()
+  let shown = if clean.len > 0: clean else: "Google Calendar request failed"
+  if shown.len <= 160:
+    return shown
+  var cut = 160
+  while cut > 0 and (ord(shown[cut]) and 0xC0) == 0x80:
+    dec cut
+  shown[0 ..< cut]
+
+const googleReconnectGuidance = " — run `waku connect google` to reconnect"
+
+proc googleSyncFailure(detail: string): string =
+  ## The Python failure sentence; the local event stands whatever happened.
+  "Google Calendar sync FAILED (" & detail &
+    ") — the event is still in the local calendar."
+
+proc resolveGoogleCalendarId*(fetch: GoogleHttpFn, bearer, choice,
+    configuredId: string): tuple[id: string, detail: string,
+    transportFailure: bool]
+
+proc syncToGoogleCalendar*(fetch: GoogleHttpFn, home, title, start, finish,
+    attendees, notes, calendarId: string, nowUnix: int64,
+    calendarChoice = ""): string =
+  ## Port of `sync_to_google_calendar`: POST one event to the configured
+  ## calendar with the calendar's own token. Returns Python's exact success
+  ## sentence, or the FAILED sentence with a truncated `errorText` detail.
+  ## A missing token and a 403 both tell the user to re-run
+  ## `waku connect google` (the write scope needs a fresh consent). A
+  ## per-request `calendarChoice` resolves inside the helper (name, alias or
+  ## raw ID) and any resolution failure uses the same FAILED sentence without
+  ## attempting an insert.
+  let bearer = googleCalendarAccessToken(fetch, home, nowUnix)
+  if bearer.len == 0:
+    return googleSyncFailure(
+      "Google Calendar is not connected — run `waku connect google` to connect it")
+  if fetch == nil:
+    var detail = truncateGoogleDetail(errorText(0,
+      "Google Calendar HTTP transport is not configured"))
+    detail &= googleReconnectGuidance
+    return googleSyncFailure(detail)
+  let resolved = resolveGoogleCalendarId(fetch, bearer, calendarChoice,
+    calendarId)
+  if resolved.detail.len > 0:
+    var detail = truncateGoogleDetail(resolved.detail)
+    if resolved.transportFailure:
+      detail &= googleReconnectGuidance
+    return googleSyncFailure(detail)
+  let targetCalendar = if resolved.id.len > 0: resolved.id else: googleCalendarId
+  var status = 0
+  var text = ""
+  try:
+    let answer = fetch(insertEventUrl(targetCalendar), "POST",
+      $googleEventBody(title, start, finish, attendees, notes, nowUnix), bearer)
+    status = answer.status
+    text = answer.text
+  except CatchableError as exc:
+    status = 0
+    text = exc.msg
+  if status >= 200 and status < 300:
+    return "Also added to Google Calendar (calendar '" & targetCalendar &
+      "'; attendee notifications suppressed)."
+  var detail = truncateGoogleDetail(errorText(status, text))
+  if status == 403:
+    detail &= " — run `waku connect google` to grant calendar write access"
+  elif status == 0:
+    detail &= googleReconnectGuidance
+  googleSyncFailure(detail)
 
 proc calendarListUrl*(pageToken = ""): string =
   ## `calendarList.list` for the signed-in user, one page at a time. The
@@ -207,6 +336,83 @@ proc fetchGoogleCalendars(fetch: GoogleHttpFn, bearer: string): tuple[
       " (no calendars returned)"
   else:
     result.ok = true
+
+proc listedFailureReason(failure: string): string =
+  ## Unwrap the `Google Calendar unavailable (...)` envelope `fetchGoogleCalendars`
+  ## builds, so a resolution detail can carry the reason without duplicating it.
+  let wrapper = googleCalendarUnavailablePrefix & " ("
+  if failure.startsWith(wrapper) and failure.endsWith(")"):
+    failure[wrapper.len ..< failure.len - 1]
+  else:
+    failure
+
+proc resolveGoogleCalendarId(fetch: GoogleHttpFn, bearer, choice,
+    configuredId: string): tuple[id: string, detail: string,
+    transportFailure: bool] =
+  ## Resolve the user's per-request calendar words against the signed-in
+  ## calendar list. Empty/blank keeps the configured setting (blank-safe to
+  ## `primary`); primary aliases and email-like raw IDs need no list call.
+  ## Otherwise exact label, exact ID and a unique substring (in that order,
+  ## case-insensitive) pick the calendar. `detail` is empty on success and
+  ## carries the failure reason on failure; a not-found detail names the
+  ## available labels, never raw email-like IDs. When the list itself failed
+  ## (even partially), a missing match is inconclusive instead of a definitive
+  ## not-found, and reports the labels seen so far.
+  let wanted = choice.strip()
+  if wanted.len == 0:
+    let configured = configuredId.strip()
+    result.id = if configured.len == 0: googleCalendarId else: configured
+    return
+  let lower = wanted.toLowerAscii()
+  if lower == "primary" or lower == "principal":
+    result.id = googleCalendarId
+    return
+  if '@' in wanted:
+    result.id = wanted
+    return
+  var listed: tuple[ok: bool, calendars: seq[GoogleCalendarRef],
+      failure: string]
+  try:
+    listed = fetchGoogleCalendars(fetch, bearer)
+  except CatchableError as exc:
+    result.detail = googleCalendarUnavailablePrefix & " (" & exc.msg & ")"
+    result.transportFailure = true
+    return
+  var match = -1
+  for i, cal in listed.calendars:
+    if cal.label.toLowerAscii() == lower:
+      match = i
+      break
+  if match < 0:
+    for i, cal in listed.calendars:
+      if cal.id.toLowerAscii() == lower:
+        match = i
+        break
+  if match < 0:
+    var found: seq[int] = @[]
+    for i, cal in listed.calendars:
+      if lower in cal.label.toLowerAscii() or
+          lower in cal.id.toLowerAscii():
+        found.add(i)
+    if found.len == 1:
+      match = found[0]
+  if match >= 0:
+    result.id = listed.calendars[match].id
+    return
+  var labels: seq[string] = @[]
+  for cal in listed.calendars:
+    if '@' notin cal.label:
+      labels.add(cal.label)
+  if listed.failure.len > 0:
+    let labelText = if labels.len > 0: labels.join(", ") else: "none"
+    result.detail = "calendar '" & wanted &
+      "' could not be confirmed because the list was incomplete; " &
+      "labels seen so far: " & labelText &
+      " (" & listedFailureReason(listed.failure) & ")"
+    result.transportFailure = true
+    return
+  result.detail = "calendar '" & wanted &
+    "' not found; available calendars: " & labels.join(", ")
 
 proc listGoogleEvents*(fetch: GoogleHttpFn, home: string, nowUnix: int64,
     start = "", finish = "", limit = 20): string =

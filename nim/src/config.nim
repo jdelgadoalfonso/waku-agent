@@ -93,6 +93,14 @@ type
       ## `gmail_send` deliver a real email. Off, the tool drafts into
       ## `.waku/outbox/` and says plainly that nothing was sent. Turned on,
       ## it is the only place this repo can write mail in the user's name.
+    googleCalendar*: bool
+      ## `WAKU_GOOGLE_CALENDAR`: also insert `create_event` results into
+      ## Google Calendar (`sendUpdates=none`). Off keeps the local-only
+      ## result; on requires a write-consented token at
+      ## `.waku/google-token.json`.
+    googleCalendarId*: string
+      ## `WAKU_GOOGLE_CALENDAR_ID`: calendar to insert into. Unset or
+      ## blank means `primary`, matching Python's Settings.
     plugins*: seq[string]
       ## `WAKU_PLUGINS`: comma-separated enable list for the graph
       ## registry (`nim/src/graph/registry.nim`). Default triage+gather
@@ -147,7 +155,9 @@ proc defaultSettings*(): Settings =
            ghRepo: "", gitlabTool: false,
            gitlabUrl: "https://gitlab.com", gitlabToken: "",
            gitlabProject: "",
-           gmail: false, gmailSend: false, semanticStore: "sqlite", mem0UserId: "waku",
+           gmail: false, gmailSend: false,
+           googleCalendar: false, googleCalendarId: "primary",
+           semanticStore: "sqlite", mem0UserId: "waku",
            zepUserId: "waku", episodicStore: "sqlite", obsidianVault: "",
            otelEndpoint: "")
 
@@ -243,6 +253,10 @@ proc loadFromEnv*(s: var Settings) =
   s.gitlabProject = getEnv("WAKU_GITLAB_PROJECT")
   s.gmail = getEnv("WAKU_GMAIL") in ["1", "true", "yes"]
   s.gmailSend = getEnv("WAKU_GMAIL_SEND") in ["1", "true", "yes"]
+  s.googleCalendar = getEnv("WAKU_GOOGLE_CALENDAR") in ["1", "true", "yes"]
+  # `envOrDefault`, not `getEnv`: a blank Connections field stores `''` and
+  # must mean the `primary` alias, not an empty calendar id.
+  s.googleCalendarId = envOrDefault("WAKU_GOOGLE_CALENDAR_ID", "primary")
   let rawPlugins = getEnv("WAKU_PLUGINS").strip()
   if rawPlugins.len > 0:
     var seen: seq[string] = @[]

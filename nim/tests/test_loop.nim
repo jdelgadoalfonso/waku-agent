@@ -1,9 +1,15 @@
 ## Phase 3d tests: the loop against scripted clients. Pure and offline.
 
 import std/json
+import std/os
 import std/strutils
 import std/unittest
 
+import db_connector/db_sqlite
+
+import ../src/calendar
+import ../src/db
+import ../src/google_auth
 import ../src/loop
 import ../src/sse
 import ../src/tools
@@ -636,3 +642,63 @@ suite "partial-sync capability draft guard":
                     guardRegistry("Event 'Demo' already exists (not duplicated)."),
                     10, 2048, partialSyncGuard = true)
     assert runtimeNoteCount(messages) == 0
+
+  test "does not fire for a sync-enabled success result that lacks the marker":
+    let home = getTempDir() / "waku-loop-sync-ok"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    let db = connectDb(home)
+    writeFile(home / "google-token.json", $ %*{"token": "access-1",
+      "refresh_token": "refresh-1",
+      "token_uri": "https://oauth2.googleapis.com/token",
+      "client_id": "cid", "client_secret": "secret",
+      "expiry": 1793183892'i64 + 3600})
+    let fetch: GoogleHttpFn = proc(url, meth, body, bearer: string): tuple[
+        status: int, text: string] {.closure.} =
+      (200, """{"id": "ev-1"}""")
+    let created = db.createEvent(home, "Demo", "2026-07-14T09:00", "",
+      "", "", enabled = true, calendarId = "primary", fetch = fetch,
+      clock = proc(): int64 = 1793183892'i64)
+    assert "Also added to Google Calendar" in created
+    assert "Saved to the local calendar only" notin created
+    let script = Script(items: @[
+      toolResp("t1", "create_event", %*{"title": "Demo"}),
+      textResp("Synced.")])
+    var messages = @[%*{"role": "user",
+      "content": "Create an event and sync it to Google Calendar"}]
+    discard runLoop(scriptedClient(script), "m", "sys", messages,
+                    guardRegistry(created), 10, 2048, partialSyncGuard = true)
+    assert runtimeNoteCount(messages) == 0
+    db.close()
+    removeDir(home)
+
+  test "does not fire for a sync-enabled FAILED result that lacks the marker":
+    let home = getTempDir() / "waku-loop-sync-fail"
+    if dirExists(home):
+      removeDir(home)
+    createDir(home)
+    let db = connectDb(home)
+    writeFile(home / "google-token.json", $ %*{"token": "access-1",
+      "refresh_token": "refresh-1",
+      "token_uri": "https://oauth2.googleapis.com/token",
+      "client_id": "cid", "client_secret": "secret",
+      "expiry": 1793183892'i64 + 3600})
+    let fetch: GoogleHttpFn = proc(url, meth, body, bearer: string): tuple[
+        status: int, text: string] {.closure.} =
+      (403, """{"error": {"message": "Insufficient Permission"}}""")
+    let created = db.createEvent(home, "Demo", "2026-07-14T09:00", "",
+      "", "", enabled = true, calendarId = "primary", fetch = fetch,
+      clock = proc(): int64 = 1793183892'i64)
+    assert "Google Calendar sync FAILED" in created
+    assert "Saved to the local calendar only" notin created
+    let script = Script(items: @[
+      toolResp("t1", "create_event", %*{"title": "Demo"}),
+      textResp("Failed.")])
+    var messages = @[%*{"role": "user",
+      "content": "Create an event and sync it to Google Calendar"}]
+    discard runLoop(scriptedClient(script), "m", "sys", messages,
+                    guardRegistry(created), 10, 2048, partialSyncGuard = true)
+    assert runtimeNoteCount(messages) == 0
+    db.close()
+    removeDir(home)

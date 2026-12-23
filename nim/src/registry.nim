@@ -128,7 +128,8 @@ proc buildRegistry*(db: DbConn, home: string, settings: Settings,
   ## today, means save_note answers "not connected" honestly. The
   ## `listRunnable`/`runGraph` pair is the same honesty pattern for
   ## graph launching: nil outside the dashboard answers unavailable.
-  result.register(makeCreateEventTool(db, home))
+  result.register(makeCreateEventTool(db, home, settings.googleCalendar,
+    settings.googleCalendarId, googleCalendarFetch, clock))
   result.register(makeListEventsTool(db, home, googleCalendarFetch, clock))
   result.register(makeSaveNoteTool(db, remember))
   result.register(makeSendMessageTool(home))

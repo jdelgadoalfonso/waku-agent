@@ -19,6 +19,7 @@ import ../src/calendar
 import ../src/experimental
 import ../src/github
 import ../src/gitlab
+import ../src/google_auth
 import ../src/loop
 import ../src/mcp
 import ../src/search
@@ -31,6 +32,15 @@ proc freshHome(name: string): string =
   if dirExists(result):
     removeDir(result)
   createDir(result)
+
+const regNowUnix = 1793183892'i64
+
+proc googleToken(home: string) =
+  writeFile(home / "google-token.json", $ %*{"token": "access-1",
+    "refresh_token": "refresh-1",
+    "token_uri": "https://oauth2.googleapis.com/token",
+    "client_id": "cid", "client_secret": "secret",
+    "expiry": regNowUnix + 3600})
 
 proc baseSettings(home: string): Settings =
   Settings(provider: "openai", apiKey: "", model: "m", home: home,
@@ -150,6 +160,91 @@ suite "buildRegistry":
     let text = reg.execute("browse_navigate",
       %*{"url": "https://example.com/", "session_id": "adapt"})
     assert "single-hop" in text
+    db.close()
+    removeDir(home)
+
+  test "create_event syncs through settings, fetch and clock (S1/S5)":
+    let home = freshHome("waku-reg-gcal-sync")
+    let db = connectDb(home)
+    googleToken(home)
+    var settings = baseSettings(home)
+    settings.googleCalendar = true
+    settings.googleCalendarId = "team@example.com"
+    var calls: seq[tuple[url, meth, body, bearer: string]]
+    let fetch: GoogleHttpFn = proc(url, meth, body, bearer: string): tuple[
+        status: int, text: string] {.closure.} =
+      calls.add((url, meth, body, bearer))
+      (200, """{"id": "ev-1"}""")
+    let reg = buildRegistry(db, home, settings, stubFetch, stubGh,
+      stubPi(), stubApple(), sqliteFactStore(db), sqliteEpisodeStore(db),
+      googleCalendarFetch = fetch, clock = proc(): int64 = regNowUnix)
+    let text = reg.execute("create_event", %*{"title": "Synced",
+      "start": "2026-07-14T09:00", "attendees": "ana@example.com",
+      "notes": "room 2"})
+    assert text.startsWith("Event created: 'Synced' 2026-07-14T09:00 → " &
+      "2026-07-14T10:00")
+    assert "Saved to the local calendar only" notin text
+    assert "Also added to Google Calendar (calendar 'team@example.com'; " &
+      "attendee notifications suppressed)." in text
+    assert calls.len == 1
+    assert calls[0].meth == "POST"
+    assert "/calendars/team%40example.com/events?sendUpdates=none" in calls[0].url
+    assert calls[0].bearer == "access-1"
+    let body = parseJson(calls[0].body)
+    assert body["description"].getStr() == "room 2"
+    assert body["attendees"][0]["email"].getStr() == "ana@example.com"
+    assert db.getValue(sql"SELECT COUNT(*) FROM calendar_events") == "1"
+    db.close()
+    removeDir(home)
+
+  test "create_event resolves a per-request calendar through public execute":
+    let home = freshHome("waku-reg-gcal-choice")
+    let db = connectDb(home)
+    googleToken(home)
+    var settings = baseSettings(home)
+    settings.googleCalendar = true
+    settings.googleCalendarId = "pers@example.com"
+    var calls: seq[tuple[url, meth, body, bearer: string]]
+    let fetch: GoogleHttpFn = proc(url, meth, body, bearer: string): tuple[
+        status: int, text: string] {.closure.} =
+      calls.add((url, meth, body, bearer))
+      if "/users/me/calendarList" in url:
+        return (200, """{"items": [
+          {"id": "pers@example.com", "summary": "pers@example.com", "primary": true},
+          {"id": "work@example.com", "summary": "Trabajo"}]}""")
+      (200, """{"id": "ev-1"}""")
+    let reg = buildRegistry(db, home, settings, stubFetch, stubGh,
+      stubPi(), stubApple(), sqliteFactStore(db), sqliteEpisodeStore(db),
+      googleCalendarFetch = fetch, clock = proc(): int64 = regNowUnix)
+    let text = reg.execute("create_event", %*{"title": "Named",
+      "start": "2026-07-14T09:00", "calendar": "trabajo"})
+    assert "Also added to Google Calendar (calendar 'work@example.com'; " &
+      "attendee notifications suppressed)." in text
+    assert "Saved to the local calendar only" notin text
+    assert calls.len == 2
+    assert "/users/me/calendarList" in calls[0].url
+    assert calls[1].meth == "POST"
+    assert "/calendars/work%40example.com/events?sendUpdates=none" in calls[1].url
+    db.close()
+    removeDir(home)
+
+  test "create_event stays local-only when the sync switch is off":
+    let home = freshHome("waku-reg-gcal-off")
+    let db = connectDb(home)
+    googleToken(home)
+    var calls = 0
+    let fetch: GoogleHttpFn = proc(url, meth, body, bearer: string): tuple[
+        status: int, text: string] {.closure.} =
+      inc calls
+      (200, """{"id": "ev-1"}""")
+    let reg = buildRegistry(db, home, baseSettings(home), stubFetch, stubGh,
+      stubPi(), stubApple(), sqliteFactStore(db), sqliteEpisodeStore(db),
+      googleCalendarFetch = fetch, clock = proc(): int64 = regNowUnix)
+    let text = reg.execute("create_event", %*{"title": "Local",
+      "start": "2026-07-14T09:00"})
+    assert "Saved to the local calendar only" in text
+    assert "Also added" notin text
+    assert calls == 0
     db.close()
     removeDir(home)
 
