@@ -191,9 +191,9 @@ proc syncToGoogleCalendar*(fetch: GoogleHttpFn, home, title, start, finish,
   ## sentence, or the FAILED sentence with a truncated `errorText` detail.
   ## A missing token and a 403 both tell the user to re-run
   ## `waku connect google` (the write scope needs a fresh consent). A
-  ## per-request `calendarChoice` resolves inside the helper (name, alias or
-  ## raw ID) and any resolution failure uses the same FAILED sentence without
-  ## attempting an insert.
+  ## per-request `calendarChoice` resolves inside the helper (exact label,
+  ## exact listed ID or primary alias) and any resolution failure uses the
+  ## same FAILED sentence without attempting an insert.
   let bearer = googleCalendarAccessToken(fetch, home, nowUnix)
   if bearer.len == 0:
     return googleSyncFailure(
@@ -351,13 +351,14 @@ proc resolveGoogleCalendarId(fetch: GoogleHttpFn, bearer, choice,
     transportFailure: bool] =
   ## Resolve the user's per-request calendar words against the signed-in
   ## calendar list. Empty/blank keeps the configured setting (blank-safe to
-  ## `primary`); primary aliases and email-like raw IDs need no list call.
-  ## Otherwise exact label, exact ID and a unique substring (in that order,
-  ## case-insensitive) pick the calendar. `detail` is empty on success and
-  ## carries the failure reason on failure; a not-found detail names the
-  ## available labels, never raw email-like IDs. When the list itself failed
-  ## (even partially), a missing match is inconclusive instead of a definitive
-  ## not-found, and reports the labels seen so far.
+  ## `primary`); primary aliases need no list call. Every other choice —
+  ## including email-like IDs — must match a listed calendar exactly: exact
+  ## label first, then exact ID (both case-insensitive), never a substring.
+  ## `detail` is empty on success and carries the failure reason on failure;
+  ## a not-found detail names the available labels, never raw email-like IDs.
+  ## When the list itself failed (even partially), a missing match is
+  ## inconclusive instead of a definitive not-found, and reports the labels
+  ## seen so far.
   let wanted = choice.strip()
   if wanted.len == 0:
     let configured = configuredId.strip()
@@ -366,9 +367,6 @@ proc resolveGoogleCalendarId(fetch: GoogleHttpFn, bearer, choice,
   let lower = wanted.toLowerAscii()
   if lower == "primary" or lower == "principal":
     result.id = googleCalendarId
-    return
-  if '@' in wanted:
-    result.id = wanted
     return
   var listed: tuple[ok: bool, calendars: seq[GoogleCalendarRef],
       failure: string]
@@ -388,14 +386,6 @@ proc resolveGoogleCalendarId(fetch: GoogleHttpFn, bearer, choice,
       if cal.id.toLowerAscii() == lower:
         match = i
         break
-  if match < 0:
-    var found: seq[int] = @[]
-    for i, cal in listed.calendars:
-      if lower in cal.label.toLowerAscii() or
-          lower in cal.id.toLowerAscii():
-        found.add(i)
-    if found.len == 1:
-      match = found[0]
   if match >= 0:
     result.id = listed.calendars[match].id
     return

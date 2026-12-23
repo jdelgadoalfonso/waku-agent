@@ -209,6 +209,95 @@ suite "slice 2 Google Calendar sync on create_event":
     db.close()
     removeDir(home)
 
+  test "enabled resolves a listed email-like ID by exact id":
+    let (home, db) = freshDb("waku-cal-gcal-choice-id")
+    googleToken(home)
+    var calls: seq[tuple[url, meth, body, bearer: string]]
+    let fetch: GoogleHttpFn = proc(url, meth, body, bearer: string): tuple[
+        status: int, text: string] {.closure.} =
+      calls.add((url, meth, body, bearer))
+      if "/users/me/calendarList" in url:
+        return (200, """{"items": [
+          {"id": "pers@example.com", "summary": "pers@example.com", "primary": true},
+          {"id": "work@example.com", "summary": "Trabajo"}]}""")
+      (200, """{"id": "ev-1"}""")
+    let msg = db.createEvent(home, "Dentist", "2026-07-14T09:00",
+      enabled = true, calendarId = "pers@example.com", fetch = fetch,
+      clock = proc(): int64 = nowUnix, calendarChoice = "WORK@EXAMPLE.COM")
+    assert msg.endsWith("Saved to the local calendar (" & home / "calendar.ics" &
+      "). Also added to Google Calendar (calendar 'work@example.com'; " &
+      "attendee notifications suppressed).")
+    assert "Saved to the local calendar only" notin msg
+    assert calls.len == 2
+    assert calls[0].meth == "GET"
+    assert "/users/me/calendarList" in calls[0].url
+    assert calls[1].meth == "POST"
+    assert calls[1].url == insertEventUrl("work@example.com")
+    assert calls[1].bearer == "access-1"
+    assert db.getValue(sql"SELECT COUNT(*) FROM calendar_events") == "1"
+    assert "SUMMARY:Dentist" in readFile(home / "calendar.ics")
+    db.close()
+    removeDir(home)
+
+  test "enabled with an unlisted email-like calendar ID fails without an insert":
+    let (home, db) = freshDb("waku-cal-gcal-choice-unlisted-id")
+    googleToken(home)
+    var calls: seq[tuple[url, meth, body, bearer: string]]
+    let fetch: GoogleHttpFn = proc(url, meth, body, bearer: string): tuple[
+        status: int, text: string] {.closure.} =
+      calls.add((url, meth, body, bearer))
+      if "/users/me/calendarList" in url:
+        return (200, """{"items": [
+          {"id": "ana@example.com", "summary": "ana@example.com", "primary": true},
+          {"id": "work@example.com", "summary": "Trabajo"}]}""")
+      (599, "insert must not be called")
+    let msg = db.createEvent(home, "Dentist", "2026-07-14T09:00",
+      enabled = true, calendarId = "ana@example.com", fetch = fetch,
+      clock = proc(): int64 = nowUnix, calendarChoice = "other@example.com")
+    assert "Google Calendar sync FAILED (" in msg
+    assert "calendar 'other@example.com' not found; available calendars: " &
+      "Primary, Trabajo" in msg
+    assert "ana@example.com" notin msg
+    assert "work@example.com" notin msg
+    assert "waku connect google" notin msg
+    assert "Saved to the local calendar only" notin msg
+    assert "Also added to Google Calendar" notin msg
+    assert calls.len == 1
+    assert calls[0].meth == "GET"
+    assert "/users/me/calendarList" in calls[0].url
+    assert db.getValue(sql"SELECT COUNT(*) FROM calendar_events") == "1"
+    assert "SUMMARY:Dentist" in readFile(home / "calendar.ics")
+    db.close()
+    removeDir(home)
+
+  test "enabled with a unique substring calendar name fails without an insert":
+    let (home, db) = freshDb("waku-cal-gcal-choice-substring")
+    googleToken(home)
+    var calls: seq[tuple[url, meth, body, bearer: string]]
+    let fetch: GoogleHttpFn = proc(url, meth, body, bearer: string): tuple[
+        status: int, text: string] {.closure.} =
+      calls.add((url, meth, body, bearer))
+      if "/users/me/calendarList" in url:
+        return (200, """{"items": [
+          {"id": "ana@example.com", "summary": "ana@example.com", "primary": true},
+          {"id": "work@example.com", "summary": "Trabajo"}]}""")
+      (599, "insert must not be called")
+    let msg = db.createEvent(home, "Dentist", "2026-07-14T09:00",
+      enabled = true, calendarId = "ana@example.com", fetch = fetch,
+      clock = proc(): int64 = nowUnix, calendarChoice = "bajo")
+    assert "Google Calendar sync FAILED (" in msg
+    assert "calendar 'bajo' not found; available calendars: Primary, Trabajo" in msg
+    assert "waku connect google" notin msg
+    assert "Saved to the local calendar only" notin msg
+    assert "Also added to Google Calendar" notin msg
+    assert calls.len == 1
+    assert calls[0].meth == "GET"
+    assert "/users/me/calendarList" in calls[0].url
+    assert db.getValue(sql"SELECT COUNT(*) FROM calendar_events") == "1"
+    assert "SUMMARY:Dentist" in readFile(home / "calendar.ics")
+    db.close()
+    removeDir(home)
+
   test "enabled with an unknown calendar name fails without an insert":
     let (home, db) = freshDb("waku-cal-gcal-choice-missing")
     googleToken(home)

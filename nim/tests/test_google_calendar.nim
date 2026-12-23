@@ -347,14 +347,26 @@ suite "google calendar: per-request calendar resolution":
       assert got.detail == "", alias
     assert rec.calls.len == 0
 
-  test "a raw ID containing @ is used directly without listing":
-    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
-      (599, "must not be called"))
+  test "a raw ID containing @ resolves only by exact listed ID match":
+    let rec = newRecorder(sampleCalendarList)
+    let listed = resolveGoogleCalendarId(rec.fetchOf(), "access-1",
+      "WORK@EXAMPLE.COM", "configured@example.com")
+    assert listed.id == "work@example.com"
+    assert listed.detail == ""
+    assert rec.calls.len == 1
+    assert "/users/me/calendarList" in rec.calls[0].url
+
+  test "an unlisted raw ID containing @ is not used directly":
+    let rec = newRecorder(sampleCalendarList)
     let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1",
-      "Team@Example.com", "configured@example.com")
-    assert got.id == "Team@Example.com"
-    assert got.detail == ""
-    assert rec.calls.len == 0
+      "other@example.com", "configured@example.com")
+    assert got.id == ""
+    assert got.detail == "calendar 'other@example.com' not found; available " &
+      "calendars: Primary, Trabajo, Equipo"
+    assert "ana@example.com" notin got.detail
+    assert "work@example.com" notin got.detail
+    assert rec.calls.len == 1
+    assert "/users/me/calendarList" in rec.calls[0].url
 
   test "exact label match is case-insensitive and returns the calendar ID":
     let rec = newRecorder(sampleCalendarList)
@@ -374,16 +386,18 @@ suite "google calendar: per-request calendar resolution":
     assert got.detail == ""
     assert rec.calls.len == 1
 
-  test "a unique substring of label or ID resolves":
+  test "a unique substring of label or ID no longer resolves":
     let rec = newRecorder(sampleCalendarList)
     let byLabel = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "bajo",
       "configured@example.com")
-    assert byLabel.id == "work@example.com"
-    assert byLabel.detail == ""
+    assert byLabel.id == ""
+    assert byLabel.detail == "calendar 'bajo' not found; available calendars: " &
+      "Primary, Trabajo, Equipo"
     let byId = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "team-cal",
       "configured@example.com")
-    assert byId.id == "team-calendar"
-    assert byId.detail == ""
+    assert byId.id == ""
+    assert byId.detail == "calendar 'team-cal' not found; available calendars: " &
+      "Primary, Trabajo, Equipo"
     assert rec.calls.len == 2
 
   test "not found lists available labels, never raw IDs":
@@ -397,7 +411,7 @@ suite "google calendar: per-request calendar resolution":
     assert "work@example.com" notin got.detail
     assert rec.calls.len == 1
 
-  test "an ambiguous substring is not a match and lists labels":
+  test "a substring is never a match and lists labels":
     let rec = newRecorder(sampleCalendarList)
     let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "a",
       "configured@example.com")
@@ -438,6 +452,21 @@ suite "google calendar: per-request calendar resolution":
       "configured@example.com")
     assert got.id == "work@example.com"
     assert got.detail == ""
+    assert rec.calls.len == 2
+
+  test "a unique substring against a partial list is inconclusive":
+    let rec = newRecorder(proc(url: string): tuple[status: int, text: string] =
+      if "pageToken" in url:
+        return (500, """{"error": {"message": "page failed"}}""")
+      (200, $ %*{"items": @[%*{"id": "work@example.com",
+        "summary": "Trabajo"}], "nextPageToken": "p2"}))
+    let got = resolveGoogleCalendarId(rec.fetchOf(), "access-1", "bajo",
+      "configured@example.com")
+    assert got.id == ""
+    assert "could not be confirmed" in got.detail
+    assert "incomplete" in got.detail
+    assert "not found" notin got.detail
+    assert "labels seen so far: Trabajo" in got.detail
     assert rec.calls.len == 2
 
   test "partial list with no match is inconclusive, not a definitive not-found":
