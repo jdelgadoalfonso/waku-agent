@@ -351,7 +351,8 @@ proc runFullTurn*(w: var Waku, userMessage: string, notify: Observer,
   let taskTags = deriveTaskTags(userMessage, mcpSpecs)
   var res = runLoop(w.client, w.settings.model, system, messages, w.tools,
           w.settings.maxIterations, w.settings.maxTokens, notify, stream,
-          chainTrim(toTrim(shrinkRead), toTrim(shrinkSeen)), taskTags)
+          chainTrim(toTrim(shrinkRead), toTrim(shrinkSeen)), taskTags,
+          partialSyncGuard = true)
   res.readFirst = knownCalls
   res.used = knownUsed
   return res
